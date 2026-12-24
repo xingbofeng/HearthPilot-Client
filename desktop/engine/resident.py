@@ -564,7 +564,7 @@ def bind_resident():
         return None
     if kind == "error" and bool(resident_enabled()) and state.CTRL.automation_thread is None:
         mark_running("console_boot_after_error")
-        state.log("SYS", "常驻：上次非正常退出，按「错误后自动开始」接管。")
+        state.log("SYS", "守护：上次非正常退出，按异常自愈配置接管会话。")
     else:
         mark_running("console_boot")
     return sup
@@ -592,7 +592,7 @@ def ensure_box_ready(*, force_restart: bool = False) -> tuple[bool, str]:
         return True, ""
 
     mode = "dom" if dom_enabled else "ocr"
-    state.log("SYS", f"常驻：炉石盒子状态异常（health={st}，mode={mode}），正在自动拉起/重启炉石盒子……")
+    state.log("SYS", f"守护：参考源状态异常（health={st}，mode={mode}），正在拉起/重启炉石盒子……")
     res = launch_box_for_mode(
         mode=mode,
         port=port,
@@ -922,7 +922,7 @@ def _recover_worker(cfg: dict[str, Any], reason: str) -> bool:
 
     with hs_logging.log_context(comp="RESIDENT"):
         reason = str(reason or "resident")
-        state.log("SYS", f"常驻：检测到异常（{reason}），开始自动恢复……")
+        state.log("SYS", f"守护：检测到异常（{reason}），开始执行故障恢复……")
         try:
             from hpc_operator.actuator import battle_entry
 
@@ -1078,7 +1078,7 @@ def _recover_dispatch(cfg=None, reason=None) -> bool:
         if arena.is_arena_busy():
             return False
         if state.RESTART_STATE.get("running"):
-            state.log("WARN", "常驻想自动恢复，但上一次「重启炉石」还没结束，本次跳过。")
+            state.log("WARN", "守护准备执行故障恢复，但上一次「重启炉石」尚未结束，本次跳过。")
             return False
         state.restart_begin("resident")
     threading.Thread(
@@ -1174,7 +1174,7 @@ def resume() -> None:
 
 def resume_after_restart() -> bool:
     if not resident_enabled():
-        state.log("SYS", "手动重启完成；常驻未开启，不自动恢复。")
+        state.log("SYS", "手动重启完成；守护未开启，保持停止状态。")
         return False
     stop = user_stop_reason()
     if stop:

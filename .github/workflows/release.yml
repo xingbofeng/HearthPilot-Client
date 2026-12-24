@@ -103,7 +103,7 @@ jobs:
           pnpm --dir desktop install --frozen-lockfile
 
       - name: Run Frontend & Desktop tests
-        run: node --experimental-strip-types --test frontend/tests/matchOverlay.test.mjs frontend/tests/arenaOverlay.test.mjs frontend/tests/windowsBootstrap.test.mjs frontend/tests/hearthstoneArt.test.mjs frontend/tests/rpcBridge.test.mjs frontend/tests/renderGuard.test.mjs frontend/tests/bundledRuntime.test.mjs
+        run: node --experimental-strip-types --test frontend/tests/matchOverlay.test.mjs frontend/tests/arenaOverlay.test.mjs frontend/tests/windowsBootstrap.test.mjs frontend/tests/hearthstoneArt.test.mjs frontend/tests/rpcBridge.test.mjs frontend/tests/renderGuard.test.mjs frontend/tests/bundledRuntime.test.mjs frontend/tests/sampleLibrary.test.mjs frontend/tests/userAgreement.test.mjs
 
       - name: Sync version into desktop/package.json
         shell: bash
@@ -243,7 +243,7 @@ jobs:
 
       - name: Run Frontend & Desktop tests
         shell: bash
-        run: node --experimental-strip-types --test frontend/tests/matchOverlay.test.mjs frontend/tests/arenaOverlay.test.mjs frontend/tests/windowsBootstrap.test.mjs frontend/tests/hearthstoneArt.test.mjs frontend/tests/rpcBridge.test.mjs frontend/tests/renderGuard.test.mjs frontend/tests/bundledRuntime.test.mjs
+        run: node --experimental-strip-types --test frontend/tests/matchOverlay.test.mjs frontend/tests/arenaOverlay.test.mjs frontend/tests/windowsBootstrap.test.mjs frontend/tests/hearthstoneArt.test.mjs frontend/tests/rpcBridge.test.mjs frontend/tests/renderGuard.test.mjs frontend/tests/bundledRuntime.test.mjs frontend/tests/sampleLibrary.test.mjs frontend/tests/userAgreement.test.mjs
 
       - name: Sync version into desktop/package.json
         shell: bash
@@ -312,14 +312,15 @@ jobs:
           cat <<'EOF' > release_notes.template.md
           ## HearthPilot-Client __TAG__
 
-          > **项目定位与声明**：**HearthPilot-Client**（简称 `HPC`）是围绕上游开源项目 [`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot) 构建的**第三方非官方模型训练与评测客户端**，由作者纯粹出于学习 **AI、机器学习（PyTorch 强化学习与神经搜索）、Python 与 Electron 跨平台桌面技术** 的目的构建。客户端中的端到端实测评测通道（相关适配代码搬运整合自前人开源项目 `hslegend-arriver` / `HSArriver-Moyu` / `AutoHS`，作者未原创游戏操作层）**仅用于评测各版本模型策略好坏与采集决策诊断日志**；可选的外部盒子 DOM 适配器**仅用于采集参考决策训练数据及作为模型评测对照组**。**本项目永久免费开源，绝不接受任何金钱、付费或赞赏。**
+          > **项目定位与合规声明**：**HearthPilot-Client**（简称 `HPC`）是围绕上游开源项目 [`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot) 构建的**第三方非官方 AI 模型训练、评测与对局复盘客户端**，由作者纯粹出于学习 **AI、机器学习（PyTorch 强化学习与神经搜索）、Python 与 Electron 跨平台桌面技术** 的目的构建。客户端首次启动要求签署科研学习与非商业用途用户承诺协议；端到端实盘评测通道（交互适配代码搬运整合自前人开源项目 `hslegend-arriver` / `HSArriver-Moyu` / `AutoHS`，作者未原创游戏操作层）**仅用于评测各版本模型策略表现、旁路沉淀对局复盘样本与定向加练**；可选的外部盒子 DOM 适配器**仅用于采集参考决策训练数据及作为模型评测对照组**。**本项目永久免费开源，绝不接受任何金钱、付费或赞赏。**
 
-          面向 **macOS Apple Silicon（`arm64`）** 与 **Windows 10 / 11（`x64`）** 双端的开源 **HearthPilot 模型训练、同种子配对评测、训练数据采集与决策可视化客户端**（无端口原生 IPC 架构）。
+          面向 **macOS Apple Silicon（`arm64`）** 与 **Windows 10 / 11（`x64`）** 双端的开源 **HearthPilot 模型训练、全通道对局复盘、同种子配对评测与决策可视化客户端**（无端口原生 IPC 架构，100% 本地离线存储零遥测）。
 
           ### 核心评测与研发能力
+          - **首次启动科研合规协议与纯本地隐私脱敏**：首次启动客户端须逐项勾选科研学习、严禁商用与风险自担 3 项承诺方可进入工作台；批量导出复盘样本 `.zip`、AI 复盘 Prompt 及诊断日志均强制剥离战网号、昵称与本机路径；
+          - **全通道零内存驻留「样本与复盘库」（顶层独立导航 + 首页录制联动）**：对 HearthPilot（实测与只读浮窗）、自定义 SDK / 规则策略、外部盒子参考通道与离线 `Power.log` 统一流式旁路录制（`.jsonl.zst` + SQLite WAL 索引 + 双阈值自动滚动淘汰），支持三栏盘面回放、错题筛选、脱敏 `.zip` 批量导出、零 API 本地 AI 复盘 Prompt 生成，以及自动推断对手 30 张卡组一键带入 FasterStone 定向自博弈加练；
           - **模型训练与同种子镜像评测**：内置 `.NET 10` FasterStone 离线模拟器与官方 `HearthPilot` 基线权重，支持 Apple Silicon（`MPS`）与 Windows（`CUDA` / `CPU`）本地自博弈训练、同种子先后手镜像配对评测（含胜率变化与 McNemar 显著性检验）、零源码 `.pt2` 便携模型导出及隔离式实验分支切换；
-          - **端到端实测评测与训练数据采集**：支持通过只读浮窗与实测评测通道验证不同权重（`.pt` / `.pt2`）与外部策略的决策表现，输出结构化诊断日志与对局复盘轨迹；在 Windows 端可选接入网易炉石盒子 DOM 通道作为**教师参考信号与训练数据采集来源**（含连续发现面板状态机防死锁与异常重试保护），方便对比自研模型与参考策略的决策差异；
-          - **竞技场多数据源加权评测工作台（Arena Experiment）**：支持 **多数据源加权（默认，仅融合 Firestone + HSReplay，严格不含网易盒子）**、**Firestone**、**HSReplay** 与 **网易炉石盒子（Windows）** 四源切换；完整保留留一法经验贝叶斯收缩、稳健 MAD Logistic 标准化、23 维 L2 岭回归兜底、分职业 7 档曲线、五类双向协同与职业供给衰减废牌惩罚，新增 Firestone 孤立去偏 / 6+ 胜选率与 HSReplay 1+3 传说包整包胜率；跨平台浮窗 200ms 低延迟刷新并同步展示加权总分与各源分项分，自动记录三方分歧审计日志（`logs/arena_draft_*.jsonl`），并在 Windows 端解耦选牌与盒子 DOM 对局；
+          - **竞技场多数据源加权评测工作台（Arena Experiment）**：支持 **多数据源加权（默认，仅融合 Firestone + HSReplay，严格不含网易盒子）**、**Firestone**、**HSReplay** 与 **网易炉石盒子（Windows）** 四源切换；支持留一法经验贝叶斯收缩、稳健 MAD Logistic 标准化、23 维岭回归兜底、分职业曲线与双向协同评分；两帧稳定后再推送浮窗消除跳分，校准三槽位 OCR 标题带并新增 2.5× 标题带补救，内置进行中轮次「继续」断点恢复与双层防重复购票硬锁（严禁触碰符文石），自动记录三方分歧审计日志（`logs/arena_draft_*.jsonl`）；
           - **MIT 开放策略评测协议（`hpc-protocol`）**：支持独立子进程 / 远程 HTTP 挂载第三方自定义策略并在离线模拟器与评测客户端中开展统一基准对比。
 
           ### 安装说明 · Windows 10 / 11（x64）

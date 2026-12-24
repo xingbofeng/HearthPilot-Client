@@ -519,7 +519,7 @@ def arena_brief_snapshot() -> dict[str, Any]:
         draft_overlay = {"phase": "POST_GAME", "cards": []}
     elif running and stage == "rewards":
         draft_overlay = {"phase": "REWARDS", "cards": []}
-    elif starting or (running and stage in ("initializing", "loading_ocr", "launching_hs", "main_menu", "mode_select")):
+    elif starting or (running and stage in ("initializing", "loading_ocr", "launching_hs", "main_menu", "mode_select", "resume_draft")):
         draft_overlay = {"phase": "ENTERING", "cards": []}
     return {
         "running": running,
@@ -751,11 +751,11 @@ def api_arena_start(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         if arena_cfg["auto_new_ticket"] and (
             not saved["auto_new_ticket"] or arena_cfg["arena_mode"] != saved["arena_mode"]
         ):
-            return {"ok": False, "error": "当前模式的自动开票尚未授权，请先保存竞技场模式和通票设置。"}
+            return {"ok": False, "error": "当前模式的通票入场尚未授权，请先保存竞技场模式和通票设置。"}
         if arena_cfg["auto_buy_ticket_gold"] and (
             not saved["auto_buy_ticket_gold"] or arena_cfg["arena_mode"] != saved["arena_mode"]
         ):
-            return {"ok": False, "error": "当前模式的自动金币购票尚未授权，请先保存金币购票设置。"}
+            return {"ok": False, "error": "当前模式的金币购票尚未授权，请先保存金币购票设置。"}
 
         name = str(cfg.get("name") or "").strip()
         log_root = str(cfg.get("log_root") or "").strip()
@@ -956,8 +956,8 @@ def api_arena_start(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
                 f"[竞技场] 会话启动（{session_stamp or 'arena'}）："
                 f"模式={'地下' if arena_cfg['arena_mode'] == 'underground' else '普通'}，"
                 f"选牌={arena_cfg['draft_source']}，"
-                f"自动对战={'开' if arena_cfg['auto_battle'] else '关'}，"
-                f"自动入场={'开' if arena_cfg['auto_new_ticket'] else '关'}。",
+                f"对局实测={'开' if arena_cfg['auto_battle'] else '关'}，"
+                f"连续入场={'开' if arena_cfg['auto_new_ticket'] else '关'}。",
             )
             state.stdout_capture_start()
             captured = True

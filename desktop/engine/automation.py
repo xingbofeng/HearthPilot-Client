@@ -279,6 +279,12 @@ def _automation_worker(fsm) -> None:
             state.log("SYS", "AI 实测结束。")
         if box_recover_scheduled:
             resident.recover_box_async(box_reason)
+        try:
+            from hpc_operator.telemetry.sample_library import finalize_live_match
+
+            finalize_live_match(result="INCOMPLETE", source_mode="auto")
+        except Exception:
+            pass
         state.flush_battle_blocks()
         try:
             from hpc_operator.core.bootstrap.logging_setup import get_runtime
@@ -849,7 +855,7 @@ def restart_hearthstone_steps(should_abort=None) -> bool:
         logger=lambda text: state.log("SYS", text),
     )
     if not launched.get("ok"):
-        state.log("ERROR", f"炉石没能自动启动：{launched.get('error')}")
+        state.log("ERROR", f"炉石客户端未能拉起：{launched.get('error')}")
         return False
     if focus_hearthstone_if_present():
         state.log("SYS", "已把炉石窗口切回前台。")

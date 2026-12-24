@@ -179,8 +179,10 @@ class RecommendationFlow:
                  box_choice_fallback_enabled=True,
                  box_choice_fallback_fail_streak=2,
                  box_choice_fallback_seconds=5.0,
-                 box_choice_unsupported_seconds=1.5):
+                 box_choice_unsupported_seconds=1.5,
+                 sample_store=None):
         self.capture = capture
+        self.sample_store = sample_store
         self.reader = reader
         self.parser = parser
         self.state_supplier = state_supplier
@@ -444,6 +446,27 @@ class RecommendationFlow:
         self._post_reset_choice_settle_pending = True
         self._announce("[SYS] 检测到时间线回溯（RESET_GAME），已重置本回合执行去重状态。")
 
+    def _detect_box_mode(self, evidence=None) -> str:
+        ev_backend = str(getattr(evidence, "backend", "") or "").lower()
+        if "dom" in ev_backend:
+            return "dom"
+        if hasattr(self.reader, "read_dom_text"):
+            return "dom"
+        r_cls = type(self.reader).__name__.lower()
+        b_cls = type(getattr(self.reader, "backend", None)).__name__.lower()
+        if "dom" in r_cls or "dom" in b_cls or "boxapi" in r_cls:
+            return "dom"
+        return "ocr"
+
+    @staticmethod
+    def _sample_phase_for_action(proposed) -> str:
+        act = getattr(proposed, "action", None)
+        if act in (ActionKind.CHOOSE_DISCOVER, ActionKind.ASSEMBLE_CHOICE):
+            return "CHOICE"
+        if act in (ActionKind.TIMELINE_KEEP, ActionKind.TIMELINE_UNDO):
+            return "REWIND"
+        return "MAIN_ACTION"
+
     def run_player_turn_step(self, allowed_action_kinds=None):
         """走一次决策源；盒子路径失败时按阈值切本地兜底（R18K）或选择面板脱困兜底。"""
         result = self._run_decision_source(allowed_action_kinds)
@@ -645,6 +668,18 @@ class RecommendationFlow:
                                 "waiting_recommendation_update")
                         next_attempts = pending.attempts + 1
                         if pending.attempts >= self.max_pending_retries:
+                            try:
+                                from hpc_operator.telemetry.sample_library import record_live_anomaly
+
+                                record_live_anomaly(
+                                    "box_action_unconfirmed",
+                                    f"盒子动作多次未确认: {pending.instruction}",
+                                    turn=int(getattr(fresh_state, "game_num_turns_in_play", 0) or 0),
+                                    quality_tag="unconfirmed_retry",
+                                    store=self.sample_store,
+                                )
+                            except Exception:
+                                pass
                             if (self.fallback_enabled
                                     and self.fallback_planner is not None):
                                 self._clear_pending()
@@ -762,6 +797,20 @@ class RecommendationFlow:
                 return FlowStepResult(FlowStepStatus.OBSERVE, "stopped")
             if not result.executed and not result.recovery_needed:
                 return self._retry("execution_failed")
+            if self.box_ai and result.executed:
+                try:
+                    from hpc_operator.telemetry.sample_library import record_box_step
+
+                    record_box_step(
+                        state=fresh_state,
+                        proposed=proposed,
+                        adapted=adapted,
+                        phase=self._sample_phase_for_action(proposed),
+                        box_mode=self._detect_box_mode(current_evidence),
+                        store=self.sample_store,
+                    )
+                except Exception:
+                    pass
             retryable_unconfirmed = proposed.action in (
                 ActionKind.ASSEMBLE_CHOICE, ActionKind.USE_ABILITY)
             defer_consumption = retryable_unconfirmed
@@ -1074,19 +1123,34 @@ class RecommendationFlow:
             self._choice_fallback_tries += 1
             self._choice_fallback_failures = 0
             self._choice_fallback_since = self.clock()
-            self._announce(f"[兜底] 自动选择适配失败（{type(exc).__name__}: {exc}），稍后重试。")
+            self._announce(f"[兜底] 兜底选择适配失败（{type(exc).__name__}: {exc}），稍后重试。")
             return result
 
         self._choice_fallback_tries += 1
         self._choice_fallback_failures = 0
         self._choice_fallback_since = self.clock()
-        self._announce(f"[兜底] {reason_zh}，自动{action_desc}以继续对局。")
+        self._announce(f"[兜底] {reason_zh}，执行{action_desc}以继续对局。")
         print(f"[执行] {self._execution_text(adapted, proposed)}")
         exec_res = self.controller.execute(adapted.manual_action, fresh_state)
         if getattr(exec_res, "cancelled", False):
             return FlowStepResult(FlowStepStatus.OBSERVE, "stopped")
         if not exec_res.executed and not exec_res.recovery_needed:
             return self._retry("choice_fallback_execution_failed")
+        if self.box_ai and exec_res.executed:
+            try:
+                from hpc_operator.telemetry.sample_library import record_box_step
+
+                record_box_step(
+                    state=fresh_state,
+                    proposed=proposed,
+                    adapted=adapted,
+                    phase="CHOICE",
+                    box_mode=self._detect_box_mode(),
+                    quality_tag="choice_fallback",
+                    store=self.sample_store,
+                )
+            except Exception:
+                pass
         self._print_execution_result(exec_res)
         self._acted_this_turn = True
         self._box_fail_streak = 0
@@ -1174,6 +1238,18 @@ class RecommendationFlow:
                 self._announce(
                     f"[SYS] 动作连续 {pending.attempts + 1} 次未确认，"
                     f"本回合拉黑跳过：{pending.instruction}")
+                try:
+                    from hpc_operator.telemetry.sample_library import record_live_anomaly
+
+                    record_live_anomaly(
+                        "local_action_blacklisted",
+                        f"动作连续 {pending.attempts + 1} 次未确认拉黑: {pending.instruction}",
+                        turn=int(getattr(state, "game_num_turns_in_play", 0) or 0),
+                        quality_tag="action_blacklisted",
+                        store=self.sample_store,
+                    )
+                except Exception:
+                    pass
                 self._clear_pending()
                 return FlowStepResult(
                     FlowStepStatus.OBSERVE, "awaiting_action_confirmation")

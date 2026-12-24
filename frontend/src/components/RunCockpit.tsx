@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dayjs from 'dayjs';
 import {
   Alert,
   App as AntdApp,
@@ -61,6 +62,9 @@ import {
   type LogEntry,
   type ManagedModelItem,
   type RegionsPreviewResponse,
+  type SampleMatchSummary,
+  type SampleStorageStats,
+  type SampleTrainingHandoff,
   type StatusSnapshot,
 } from '../types';
 
@@ -77,6 +81,11 @@ interface RunCockpitProps {
   onClearLocalLogs: () => void;
   onOpenInitPage?: () => void;
   onOpenModelManager?: () => void;
+  onOpenSampleLibrary?: (opts?: {
+    matchId?: string;
+    quickView?: 'all' | 'hard' | 'starred' | 'benchmark';
+  }) => void;
+  onTrainWithHandoff?: (handoff: SampleTrainingHandoff) => void;
 }
 
 function formatDuration(sec: number): string {
@@ -97,6 +106,8 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   onClearLocalLogs,
   onOpenInitPage,
   onOpenModelManager,
+  onOpenSampleLibrary,
+  onTrainWithHandoff,
 }) => {
   const { message } = AntdApp.useApp();
   const [cockpitMode, setCockpitMode] = useState<'ladder' | 'arena'>(() => {
@@ -146,6 +157,74 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   const [copiedDeckCode, setCopiedDeckCode] = useState<boolean>(false);
 
   const [logCategory, setLogCategory] = useState<'ALL' | 'STRATEGY' | 'EXEC' | 'WARN'>('ALL');
+  const [terminalView, setTerminalView] = useState<'logs' | 'recent'>('logs');
+  const [recentSamples, setRecentSamples] = useState<SampleMatchSummary[]>([]);
+  const [sampleStats, setSampleStats] = useState<SampleStorageStats | null>(null);
+  const [loadingRecentSamples, setLoadingRecentSamples] = useState<boolean>(false);
+  const [copyingPromptId, setCopyingPromptId] = useState<string | null>(null);
+  const [handoffLoadingId, setHandoffLoadingId] = useState<string | null>(null);
+
+  const fetchRecentSamples = useCallback(async () => {
+    if (!connected) return;
+    setLoadingRecentSamples(true);
+    try {
+      const res = await api.listSamples({ limit: 6, offset: 0 });
+      if (res.ok) {
+        setRecentSamples(res.items || []);
+        if (res.stats) setSampleStats(res.stats);
+      }
+    } catch {
+      // non-fatal sidebar telemetry
+    } finally {
+      setLoadingRecentSamples(false);
+    }
+  }, [connected]);
+
+  useEffect(() => {
+    void fetchRecentSamples();
+  }, [fetchRecentSamples, status?.total_games, status?.games]);
+
+  const handleQuickCopySamplePrompt = async (matchId: string) => {
+    setCopyingPromptId(matchId);
+    try {
+      const res = await api.buildSampleAiPrompt({
+        match_id: matchId,
+        template: 'lethal_and_order',
+      });
+      if (!res.ok || !res.prompt) {
+        message.error(res.error || '生成脱敏复盘 Prompt 失败');
+        return;
+      }
+      await navigator.clipboard.writeText(res.prompt);
+      message.success(
+        `已复制脱敏复盘 Prompt（自动清洗 ${res.redaction_hits ?? 0} 处），可直接粘贴给本地 AI 复盘`
+      );
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '复制复盘 Prompt 异常');
+    } finally {
+      setCopyingPromptId(null);
+    }
+  };
+
+  const handleQuickTrainSample = async (matchId: string) => {
+    if (!onTrainWithHandoff) {
+      onOpenSampleLibrary?.({ matchId });
+      return;
+    }
+    setHandoffLoadingId(matchId);
+    try {
+      const handoff = await api.getSampleTrainingHandoff(matchId);
+      if (!handoff.ok) {
+        message.error(handoff.error || '提取对局定向加练卡组失败');
+        return;
+      }
+      onTrainWithHandoff(handoff);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '提取对局定向加练异常');
+    } finally {
+      setHandoffLoadingId(null);
+    }
+  };
   const [logSearch, setLogSearch] = useState<string>('');
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const terminalRef = useRef<HTMLDivElement | null>(null);
@@ -1111,46 +1190,26 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                     {advising ? (
                       <>
                         <Eye size={14} weight="fill" style={{ color: 'var(--hs-emerald)' }} />
-                        <span style={{ color: 'var(--hs-emerald)' }}>只读推理参考模式运行中</span>
+                        <span style={{ color: 'var(--hs-emerald)' }}>只读推理与轨迹录制中</span>
                       </>
                     ) : isRunning ? (
                       <>
                         <Robot size={14} weight="fill" style={{ color: 'var(--hs-accent)' }} />
-                        <span style={{ color: 'var(--hs-accent)' }}>AI 实测运行中</span>
+                        <span style={{ color: 'var(--hs-accent)' }}>端到端评测与录制中</span>
                       </>
                     ) : (
-                      <span>选择评测模式（AI 实测 / 只读推理）</span>
+                      <span>选择评测与轨迹录制模式</span>
                     )}
                   </span>
                   {status?.schedule_start && (
                     <Tag color="processing" bordered={false} style={{ margin: 0, borderRadius: 999, fontSize: 11 }}>
-                      定时 {status.schedule_start.slice(11, 16)}
+                      采样窗 {status.schedule_start.slice(11, 16)}
                     </Tag>
                   )}
                 </div>
 
                 {!isRunning ? (
                   <div className="hs-mode-btn-row">
-                    <button
-                      type="button"
-                      className="hs-mode-cta is-auto"
-                      disabled={Boolean(startNameHint) || !startStrategy || advising || arenaRunning || Boolean(busyAction) || !connected}
-                      aria-describedby={startNameHint ? 'cockpit-start-name-hint' : undefined}
-                      onClick={() => void executeStart()}
-                    >
-                      <span className="hs-mode-icon">
-                        <Play size={16} weight="fill" />
-                      </span>
-                      <span style={{ minWidth: 0 }}>
-                        <span className="hs-mode-title">
-                          {busyAction === 'start' ? '启动中…' : '开始 AI 实测'}
-                        </span>
-                        <span className="hs-mode-sub">
-                          {arenaRunning ? '竞技场实测运行中' : '上游适配层实景验证'}
-                        </span>
-                      </span>
-                    </button>
-
                     {!boxSelected && (
                       <button
                         type="button"
@@ -1166,15 +1225,35 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                             {busyAction === 'advisor'
                               ? '切换中…'
                               : advising
-                                ? '关闭推理参考'
-                                : '只读推理参考'}
+                                ? '停止只读录制'
+                                : '只读推理与录制'}
                           </span>
                           <span className="hs-mode-sub">
-                            {arenaRunning ? '竞技场实测运行中' : advising ? '浮窗运行中 · 点击关闭' : '浮窗建议 · 不交互'}
+                            {arenaRunning ? '竞技场评测运行中' : advising ? '浮窗录制中 · 点击停止' : '浮窗参考 · 零交互落盘'}
                           </span>
                         </span>
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      className="hs-mode-cta is-auto"
+                      disabled={Boolean(startNameHint) || !startStrategy || advising || arenaRunning || Boolean(busyAction) || !connected}
+                      aria-describedby={startNameHint ? 'cockpit-start-name-hint' : undefined}
+                      onClick={() => void executeStart()}
+                    >
+                      <span className="hs-mode-icon">
+                        <Play size={16} weight="fill" />
+                      </span>
+                      <span style={{ minWidth: 0 }}>
+                        <span className="hs-mode-title">
+                          {busyAction === 'start' ? '启动中…' : '开始实景评测'}
+                        </span>
+                        <span className="hs-mode-sub">
+                          {arenaRunning ? '竞技场评测运行中' : '决策验证 · 同步旁路录盘'}
+                        </span>
+                      </span>
+                    </button>
                   </div>
                 ) : (
                   <div style={{ display: 'flex', gap: 8 }}>
@@ -1186,7 +1265,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                       onClick={() => handleStop('now')}
                       style={{ flex: 1, height: 42, fontWeight: 700, borderRadius: 10 }}
                     >
-                      停止 AI 实测
+                      停止实景评测
                     </Button>
                     <Button
                       type={status?.stop_after_game ? 'primary' : 'default'}
@@ -1196,7 +1275,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                       onClick={() => handleStop(status?.stop_after_game ? 'cancel_after_game' : 'after_game')}
                       style={{ height: 42, borderRadius: 10, fontWeight: 600 }}
                     >
-                      {status?.stop_after_game ? '取消本局停止' : '本局后停止'}
+                      {status?.stop_after_game ? '取消归档后停' : '本局归档后停'}
                     </Button>
                   </div>
                 )}
@@ -1221,6 +1300,51 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                     </div>
                   </Tooltip>
                 )}
+
+                {/* Live Sample Recording & Hard-Case Strip */}
+                <div className="hs-rec-strip">
+                  <div className="hs-rec-strip-left">
+                    <span
+                      className={`hs-status-dot ${
+                        sampleStats?.active_recording || isRunning || advising ? 'pulsing' : ''
+                      }`}
+                      style={{
+                        backgroundColor:
+                          sampleStats?.active_recording || isRunning || advising
+                            ? 'var(--hs-emerald)'
+                            : 'var(--hs-text-muted)',
+                      }}
+                    />
+                    <span className="hs-rec-strip-label">
+                      {sampleStats?.active_recording || isRunning || advising
+                        ? '旁路轨迹录制中'
+                        : '轨迹录制就绪'}
+                    </span>
+                    <span className="hs-rec-strip-meta">
+                      已收录 {sampleStats?.total_matches ?? 0} 局
+                    </span>
+                  </div>
+                  <Space size={4}>
+                    {(sampleStats?.hard_case_matches ?? 0) > 0 && onOpenSampleLibrary && (
+                      <button
+                        type="button"
+                        className="hs-rec-pill is-warn"
+                        onClick={() => onOpenSampleLibrary({ quickView: 'hard' })}
+                      >
+                        错题 {sampleStats?.hard_case_matches}
+                      </button>
+                    )}
+                    {onOpenSampleLibrary && (
+                      <button
+                        type="button"
+                        className="hs-rec-pill"
+                        onClick={() => onOpenSampleLibrary({ quickView: 'all' })}
+                      >
+                        复盘库 →
+                      </button>
+                    )}
+                  </Space>
+                </div>
               </div>
 
               {advising ? (
@@ -1238,11 +1362,11 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                   }}
                 >
                   <Eye size={14} weight="duotone" style={{ color: 'var(--hs-emerald)', flexShrink: 0 }} />
-                  <span>只读推理参考已就绪：对局时左上角展示推理浮窗，不触碰鼠标。</span>
+                  <span>只读录制已就绪：对局时左上角展示推理浮窗，零交互自动保存整局盘面供复盘。</span>
                 </div>
               ) : (
                 <div className="hs-utility-strip">
-                  <Tooltip title="仅拉起炉石并进入「传统对战 → 选择套牌」后停住，不会启动 AI 实测">
+                  <Tooltip title="仅拉起炉石并定位至「传统对战 → 选择套牌」后停住，不会启动实景评测">
                     <Button
                       size="small"
                       loading={busyAction === 'enter' || Boolean(status?.enter_battle?.running)}
@@ -1251,17 +1375,17 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                       onClick={handleEnterBattle}
                       style={{ borderRadius: 8 }}
                     >
-                      {status?.enter_battle?.running ? '引导进对战中…' : '进入传统对战'}
+                      {status?.enter_battle?.running ? '定位准备页中…' : '定位对局准备页'}
                     </Button>
                   </Tooltip>
                   <Popconfirm
                     title="确认重启炉石传说客户端？"
-                    description="会关闭炉石并清空日志后重新拉起至主界面，重启后保持待机，不会启动 AI 实测。"
+                    description="会关闭炉石并清空日志后重新拉起至主界面，重启后保持待机，不会启动实景评测。"
                     okText="重启炉石"
                     cancelText="取消"
                     onConfirm={handleRestartHS}
                   >
-                    <Tooltip title="重启炉石并回到主界面待机，不会启动 AI 实测">
+                    <Tooltip title="重启炉石并回到主界面待机，不会启动实景评测">
                       <Button
                         size="small"
                         loading={busyAction === 'restart_hs' || Boolean(status?.restart_hs?.running)}
@@ -1274,8 +1398,8 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                     </Tooltip>
                   </Popconfirm>
                   <Popconfirm
-                    title="确认提前结束当前对局？"
-                    okText="确认结束"
+                    title="确认中止当前对局采样？"
+                    okText="确认中止"
                     okButtonProps={{ danger: true }}
                     cancelText="取消"
                     onConfirm={handleConcedeNow}
@@ -1287,7 +1411,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                       icon={<FlagBanner size={13.5} weight="duotone" />}
                       style={{ borderRadius: 8 }}
                     >
-                      结束当局
+                      中止本局采样
                     </Button>
                   </Popconfirm>
                 </div>
@@ -1337,17 +1461,17 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                 >
                   <div className="hs-eyebrow" style={{ marginBottom: 0 }}>
                     <Brain size={14} weight="bold" style={{ color: 'var(--hs-accent)' }} />
-                    <span>天梯策略与引擎配置</span>
+                    <span>评测策略与推理引擎配置</span>
                   </div>
                   <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 11 }}>
-                    {isMac ? 'macOS · HearthPilot' : 'Win · 盒子 / HearthPilot'}
+                    {isMac ? 'macOS · HearthPilot' : 'Win · 教师参考 / HearthPilot'}
                   </Tag>
                 </div>
 
                 {/* 1. 决策模式（对齐方案 A+C 高亮单选卡片） */}
                 <div>
                   <div className="hs-config-step-label">
-                    <span>1. 决策引擎模式</span>
+                    <span>1. 评测推理源</span>
                   </div>
                   <div className="hs-radio-card-grid" role="radiogroup" aria-label="决策模式">
                     <button
@@ -1378,8 +1502,8 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                         {isMac
                           ? '仅支持 Windows'
                           : boxOcrSelected
-                            ? 'OCR 面板识别出牌'
-                            : 'DOM 直读盒子推荐'}
+                            ? '教师参考源 · OCR 采集对照'
+                            : '教师参考源 · DOM 采集对照'}
                       </span>
                     </button>
 
@@ -1959,7 +2083,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                   </div>
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                      <div className="hs-eyebrow">实测统计与胜率</div>
+                      <div className="hs-eyebrow">评测采样与胜率</div>
                       {(status?.total_games ?? 0) > 0 && (
                         <Popconfirm
                           title="清零实测统计？"
@@ -2015,7 +2139,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                     </div>
                     <div className="hs-telemetry-sub">
                       本次 {status?.wins ?? 0}/{status?.games ?? 0}
-                      {status?.games ? ` (${status.win_rate}%)` : ''} · 早停 {status?.total_concede_count ?? status?.concede_count ?? 0} 场
+                      {status?.games ? ` (${status.win_rate}%)` : ''} · 归档 {sampleStats?.total_matches ?? 0} 局 · 早停 {status?.total_concede_count ?? status?.concede_count ?? 0} 场
                     </div>
                   </div>
                 </div>
@@ -2166,28 +2290,28 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                         </div>
                         <div style={{ minWidth: 0 }}>
                           <Text strong style={{ fontSize: 13, display: 'block', lineHeight: 1.3 }}>
-                            {advising ? '已开启只读推理参考，等待进入对局' : '等待进入我方出牌回合'}
+                            {advising ? '已开启只读推理与轨迹录制，等待进入对局' : '等待进入我方出牌回合'}
                           </Text>
                           <Text type="secondary" style={{ fontSize: 11.5 }}>
                             {advising
-                              ? '开局后将在炉石窗口左上角展示推理浮窗，并同步输出完整步骤链。'
+                              ? '开局后将在左上角展示推理浮窗，并逐回合旁路归档盘面快照供赛后复盘。'
                               : boxSelected
-                                ? '启动盒子并开始 AI 实测后，此处将实时同步出牌推荐与步骤链路。'
-                                : '在左侧选好决策模式与卡组后，点击「开始 AI 实测」或「只读推理参考」即可观测。'}
+                                ? '接入教师参考源后，此处将实时同步参考决策链路并录制对比轨迹。'
+                                : '在左侧选好评测推理源与卡组后，点击「只读推理与录制」或「开始实景评测」即可观测。'}
                           </Text>
                         </div>
                       </div>
                       {!advising && (
                         <Space size={6} wrap>
-                          <Tooltip title="调用迁移自前人开源项目的操作层进行实景策略验证，浮窗同步展示步骤日志。">
+                          <Tooltip title="实盘评测模型决策并自动旁路流式归档每步盘面至「样本与错题库」，供赛后复盘与定向加练。">
                             <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 11 }}>
-                              AI 实测 · 上游适配层
+                              AI 实测 · 旁路采样复盘
                             </Tag>
                           </Tooltip>
                           {!boxSelected && (
-                            <Tooltip title="完全不触碰鼠标，仅在炉石左上角浮窗实时展示模型推理建议。">
+                            <Tooltip title="完全不触碰鼠标，仅在左上角浮窗展示推理建议，同时旁路保存整局轨迹用于复盘对比。">
                               <Tag bordered={false} color="success" style={{ margin: 0, fontSize: 11 }}>
-                                只读推理 · 不交互
+                                只读旁路 · 零交互采样
                               </Tag>
                             </Tooltip>
                           )}
@@ -2199,7 +2323,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
               </div>
             </div>
 
-            {/* Live Execution Terminal (Fills Remaining Height — Zero Page Scroll) */}
+            {/* Live Execution Terminal + Recent Recorded Samples Quick Replay */}
             <div className="hs-bezel hs-deck-log-card">
               <div className="hs-bezel-inner">
                 <div
@@ -2213,113 +2337,264 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                     flexShrink: 0,
                   }}
                 >
-                  <div className="hs-eyebrow">
-                    <TerminalWindow size={14} weight="bold" />
-                    <span>实时执行日志流 ({filteredLogs.length})</span>
-                  </div>
+                  <Segmented
+                    size="small"
+                    value={terminalView}
+                    onChange={(v) => {
+                      const next = v as 'logs' | 'recent';
+                      setTerminalView(next);
+                      if (next === 'recent') void fetchRecentSamples();
+                    }}
+                    options={[
+                      {
+                        value: 'logs',
+                        label: (
+                          <Space size={5}>
+                            <TerminalWindow size={13} weight="bold" />
+                            <span>实时推理日志 ({filteredLogs.length})</span>
+                          </Space>
+                        ),
+                      },
+                      {
+                        value: 'recent',
+                        label: (
+                          <Space size={5}>
+                            <FolderOpen size={13} weight="bold" />
+                            <span>近期录制轨迹 ({sampleStats?.total_matches ?? recentSamples.length})</span>
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
 
                   <Space size={6} wrap>
-                    <Segmented
-                      size="small"
-                      value={logCategory}
-                      onChange={(v) => setLogCategory(v as typeof logCategory)}
-                      options={[
-                        { label: '全部', value: 'ALL' },
-                        { label: '策略', value: 'STRATEGY' },
-                        { label: '执行', value: 'EXEC' },
-                        { label: '告警', value: 'WARN' },
-                      ]}
-                    />
-                    <Input
-                      size="small"
-                      allowClear
-                      prefix={<MagnifyingGlass size={13} />}
-                      placeholder="搜索…"
-                      value={logSearch}
-                      onChange={(e) => setLogSearch(e.target.value)}
-                      style={{ width: 116, borderRadius: 7 }}
-                    />
-                    <Tooltip title="跟随滚动到底部">
-                      <Switch
-                        size="small"
-                        checked={autoScroll}
-                        onChange={setAutoScroll}
-                        checkedChildren="跟随"
-                        unCheckedChildren="暂停"
-                      />
-                    </Tooltip>
-                    <Tooltip title="复制最近日志">
-                      <Button size="small" icon={<Copy size={13} />} onClick={handleCopyLogs} />
-                    </Tooltip>
-                    <Button size="small" type="text" onClick={onClearLocalLogs}>
-                      清屏
-                    </Button>
+                    {terminalView === 'logs' ? (
+                      <>
+                        <Segmented
+                          size="small"
+                          value={logCategory}
+                          onChange={(v) => setLogCategory(v as typeof logCategory)}
+                          options={[
+                            { label: '全部', value: 'ALL' },
+                            { label: '策略', value: 'STRATEGY' },
+                            { label: '执行', value: 'EXEC' },
+                            { label: '告警', value: 'WARN' },
+                          ]}
+                        />
+                        <Input
+                          size="small"
+                          allowClear
+                          prefix={<MagnifyingGlass size={13} />}
+                          placeholder="搜索…"
+                          value={logSearch}
+                          onChange={(e) => setLogSearch(e.target.value)}
+                          style={{ width: 110, borderRadius: 7 }}
+                        />
+                        <Tooltip title="跟随滚动到底部">
+                          <Switch
+                            size="small"
+                            checked={autoScroll}
+                            onChange={setAutoScroll}
+                            checkedChildren="跟随"
+                            unCheckedChildren="暂停"
+                          />
+                        </Tooltip>
+                        <Tooltip title="复制最近日志">
+                          <Button size="small" icon={<Copy size={13} />} onClick={handleCopyLogs} />
+                        </Tooltip>
+                        <Button size="small" type="text" onClick={onClearLocalLogs}>
+                          清屏
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          size="small"
+                          icon={<ArrowsClockwise size={13} />}
+                          loading={loadingRecentSamples}
+                          onClick={() => void fetchRecentSamples()}
+                        >
+                          刷新
+                        </Button>
+                        {onOpenSampleLibrary && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            ghost
+                            onClick={() => onOpenSampleLibrary({ quickView: 'all' })}
+                          >
+                            打开完整样本与复盘库 →
+                          </Button>
+                        )}
+                      </>
+                    )}
                   </Space>
                 </div>
 
-                <div className="hs-terminal" ref={terminalRef}>
-                  {filteredLogs.length === 0 ? (
-                    <div
-                      style={{
-                        height: '100%',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        color: 'var(--hs-text-muted)',
-                      }}
-                    >
-                      暂无匹配的日志记录
-                    </div>
-                  ) : (
-                    filteredLogs.slice(-450).map((entry, idx) => {
-                      const text = entry.clean || entry.msg || entry.text || '';
-                      const ts = entry.t || entry.time || entry.ts || '--:--:--';
-                      const lvl = (entry.eff_level || entry.level || 'INFO').toUpperCase();
-                      const isStrategy = text.includes('[策略推荐]') || text.includes('[策略换牌]');
-                      const isExec =
-                        !isStrategy &&
-                        (text.includes('[执行]') ||
-                          text.includes('[操作确认]') ||
-                          text.includes('[操作失败]') ||
-                          text.includes('执行结果：') ||
-                          text.includes('执行成功') ||
-                          text.includes('推荐动作：'));
-                      const rowCls = isStrategy
-                        ? 'is-strategy'
-                        : lvl === 'ERROR'
-                          ? 'is-error'
-                          : lvl === 'WARN'
-                            ? 'is-warn'
-                            : isExec
-                              ? 'is-exec'
-                              : '';
-
-                      return (
-                        <div key={entry.seq ?? `${idx}-${ts}`} className={`hs-log-row ${rowCls}`}>
-                          <span style={{ color: 'var(--hs-text-muted)', flexShrink: 0 }}>{ts}</span>
-                          <span
-                            style={{
-                              flexShrink: 0,
-                              minWidth: 38,
-                              fontWeight: 600,
-                              color:
-                                lvl === 'ERROR'
-                                  ? '#ef4444'
-                                  : lvl === 'WARN'
-                                    ? '#f59e0b'
-                                    : isStrategy
-                                      ? 'var(--hs-accent)'
-                                      : 'var(--hs-text-secondary)',
-                            }}
+                {terminalView === 'recent' ? (
+                  <div className="hs-terminal hs-recent-samples-list">
+                    {recentSamples.length === 0 ? (
+                      <div className="hs-recent-samples-empty">
+                        <FolderOpen size={22} weight="duotone" style={{ opacity: 0.6 }} />
+                        <span>尚无已归档对局轨迹：开启「只读推理与录制」或「实景评测」后，每局结束自动落盘于此。</span>
+                        {onOpenSampleLibrary && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            ghost
+                            onClick={() => onOpenSampleLibrary({ quickView: 'all' })}
                           >
-                            {isStrategy ? 'AI' : lvl === 'INFO' ? 'EXEC' : lvl}
-                          </span>
-                          <span style={{ flex: 1 }}>{text}</span>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
+                            前往样本库导入历史 Power.log
+                          </Button>
+                        )}
+                      </div>
+                    ) : (
+                      recentSamples.map((item) => {
+                        const resMeta =
+                          item.result === 'WON'
+                            ? { label: '胜局', color: 'success' as const }
+                            : item.result === 'LOST'
+                              ? { label: '负局', color: 'error' as const }
+                              : item.result === 'CONCEDED'
+                                ? { label: '早停', color: 'warning' as const }
+                                : { label: '未完结', color: 'default' as const };
+                        const severeDrop = item.max_winrate_drop >= 20;
+                        return (
+                          <div key={item.match_id} className="hs-recent-sample-row">
+                            <div className="hs-recent-sample-main">
+                              <div className="hs-recent-sample-head">
+                                <Tag bordered={false} color={resMeta.color} style={{ margin: 0, fontWeight: 700, fontSize: 11 }}>
+                                  {resMeta.label}
+                                </Tag>
+                                <span className="hs-recent-sample-matchup">
+                                  {item.my_class_zh}
+                                  {item.my_deck_name ? `(${item.my_deck_name})` : ''}
+                                  {' vs '}
+                                  {item.opp_class_zh}
+                                  {item.opp_archetype ? `(${item.opp_archetype})` : ''}
+                                </span>
+                                {item.max_winrate_drop > 0 && (
+                                  <span
+                                    style={{
+                                      fontSize: 11,
+                                      fontWeight: severeDrop ? 700 : 500,
+                                      color: severeDrop ? 'var(--hs-danger)' : 'var(--hs-warning)',
+                                    }}
+                                  >
+                                    ΔV -{item.max_winrate_drop.toFixed(1)}% (T{item.max_drop_turn})
+                                  </span>
+                                )}
+                              </div>
+                              <div className="hs-recent-sample-sub">
+                                <span>{dayjs.unix(item.created_at).format('MM-DD HH:mm')}</span>
+                                <span>·</span>
+                                <span>{item.channel_label || item.channel}</span>
+                                <span>·</span>
+                                <span>{item.turns} 回合 / {item.steps_count} 步</span>
+                              </div>
+                            </div>
+                            <Space size={4} style={{ flexShrink: 0 }}>
+                              {onOpenSampleLibrary && (
+                                <Button
+                                  size="small"
+                                  onClick={() => onOpenSampleLibrary({ matchId: item.match_id })}
+                                >
+                                  回放盘面
+                                </Button>
+                              )}
+                              <Tooltip title="一键复制严格脱敏后的本地 AI 复盘 Prompt">
+                                <Button
+                                  size="small"
+                                  icon={<Copy size={12} />}
+                                  loading={copyingPromptId === item.match_id}
+                                  onClick={() => void handleQuickCopySamplePrompt(item.match_id)}
+                                >
+                                  Prompt
+                                </Button>
+                              </Tooltip>
+                              <Tooltip title="提取双方套牌并带入 FasterStone 定向自博弈加练">
+                                <Button
+                                  size="small"
+                                  type="primary"
+                                  ghost
+                                  icon={<Brain size={12} />}
+                                  loading={handoffLoadingId === item.match_id}
+                                  onClick={() => void handleQuickTrainSample(item.match_id)}
+                                >
+                                  加练
+                                </Button>
+                              </Tooltip>
+                            </Space>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : (
+                  <div className="hs-terminal" ref={terminalRef}>
+                    {filteredLogs.length === 0 ? (
+                      <div
+                        style={{
+                          height: '100%',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: 'var(--hs-text-muted)',
+                        }}
+                      >
+                        暂无匹配的日志记录
+                      </div>
+                    ) : (
+                      filteredLogs.slice(-450).map((entry, idx) => {
+                        const text = entry.clean || entry.msg || entry.text || '';
+                        const ts = entry.t || entry.time || entry.ts || '--:--:--';
+                        const lvl = (entry.eff_level || entry.level || 'INFO').toUpperCase();
+                        const isStrategy = text.includes('[策略推荐]') || text.includes('[策略换牌]');
+                        const isExec =
+                          !isStrategy &&
+                          (text.includes('[执行]') ||
+                            text.includes('[操作确认]') ||
+                            text.includes('[操作失败]') ||
+                            text.includes('执行结果：') ||
+                            text.includes('执行成功') ||
+                            text.includes('推荐动作：'));
+                        const rowCls = isStrategy
+                          ? 'is-strategy'
+                          : lvl === 'ERROR'
+                            ? 'is-error'
+                            : lvl === 'WARN'
+                              ? 'is-warn'
+                              : isExec
+                                ? 'is-exec'
+                                : '';
+
+                        return (
+                          <div key={entry.seq ?? `${idx}-${ts}`} className={`hs-log-row ${rowCls}`}>
+                            <span style={{ color: 'var(--hs-text-muted)', flexShrink: 0 }}>{ts}</span>
+                            <span
+                              style={{
+                                flexShrink: 0,
+                                minWidth: 38,
+                                fontWeight: 600,
+                                color:
+                                  lvl === 'ERROR'
+                                    ? '#ef4444'
+                                    : lvl === 'WARN'
+                                      ? '#f59e0b'
+                                      : isStrategy
+                                        ? 'var(--hs-accent)'
+                                        : 'var(--hs-text-secondary)',
+                              }}
+                            >
+                              {isStrategy ? 'AI' : lvl === 'INFO' ? 'EXEC' : lvl}
+                            </span>
+                            <span style={{ flex: 1 }}>{text}</span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>

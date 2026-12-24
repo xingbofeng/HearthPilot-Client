@@ -866,7 +866,7 @@ def render_status(s: dict, url: str = "") -> str:
     if det.get("rate") is not None:
         extra = f" (最近胜率 {_num(det.get('rate'))}% ×{_num(det.get('streak'))})"
     lines.append(
-        f"自动投降 {_flag(cd.get('enabled'))} · 胜率<"
+        f"早停阈值 {_flag(cd.get('enabled'))} · 胜率<"
         f"{_num(cd.get('threshold'))}% 连续 "
         f"{_num(cd.get('rounds'))} 回合{extra}"
     )
@@ -903,7 +903,7 @@ def render_status(s: dict, url: str = "") -> str:
 
     hl = s.get("human_like") or {}
     lines.append(
-        f"活人感   {_flag(hl.get('enabled'))}"
+        f"交互节拍 {_flag(hl.get('enabled'))}"
         f" · 看卡牌 {_flag(hl.get('hand_hover_enabled'))}"
         f" {_num(hl.get('post_delay_min'))}~{_num(hl.get('post_delay_max'))}s"
         f" · 悬停 {_num(hl.get('hover_min'))}~{_num(hl.get('hover_max'))}s"
@@ -2171,7 +2171,7 @@ def cmd_human_like_show(args, ctx: Ctx) -> int:
     return _print_section(
         ctx,
         "human_like",
-        "活人感",
+        "交互节拍",
         (
             ("enabled", "总开关"),
             ("hand_hover_enabled", "看卡牌（随机延时）"),
@@ -2209,7 +2209,7 @@ def cmd_concede_show(args, ctx: Ctx) -> int:
     return _print_section(
         ctx,
         "concede",
-        "自动投降",
+        "早停阈值",
         (
             ("enabled", "总开关"),
             ("threshold", "胜率阈值(%)"),
@@ -3649,7 +3649,7 @@ def cmd_serve_watchdog_status(args, ctx: Ctx) -> int:
             print("  在页面里手动点「开始对战」/「开启常驻」后恢复正常。")
         else:
             print(
-                f"  上次为手动停止自动化（{reason}，{at}）→ 常驻保持暂停；"
+                f"  上次为手动停止实盘评测（{reason}，{at}）→ 守护保持暂停；"
                 "控制台崩了看门狗仍会拉起"
             )
     else:
@@ -3727,7 +3727,7 @@ def _serve_stop(args, ctx: Ctx, record_manual: bool = True) -> int:
             # restart 的停自动化不是用户喊停：不能写手动标记，也别毁掉定时计划。
             stop_body.update({"_resident_internal": True, "keep_schedule": True})
         ctx.post("/api/stop", stop_body)
-        print("已请求停止自动化，等待它收尾……")
+        print("已请求停止实盘评测，等待收尾……")
         deadline = time.time() + 20
         while time.time() < deadline:
             s = ctx.get("/api/status")
@@ -4013,7 +4013,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(handler=cmd_prepare)
 
-    p = sub.add_parser("stop", parents=[common], help="停止自动化")
+    p = sub.add_parser("stop", parents=[common], help="停止实盘评测")
     p.add_argument(
         "--after-game", action="store_true", help="打完当前这一局再停（默认立即停）"
     )
@@ -4022,7 +4022,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "cancel",
         parents=[common],
-        help="急停：叫停正在点的「进对战/等界面」并停止自动化",
+        help="急停：叫停正在进行的进入流程并停止实盘评测",
     )
     p.set_defaults(handler=cmd_cancel)
 
@@ -4323,7 +4323,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(handler=cmd_delays_set)
 
     # ---- human-like
-    p = sub.add_parser("human-like", parents=[common], help="活人感（运行中可热改）")
+    p = sub.add_parser("human-like", parents=[common], help="交互节拍与延时（运行中可热改）")
     p.set_defaults(handler=cmd_human_like_show)
     hsub = p.add_subparsers(dest="action", metavar="<动作>")
     q = hsub.add_parser("show", parents=[common], help="显示当前配置")
@@ -4343,7 +4343,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ---- concede
     p = sub.add_parser(
-        "concede", parents=[common], help="自动投降配置 / 手动投降（concede now）"
+        "concede", parents=[common], help="胜率早停配置 / 手动结束本局（concede now）"
     )
     p.set_defaults(handler=cmd_concede_show)
     csub2 = p.add_subparsers(dest="action", metavar="<动作>")

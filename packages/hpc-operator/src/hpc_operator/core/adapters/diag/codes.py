@@ -39,14 +39,14 @@ CODES: dict[str, DiagSpec] = {
     "human.attack_interval_failed": DiagSpec(
         code="human.attack_interval_failed",
         default_level="ERROR",
-        summary="攻击活人感间隔采样失败",
+        summary="攻击节拍间隔采样失败",
         hint="检查 FSM_action._get_humanization_runtime() 返回类型与 sample_attack_interval 调用。",
         auto_report=True,
     ),
     "human.pause_failed": DiagSpec(
         code="human.pause_failed",
         default_level="ERROR",
-        summary="活人感延时执行失败",
+        summary="交互节拍延时执行失败",
         hint="检查 humanization runtime 与鼠标/快照上下文。",
         auto_report=True,
     ),
@@ -172,14 +172,14 @@ CODES: dict[str, DiagSpec] = {
     "noise.human_like": DiagSpec(
         code="noise.human_like",
         default_level="DEBUG",
-        summary="活人感常规动作与思考延时",
+        summary="交互节拍常规动作与步间延时",
         auto_report=False,
         is_noise=True,
     ),
     "noise.surrender_clear": DiagSpec(
         code="noise.surrender_clear",
         default_level="DEBUG",
-        summary="自动投降胜率未低于阈值",
+        summary="早停阈值检测胜率未低于阈值",
         auto_report=False,
         is_noise=True,
     ),
@@ -259,7 +259,7 @@ def classify_legacy_message(text: str, level: str = "INFO") -> tuple[str, str, b
     if _BOARD_FULL_RE.search(clean):
         return ("WARN", "exec.board_full", False)
 
-    if "活人感延时失败" in clean:
+    if "节拍延时异常" in clean or "活人感延时失败" in clean:
         if "cannot unpack non-iterable HumanizationRuntime object" in clean:
             return ("ERROR", "human.attack_interval_failed", False)
         return ("ERROR", "human.pause_failed", False)
@@ -303,13 +303,16 @@ def classify_legacy_message(text: str, level: str = "INFO") -> tuple[str, str, b
         return ("DEBUG", "noise.delay_end", True)
 
     if (
-        "活人感 延时" in clean
+        "交互节拍 延时" in clean
+        or "交互节拍：点击棋盘彩蛋" in clean
+        or "交互节拍：查看场上随从" in clean
+        or "活人感 延时" in clean
         or "活人感：点击棋盘彩蛋" in clean
         or "活人感：查看场上随从" in clean
     ):
         return ("DEBUG", "noise.human_like", True)
 
-    if "自动投降检测" in clean and "未低于阈值" in clean:
+    if ("早停阈值检测" in clean or "自动投降检测" in clean) and "未低于阈值" in clean:
         return ("DEBUG", "noise.surrender_clear", True)
 
     if clean.startswith("重试前刷新："):

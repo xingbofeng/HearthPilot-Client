@@ -293,12 +293,13 @@ class ArenaAutomationRunner:
         "launching_hs": "等待炉石客户端",
         "main_menu": "主菜单 · 进入竞技模式",
         "mode_select": "选择竞技场模式",
+        "resume_draft": "竞技场 · 恢复进行中选牌",
         "ticket_entry": "竞技场通票 / 金币入场",
         "awaiting_manual_entry": "等待手动入场",
         "hero_pick": "竞技场 · 选择英雄",
         "hero_confirm": "竞技场 · 确认英雄",
         "legendary_pick": "竞技场 · 首抓传说组合包",
-        "card_pick": "竞技场 · 自动选牌中",
+        "card_pick": "竞技场 · 选牌实测中",
         "redraft_pick": "地下竞技场 · 战败补牌",
         "redraft_cut": "地下竞技场 · 编辑套牌剔牌",
         "ready_up": "竞技场 · 备战就绪",
@@ -408,6 +409,11 @@ class ArenaAutomationRunner:
         self._pending_frames: int = 0
         self._pending_pick_sig: Optional[tuple[Any, ...]] = None
         self._pending_pick_rates: dict[int, float] = {}
+        self._confirmed_pick_sig: Optional[tuple[Any, ...]] = None
+        self._confirmed_pick_slot_id: Optional[tuple[int, str]] = None
+        self._confirmed_pick_slots: dict[int, str] = {}
+        self._confirmed_pick_until: float = 0.0
+        self._transient_unknown_misses: int = 0
         self._draft_audit_count: int = 0
         self._optimistic_hero_class: str = ""
         self._matches_played: int = 0
@@ -902,7 +908,7 @@ class ArenaAutomationRunner:
         if self.stop_requested:
             return None
         if box_stop_msg:
-            self._log("ERROR", f"[竞技场][盒子熔断] {box_stop_msg} 已立即停止挂机并禁止开下一把。")
+            self._log("ERROR", f"[竞技场][盒子熔断] {box_stop_msg} 已立即停止本轮实测并禁止开下一把。")
             self.request_stop("box_unavailable")
             return None
         if not completed:
@@ -1479,6 +1485,60 @@ class ArenaAutomationRunner:
             self._pending_pick_rates = {}
             self._decision_first_seen_sig = None
             self._decision_first_seen_mono = 0.0
+            self._transient_unknown_misses = 0
+
+    def _set_confirmed_pick_guard(
+        self,
+        prev_sig: tuple[Any, ...],
+        chosen_cand: DraftCandidate,
+        prev_candidates: tuple[DraftCandidate, ...] = (),
+        ttl_sec: float = 10.0,
+    ) -> None:
+        """Remember a pick already confirmed by `Arena.log` so server transition lag never triggers duplicate clicks."""
+        slots_map = {int(c.slot): str(c.card_id) for c in prev_candidates if c.card_id}
+        if not slots_map and len(prev_sig) >= 2 and isinstance(prev_sig[1], tuple):
+            slots_map = {idx: str(cid) for idx, cid in enumerate(prev_sig[1]) if cid}
+        with self._lock:
+            self._confirmed_pick_sig = prev_sig
+            self._confirmed_pick_slot_id = (int(chosen_cand.slot), str(chosen_cand.card_id))
+            self._confirmed_pick_slots = slots_map
+            self._confirmed_pick_until = time.monotonic() + max(0.0, float(ttl_sec))
+
+    def _clear_confirmed_pick_guard(self) -> None:
+        with self._lock:
+            self._confirmed_pick_sig = None
+            self._confirmed_pick_slot_id = None
+            self._confirmed_pick_slots = {}
+            self._confirmed_pick_until = 0.0
+
+    def _matches_confirmed_pick_guard(
+        self,
+        phase: DraftPhase,
+        candidates: tuple[DraftCandidate, ...],
+    ) -> bool:
+        with self._lock:
+            if self._confirmed_pick_until <= 0.0 or time.monotonic() >= self._confirmed_pick_until:
+                self._confirmed_pick_until = 0.0
+                return False
+            prev_sig = self._confirmed_pick_sig
+            slot_id = self._confirmed_pick_slot_id
+            prev_slots = dict(self._confirmed_pick_slots)
+        cur_sig = (phase, tuple(c.card_id for c in candidates))
+        if prev_sig is not None and cur_sig == prev_sig:
+            return True
+        if prev_sig is None or prev_sig[0] != phase or slot_id is None:
+            return False
+        cur_slots = {int(c.slot): str(c.card_id) for c in candidates}
+        chosen_slot, chosen_cid = slot_id
+        if cur_slots.get(chosen_slot) != chosen_cid:
+            return False
+        # Chosen card still occupies the exact same slot AND at least one sibling slot is unchanged -> stale screen.
+        same_others = sum(
+            1
+            for s, cid in prev_slots.items()
+            if s != chosen_slot and cur_slots.get(s) == cid
+        )
+        return same_others >= 1
 
     def _build_hsbox_dom_candidates(
         self,
@@ -1670,6 +1730,7 @@ class ArenaAutomationRunner:
         chosen_cand: DraftCandidate,
         is_hero: bool,
         is_confirm_step: bool = False,
+        prev_candidates: tuple[DraftCandidate, ...] = (),
     ) -> None:
         """Wait for `Arena.log` `pick_seq` or HSBox DOM offer to advance; keep sidebar alive across transition."""
         dom_client = self._active_dom_client() if (not is_hero and not is_confirm_step) else None
@@ -1689,6 +1750,10 @@ class ArenaAutomationRunner:
                 log_advanced = True
                 if not use_hsbox_dom:
                     self._clear_draft_overlay(keep_sidebar=True)
+                    if not is_hero and not is_confirm_step:
+                        self._set_confirmed_pick_guard(prev_sig, chosen_cand, prev_candidates)
+                    # Wait for Hearthstone's card-flip transition animation to finish before Frame 1 captures.
+                    self._sleep(0.45 if is_confirm_step else 0.85)
                     return
 
             if use_hsbox_dom:
@@ -1772,7 +1837,9 @@ class ArenaAutomationRunner:
         if is_hero:
             with self._lock:
                 self._optimistic_hero_class = chosen_cand.hero_class or chosen_cand.card_id
-        else:
+        elif not snap.get("draft_deck_id") and int(snap.get("pick_seq") or 0) == 0:
+            # Only use optimistic counting when Arena.log is NOT actively feeding this session;
+            # when Arena.log is active, `Client chooses:` is the sole authoritative counter.
             self.log_tracker.record_optimistic_pick(
                 chosen_cand.card_id,
                 hero_class=self._optimistic_hero_class,
@@ -1815,7 +1882,7 @@ class ArenaAutomationRunner:
         action_zh = (
             "只读选牌助手"
             if self.config.advising_only
-            else ("自动选牌与挂机" if self.config.auto_battle else "自动选牌")
+            else ("选牌与对局实测" if self.config.auto_battle else "选牌实测")
         )
         self._log(
             "SYS",
@@ -2058,11 +2125,25 @@ class ArenaAutomationRunner:
                 elif pending_nav_action == "mode_select" and perc.screen not in ("mode_select", "unknown"):
                     self._log("INFO", f"[操作确认][竞技场] 已切换到「{mode_zh}」")
                     pending_nav_action = ""
+                elif pending_nav_action == "resume_draft" and perc.screen in (
+                    "hero_pick",
+                    "legendary_pick",
+                    "card_pick",
+                    "redraft_cut",
+                    "ready_up",
+                ):
+                    self._log("INFO", "[操作确认][竞技场] 已恢复进行中的竞技场选牌界面")
+                    pending_nav_action = ""
 
                 if (
                     not awaiting_manual_entry
                     and (
-                        perc.screen == "ticket_entry"
+                        (
+                            perc.screen == "ticket_entry"
+                            and str((perc.extra or {}).get("ticket_action") or "") != "active_run_guard"
+                            and log_snap["draft_mode"]
+                            not in ("DRAFTING", "REDRAFTING", "EDITING_DECK", "ACTIVE_DRAFT_DECK")
+                        )
                         or (
                             perc.screen == "unknown"
                             and log_snap["draft_mode"] == "NO_ACTIVE_DRAFT"
@@ -2177,6 +2258,20 @@ class ArenaAutomationRunner:
                         break
                     continue
 
+                if perc.screen == "resume_draft":
+                    self._clear_confirmed_pick_guard()
+                    self._reset_stability()
+                    ticket_blocked_streak = 0
+                    ticket_click_fail_streak = 0
+                    self._set_stage("resume_draft", perc.note or "检测到进行中的竞技场选牌，点击「继续」恢复…")
+                    pt = perc.action_point or (1482, 828)
+                    self._log("INFO", f"[执行][竞技场] 检测到进行中的竞技场轮次，点击「继续」恢复选牌 ({pt[0]}, {pt[1]})")
+                    if self._click(pt[0], pt[1]):
+                        pending_nav_action = "resume_draft"
+                    if not self._sleep(1.8):
+                        break
+                    continue
+
                 if perc.screen != "ticket_entry":
                     ticket_blocked_streak = 0
                     ticket_click_fail_streak = 0
@@ -2196,6 +2291,30 @@ class ArenaAutomationRunner:
                         self._log("WARN", warn_log)
                         return self._sleep(max(1.0, self.config.poll_interval_sec))
 
+                    # Hard anti-duplicate-purchase invariant: NEVER spend Gold or Tavern Tickets
+                    # when Arena.log or lobby landmarks prove an unfinished run is already active!
+                    if ticket_act == "active_run_guard" or log_snap["draft_mode"] in (
+                        "DRAFTING",
+                        "REDRAFTING",
+                        "EDITING_DECK",
+                        "ACTIVE_DRAFT_DECK",
+                    ):
+                        if ticket_blocked_streak < 4:
+                            ticket_blocked_streak += 1
+                            self._set_stage(
+                                "resume_draft",
+                                "检测到已有进行中的竞技场轮次，等待「继续」按钮或选牌画面就绪（已禁止购票）…",
+                            )
+                            if not self._sleep(0.85):
+                                break
+                            continue
+                        if not _pause_for_manual_entry(
+                            "检测到当前已有进行中的竞技场轮次，已禁止购票/入场，请在炉石点击「继续」进入选牌后自动继续。",
+                            f"[竞技场][防重复购票保护] 检测到进行中的竞技场轮次（{log_snap['draft_mode'] or '已入场'}），已拦截购票/入场，转为等待进入选牌画面。",
+                        ):
+                            break
+                        continue
+
                     if ticket_act == "insufficient_gold":
                         if not _pause_for_manual_entry(
                             "账号金币不足，请手动处理入场（绝不点符文石），进选牌后自动继续。",
@@ -2206,19 +2325,19 @@ class ArenaAutomationRunner:
 
                     if ticket_act in ("open_gold_shop", "zero_tickets", "buy_gold_select", "buy_gold_confirm") and not self.config.auto_buy_ticket_gold:
                         if ticket_act in ("open_gold_shop", "zero_tickets"):
-                            note_msg = "当前 0 张通票，请手动购票入场（或开启金币购票），进选牌后自动继续。"
-                            warn_msg = "[竞技场] 当前账号 0 张旅店通票，且未开启「自动使用金币购买旅店通票」，已转为等待手动入场。"
+                            note_msg = "当前 0 张通票，请手动购票入场（或开启金币兑换通票），进选牌后继续评测。"
+                            warn_msg = "[竞技场] 当前账号 0 张旅店通票，且未开启「使用金币兑换通票」，已转为等待手动入场。"
                         else:
-                            note_msg = "未开启自动金币购票，请手动完成购票入场，进选牌后自动继续。"
-                            warn_msg = "[竞技场] 检测到金币购票弹窗，但未开启「自动使用金币购买旅店通票」，已转为等待手动入场。"
+                            note_msg = "未开启金币购票开关，请手动完成购票入场，进选牌后继续评测。"
+                            warn_msg = "[竞技场] 检测到金币购票弹窗，但未开启「使用金币兑换通票」，已转为等待手动入场。"
                         if not _pause_for_manual_entry(note_msg, warn_msg):
                             break
                         continue
 
                     if ticket_act in ("enter_ticket", "confirm_ticket") and not self.config.auto_new_ticket:
                         if not _pause_for_manual_entry(
-                            "未开启自动使用通票，请手动点击入场，进选牌后自动继续。",
-                            "[竞技场] 检测到旅店通票入场按钮，但未开启「自动使用旅店通票入场」，已转为等待手动入场。",
+                            "未开启通票入场开关，请手动点击入场，进选牌后继续评测。",
+                            "[竞技场] 检测到旅店通票入场按钮，但未开启「使用旅店通票入场」，已转为等待手动入场。",
                         ):
                             break
                         continue
@@ -2357,7 +2476,7 @@ class ArenaAutomationRunner:
                             ):
                                 break
                             continue
-                        self._log("INFO", f"[执行][竞技场] 自动点击入场 / 使用旅店通票 ({pt[0]}, {pt[1]})")
+                        self._log("INFO", f"[执行][竞技场] 点击入场 / 使用旅店通票 ({pt[0]}, {pt[1]})")
                         res_click = _click_ticket_or_retry(pt)
                         if res_click == "stop":
                             break
@@ -2397,7 +2516,7 @@ class ArenaAutomationRunner:
                             continue
                         self._log(
                             "INFO",
-                            f"[执行][竞技场] 自动使用 {gold_cost or 150} 金币购买旅店通票 ({pt[0]}, {pt[1]})",
+                            f"[执行][竞技场] 使用 {gold_cost or 150} 金币兑换旅店通票 ({pt[0]}, {pt[1]})",
                         )
                         res_click = _click_ticket_or_retry(pt)
                         if res_click == "stop":
@@ -2475,6 +2594,7 @@ class ArenaAutomationRunner:
                     continue
 
                 if perc.screen == "hero_confirm":
+                    self._clear_confirmed_pick_guard()
                     if not hero_pending:
                         if (perc.extra or {}).get("is_preview_modal"):
                             # Resumed after Ctrl+Q while Hearthstone is still on a blurred hero/legendary preview:
@@ -2499,9 +2619,37 @@ class ArenaAutomationRunner:
                     continue
 
                 if perc.screen in ("hero_pick", "legendary_pick", "card_pick") and perc.candidates:
+                    with self._lock:
+                        self._transient_unknown_misses = 0
                     phase = perc.draft_phase or ("HERO_PICK" if perc.screen == "hero_pick" else "CARD_PICK")
                     stage_key = "redraft_pick" if phase == "REDRAFT_PICK" else perc.screen
+
+                    # If Arena.log already confirmed the previous pick but Hearthstone's server is still
+                    # displaying the old 3 cards while fetching the next offer, wait cleanly without
+                    # re-scoring, flashing stale overlay scores, or re-clicking the already-picked card.
+                    if phase in ("CARD_PICK", "REDRAFT_PICK") and self._matches_confirmed_pick_guard(
+                        phase, perc.candidates
+                    ):
+                        self._note_draft_phase(phase)
+                        self._clear_draft_overlay(keep_sidebar=True)
+                        self._reset_stability()
+                        self._set_stage(stage_key, "已确认上一次选牌，等待炉石切换下一组候选卡…")
+                        if not self._sleep(0.35):
+                            break
+                        continue
+                    self._clear_confirmed_pick_guard()
+
                     self._set_stage(stage_key, perc.note)
+                    sig = (phase, tuple(c.card_id for c in perc.candidates))
+                    # Confirm multi-frame candidate stability BEFORE scoring & publishing overlay plaques
+                    # so mid-animation / single-frame OCR jitter never flashes a wrong score then jumps 1s later.
+                    if not self._confirm_candidate_stability(sig):
+                        self._note_draft_phase(phase)
+                        settle_dt = 0.45 if (perc.extra or {}).get("hsbox_fast_path") else 0.28
+                        if not self._sleep(settle_dt):
+                            break
+                        continue
+
                     eval_extra = dict(perc.extra or {})
                     if (
                         perc.screen == "legendary_pick"
@@ -2515,19 +2663,13 @@ class ArenaAutomationRunner:
                         except Exception:
                             pass
                     decision = self._evaluate_candidates(phase, perc.candidates, log_snap, extra=eval_extra)
-                    sig = (phase, tuple(c.card_id for c in perc.candidates))
-                    if not self._confirm_candidate_stability(sig):
-                        settle_dt = 0.50 if (perc.extra or {}).get("hsbox_fast_path") else 0.32
-                        if not self._sleep(settle_dt):
-                            break
-                        continue
 
-                    # Ensure newly refreshed draft plaques remain visibly displayed on the overlay
+                    # Ensure newly refreshed stable draft plaques remain visibly displayed on the overlay
                     # before the automatic pick click fires (prevents clicking before HUD paints).
                     dwell_sec = (
                         max(0.0, float(self.config.min_overlay_dwell_sec))
                         if self.config.min_overlay_dwell_sec is not None
-                        else (0.90 if self._click_fn is None else 0.0)
+                        else (0.75 if self._click_fn is None else 0.0)
                     )
                     if dwell_sec > 0.0:
                         with self._lock:
@@ -2569,6 +2711,7 @@ class ArenaAutomationRunner:
                             chosen_cand=chosen_cand,
                             is_hero=(perc.screen == "hero_pick"),
                             is_confirm_step=True,
+                            prev_candidates=perc.candidates,
                         )
                     else:
                         self._wait_for_pick_advance(
@@ -2576,6 +2719,7 @@ class ArenaAutomationRunner:
                             prev_sig=sig,
                             chosen_cand=chosen_cand,
                             is_hero=False,
+                            prev_candidates=perc.candidates,
                         )
                     continue
 
@@ -2659,11 +2803,12 @@ class ArenaAutomationRunner:
                     continue
 
                 if perc.screen == "ready_up":
+                    self._clear_confirmed_pick_guard()
                     self._reset_stability()
                     self._set_stage("ready_up", perc.note)
                     if not self.config.auto_battle:
                         self._stopped_reason = "draft_completed"
-                        self._log("SYS", "[竞技场] 30 张竞技场套牌已完成选牌，当前设置为「仅自动选牌」，已停在备战页。")
+                        self._log("SYS", "[竞技场] 30 张竞技场套牌已完成选牌，当前设置为「仅选牌实测」，已停在备战页。")
                         break
                     if self.stop_after_game and self._matches_played > 0:
                         self._stopped_reason = "stop_after_game"
@@ -2692,13 +2837,14 @@ class ArenaAutomationRunner:
                         break
                     post_box_err = self._box_unavailable_reason(before_queue=True)
                     if post_box_err:
-                        self._log("ERROR", f"[竞技场][盒子熔断] {post_box_err} 已禁止继续下一把并停止挂机。")
+                        self._log("ERROR", f"[竞技场][盒子熔断] {post_box_err} 已停止本轮竞技场实测。")
                         self._stopped_reason = "box_unavailable"
                         break
                     self._log("SYS", "[竞技场] 准备继续下一局竞技场对战…")
                     continue
 
                 if perc.screen == "rewards":
+                    self._clear_confirmed_pick_guard()
                     self._reset_stability()
                     claimed = self._claim_arena_rewards(perc)
                     if self.stop_requested:
@@ -2728,17 +2874,28 @@ class ArenaAutomationRunner:
                         break
                     if not self.config.auto_new_ticket:
                         self._stopped_reason = "run_rewards_claimed"
-                        self._log("SYS", "[竞技场] 本轮竞技场奖励已结算完毕，未开启自动入场，自动化已停止。")
+                        self._log("SYS", "[竞技场] 本轮竞技场奖励已结算完毕，未开启连续入场，评测任务已停止。")
                         break
                     self._log(
                         "SYS",
-                        f"[竞技场] 本轮奖励已领完，已开启自动入场，准备开启下一轮竞技场"
-                        f"（无票自动金币购票：{'开启' if self.config.auto_buy_ticket_gold else '关闭'}）…",
+                        f"[竞技场] 本轮奖励已领完，已开启连续入场，准备开启下一轮竞技场"
+                        f"（无票金币兑换通票：{'开启' if self.config.auto_buy_ticket_gold else '关闭'}）…",
                     )
                     continue
 
-                # Unknown / transition animation screen
-                self._reset_stability()
+                # Unknown / transition animation screen:
+                # Tolerate 1 transient OCR miss during active draft picking so a single animation sparkle
+                # frame does not repeatedly reset 1/2 -> 0/2 stability (still strictly requires 2 full matching frames).
+                with self._lock:
+                    keep_pending = (
+                        self._pending_sig is not None
+                        and self._transient_unknown_misses < 1
+                        and self._stage in ("hero_pick", "legendary_pick", "card_pick", "redraft_pick")
+                    )
+                    if keep_pending:
+                        self._transient_unknown_misses += 1
+                if not keep_pending:
+                    self._reset_stability()
                 self._set_stage(
                     self._stage if self._stage not in ("initializing", "loading_ocr") else "launching_hs",
                     perc.note,

@@ -12,7 +12,7 @@ from typing import Any, Optional
 _BATTLETAG_RE = re.compile(
     r"(?<![A-Za-z0-9_])([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})#(\d{4,6})\b"
 )
-_WIN_HOME_RE = re.compile(r"(?i)[A-Z]:\\Users\\[^\\/\s\"']+\\?")
+_WIN_HOME_RE = re.compile(r"(?i)[A-Z]:\\{1,2}Users\\{1,2}[^\\/\s\"']+(?:\\{1,2})?")
 _WIN_HOME_FWD_RE = re.compile(r"(?i)[A-Z]:/Users/[^/\s\"']+/?")
 _POSIX_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s\"']+/?")
 _PLAYER_NAME_RE = re.compile(r"(PlayerName=)([^\r\n]+)")
@@ -64,17 +64,29 @@ class Redactor:
 
         # 1. Explicit install/workspace paths first (longest match)
         for placeholder, raw_path in self._extra_paths:
-            for variant in (raw_path, raw_path.replace("\\", "/")):
-                if not variant:
+            seen_variants: set[str] = set()
+            for variant in (
+                raw_path,
+                raw_path.replace("\\", "/"),
+                raw_path.replace("\\", "\\\\"),
+            ):
+                if not variant or variant in seen_variants:
                     continue
+                seen_variants.add(variant)
                 pattern = re.compile(re.escape(variant), re.IGNORECASE)
                 out, n = pattern.subn(placeholder, out)
                 _bump("path", n)
 
         # 2. OS home paths
-        out, n = _WIN_HOME_RE.subn(
-            lambda m: "<HOME>\\" if m.group(0).endswith("\\") else "<HOME>", out
-        )
+        def _sub_win_home(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok.endswith("\\\\"):
+                return "<HOME>\\\\"
+            if tok.endswith("\\"):
+                return "<HOME>\\"
+            return "<HOME>"
+
+        out, n = _WIN_HOME_RE.subn(_sub_win_home, out)
         _bump("home_path", n)
         out, n = _WIN_HOME_FWD_RE.subn(
             lambda m: "<HOME>/" if m.group(0).endswith("/") else "<HOME>", out

@@ -1,6 +1,6 @@
 {
   "name": "hearthpilot-client-desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "HearthPilot-Client — Open-Source Model Training, Evaluation & Data-Collection Client for HearthPilot (Electron + Ant Design 5)",
   "main": "main.cjs",
   "author": "HearthPilot-Client",

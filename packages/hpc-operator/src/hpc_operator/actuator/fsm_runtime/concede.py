@@ -283,7 +283,7 @@ def maybe_concede(fsm, snapshot) -> bool:
     if guard:
         fsm._concede_last_turn = turn
         fsm._concede_streak = 0
-        fsm.manual_controller.output(f"[SYS] 自动投降检测：{guard}。")
+        fsm.manual_controller.output(f"[SYS] 早停阈值检测：{guard}。")
         return False
     if not uses_box:
         turn_reader = getattr(fsm, "decision_engine_win_rate_for_turn", None)
@@ -300,7 +300,7 @@ def maybe_concede(fsm, snapshot) -> bool:
                 break
             if attempt < fsm._CONCEDE_MAX_ATTEMPTS:
                 fsm.manual_controller.output(
-                    f"[SYS] 自动投降检测：AI胜率没读到（第 {attempt}/{fsm._CONCEDE_MAX_ATTEMPTS} 次），"
+                    f"[SYS] 早停阈值检测：AI胜率未读到（第 {attempt}/{fsm._CONCEDE_MAX_ATTEMPTS} 次），"
                     f"{fsm._CONCEDE_RETRY_WAIT:.1f}s 后重试……"
                 )
                 time.sleep(fsm._CONCEDE_RETRY_WAIT)
@@ -309,17 +309,17 @@ def maybe_concede(fsm, snapshot) -> bool:
     fsm._concede_last_check = turn
     if rate is None:
         fsm.manual_controller.output(
-            f"[SYS] 自动投降检测：本回合（第 {turn} 回合）AI胜率读取失败，"
+            f"[SYS] 早停阈值检测：本回合（第 {turn} 回合）AI胜率读取失败，"
             f"已重试 {fsm._CONCEDE_MAX_ATTEMPTS} 次，跳过本次检测。"
         )
         if fsm._concede_streak:
-            fsm.manual_controller.output("[SYS] 自动投降检测：连续计数清零。")
+            fsm.manual_controller.output("[SYS] 早停阈值检测：连续计数清零。")
         fsm._concede_streak = 0
         return False
     if rate < cfg["threshold"]:
         fsm._concede_streak += 1
         fsm.manual_controller.output(
-            f"[SYS] 自动投降检测：AI胜率 {rate:.1f}%（阈值 {cfg['threshold']:.0f}%，连续低于 {fsm._concede_streak} 回合）"
+            f"[SYS] 早停阈值检测：AI胜率 {rate:.1f}%（阈值 {cfg['threshold']:.0f}%，连续低于 {fsm._concede_streak} 回合）"
         )
         if fsm._concede_streak >= cfg["rounds"]:
             fsm._concede_triggered = True
@@ -327,7 +327,7 @@ def maybe_concede(fsm, snapshot) -> bool:
     else:
         fsm._concede_streak = 0
         fsm.manual_controller.output(
-            f"[SYS] 自动投降检测：AI胜率 {rate:.1f}%（阈值 {cfg['threshold']:.0f}%，未低于阈值，连续计数清零）"
+            f"[SYS] 早停阈值检测：AI胜率 {rate:.1f}%（阈值 {cfg['threshold']:.0f}%，未低于阈值，连续计数清零）"
         )
     return False
 
@@ -337,6 +337,11 @@ def do_concede(fsm, reason=None) -> None:
     try:
         from hpc_operator.telemetry import cumulative_stats
         cumulative_stats.record_concede()
+    except Exception:
+        pass
+    try:
+        from hpc_operator.telemetry.sample_library import note_live_concede
+        note_live_concede(str(reason or "持续低胜率"))
     except Exception:
         pass
     fsm.manual_controller.output(f"[SYS] {reason or '持续低胜率'}，开始自动认输……")

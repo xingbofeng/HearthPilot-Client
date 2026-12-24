@@ -68,13 +68,13 @@ function Result({ value }: { value: Operation['result'] }) {
 function HudOperations({ rows }: { rows: Operation[] }) {
   return (
     <section>
-      <h2><TerminalWindow size={14} />操作日志</h2>
+      <h2><TerminalWindow size={14} />决策与采样流</h2>
       {rows.map(({ time, action, result }, index) => (
         <div key={index} className="hud-row" data-active={result === '执行中'}>
           <time>{compactTime(time)}</time><span>{action}</span><Result value={result} />
         </div>
       ))}
-      {!rows.length && <div className="hud-empty">等待首次操作</div>}
+      {!rows.length && <div className="hud-empty">等待首次决策采样</div>}
     </section>
   );
 }
@@ -161,12 +161,12 @@ function MatchPanel({ data }: { data: Extract<OverlayData, { kind: 'match' }> })
 
   const [first, ...next] = plan.steps;
   const fallbackAdvice = standby
-    ? statusHint || '备战中，等待进入对局…'
+    ? statusHint || '录制就绪，等待进入对局…'
     : phase === '对手回合'
-      ? (automatic ? '等待对手操作，轮到我方回合继续实测' : '等待对手操作，轮到我方刷新推理参考')
+      ? (automatic ? '等待对手回合结束，轮到我方继续评测采样' : '等待对手回合结束，轮到我方刷新推理参考')
       : phase === '起手换牌'
         ? '正在分析起手手牌并准备换牌…'
-        : '等待推荐…';
+        : '等待策略推理…';
   const rawAdvice = first || plan.mulliganSummary || fallbackAdvice;
 
   useOverlayLayoutSync(panel, dark, [automatic, compact, stopping, error]);
@@ -174,7 +174,7 @@ function MatchPanel({ data }: { data: Extract<OverlayData, { kind: 'match' }> })
   return (
     <ConfigProvider theme={{ algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm }}>
       <aside className="match-hud" data-compact={compact || undefined} ref={panel}>
-        <HudHeader status={automatic ? (data.stopAfterGame ? '本局停' : '实测') : '只读'}>
+        <HudHeader status={automatic ? (data.stopAfterGame ? '归档停' : 'REC·评测') : 'REC·只读'}>
           {automatic && (
             <Button danger size="small" loading={stopping} icon={<Stop size={11} weight="fill" />}
               onClick={stop}>

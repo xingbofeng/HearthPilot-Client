@@ -1,7 +1,7 @@
 <div align="center">
   <img src="frontend/public/logo.png" alt="HearthPilot-Client Logo" width="112" height="112" />
   <h1>HearthPilot-Client</h1>
-  <p><strong>An Unofficial Open-Source Model Training &amp; Evaluation Client for <a href="https://github.com/AmazingAmbudance/HearthPilot">HearthPilot</a> — Built for PyTorch RL Benchmarking, Trajectory Data Collection &amp; Electron Architecture Study</strong></p>
+  <p><strong>An Unofficial Open-Source AI Model Training, Evaluation &amp; Post-Match Replay Client for <a href="https://github.com/AmazingAmbudance/HearthPilot">HearthPilot</a> — Built for PyTorch RL Self-Play, Multi-Channel Trajectory Sampling, Hard-Case Review &amp; Electron Architecture Study</strong></p>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p>
     <a href="https://github.com/xingbofeng/HearthPilot-Client/releases/latest"><img src="https://img.shields.io/github/v/release/xingbofeng/HearthPilot-Client?display_name=tag&label=Latest%20Release&color=16a34a" alt="Latest Release" /></a>
@@ -24,27 +24,29 @@
 > **Important Notice · Project Scope, Code Provenance & Legal Disclaimer (Please Read Carefully)**
 >
 > 1. **Strictly for Personal Technology Learning & Model Evaluation**: This repository is positioned as an **unofficial open-source Model Training & Evaluation Client** for [`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot), created solely for personal learning and open-source study of **AI, Machine Learning (PyTorch deep learning / reinforcement learning & neural search), Python engineering, and cross-platform Electron desktop development**.
-> 2. **Evaluation Harness Purpose, Training Data Collection & Operation-Layer Provenance (Important Notice)**:
->    - **Real-Environment Evaluation Harness**: All live execution / state-machine verification capabilities in the client exist strictly as an **end-to-end evaluation harness to measure the quality of trained `HearthPilot` checkpoints and external policies**, capture decision logs and trajectory data (`.jsonl.zst`), and diagnose rule/edge-case regressions to verify model generalization.
->    - **External Box Adapter for Training Data & Baseline Comparison**: The optional Windows NetEase Box DOM adapter is used strictly to **collect teacher reference decisions as offline training data (imitation learning / behavior cloning) and serve as a comparison baseline** for evaluating trained models.
+> 2. **Evaluation Harness Purpose, Post-Match Replay Sampling & Operation-Layer Provenance (Important Notice)**:
+>    - **Real-Environment Evaluation & Post-Match Replay Harness**: All live evaluation execution and read-only probe capabilities exist strictly as an **end-to-end model evaluation and trajectory capture harness** to inspect trained `HearthPilot` checkpoints, passively archive bounded `.jsonl.zst` board trajectories for post-match blunder review, and feed hard cases directly back into `FasterStone` self-play training.
+>    - **External Box Adapter for Reference Trajectories & Baseline Comparison**: The optional Windows NetEase Box (DOM/OCR) adapter is used strictly to **collect teacher reference trajectories for offline imitation learning / behavior cloning and provide a turn-by-turn comparison baseline** in the Sample & Hard-Case Library.
 >    - **Operation-Layer Provenance**: The author's own study and engineering focus is strictly on the offline simulator wrapper (`hpc-sim-pilot`), local training & mirrored paired-evaluation workbench, zero-source `.pt2` model export, MIT-licensed policy evaluation protocol (`hpc-protocol`), and portless Electron desktop shell. **All operation-layer and UI-interaction code in this repository (`packages/hpc-operator/` and related external adapters) is ported and assembled from predecessor open-source projects ([`hslegend-arriver`](https://gitee.com/donaldyip/hslegend-arriver), `HSArriver-Moyu`, and `AutoHS`)—the author did NOT write or produce original game operation-layer code**, and keeps it solely for model evaluation verification, read-only `Power.log` state-machine parsing, and offline replay testing (`scripts/replay_pilot.py`).
 > 3. **Permanently Free · No Money, Paid Services, Sponsorships, or Donations Accepted (Important Notice)**: This project is 100% free and open source. **The author does NOT accept any form of money, paid customization, donations, tips, paid groups, sponsorships, or commercial engagements.** Any channel charging fees or selling services under this project's name is unauthorized and fraudulent.
 > 4. **No Commercial or ToS-Violating Use**: This project does not modify, inject into, or reverse-engineer game client memory or network protocols. **Any commercial use, paid boosting/leveling service, mass deployment, or activity violating the *Hearthstone* / Blizzard / NetEase EULA or third-party software terms is strictly prohibited.** This project neither encourages nor supports online ranked rule violations.
-> 5. **User Responsibility & Rights-Holder Contact**: Users bear sole responsibility for how they use the source code; the author and contributors accept no liability for any direct or indirect consequences. If any rights holder believes content in this repository is inappropriate, please open a GitHub Issue and we will promptly cooperate to modify or remove the relevant module. If you do not agree with these terms, please stop cloning, compiling, or studying this project and delete local copies.
+> 5. **Mandatory First-Launch Agreement & 100% Local Zero-Telemetry Privacy**: On first launch, the client presents a mandatory **AI Research & Non-Commercial User Agreement Gate** (`ComplianceAgreementGate`) requiring explicit confirmation of all 3 compliance commitments before entering (declining exits cleanly). All training, trajectory archives, and replay data stay 100% local with zero telemetry; batch `.zip` sample exports, AI review prompts, and diagnostic logs enforce automatic PII redaction (stripping BattleTags, player nicknames, host paths, and sensitive environment variables).
+> 6. **User Responsibility & Rights-Holder Contact**: Users bear sole responsibility for how they use the source code; the author and contributors accept no liability for any direct or indirect consequences. If any rights holder believes content in this repository is inappropriate, please open a GitHub Issue and we will promptly cooperate to modify or remove the relevant module. If you do not agree with these terms, please stop cloning, compiling, or studying this project and delete local copies.
 
 ---
 
 ## Overview
 
-**HearthPilot-Client** (`HPC`) is an **unofficial, independent third-party Model Training & Evaluation Client** built around the upstream open-source project **[`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot)** (not officially affiliated with or maintained by the upstream `HearthPilot` repository). Supporting **macOS Apple Silicon (`arm64`)** and **Windows 10 / 11 (`x64`)**, it wraps `HearthPilot` and `FasterStone` with a cross-platform Electron UI covering the full research loop: **trajectory data collection → offline self-play training → same-seed mirrored paired evaluation → end-to-end model verification**.
+**HearthPilot-Client** (`HPC`) is an **unofficial, independent third-party AI Model Training, Evaluation & Post-Match Replay Client** built around the upstream open-source project **[`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot)** (not officially affiliated with or maintained by the upstream `HearthPilot` repository). Supporting **macOS Apple Silicon (`arm64`)** and **Windows 10 / 11 (`x64`)**, it wraps `HearthPilot` and `FasterStone` with a cross-platform Electron UI covering the full research loop: **multi-channel trajectory capture & hard-case review → targeted offline self-play training → same-seed mirrored paired evaluation → end-to-end model verification**.
 
 Key evaluation and engineering topics covered in this workspace:
 
 - **Offline Simulation & Local Model Training Center (PyTorch / ExIt / Gumbel)**: Built on top of the high-speed offline simulator `FasterStone` and upstream [`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot), offering a desktop UI for online self-play and offline rollout training, hardware backend detection (Apple Silicon `Metal MPS`, Windows NVIDIA `cu132`/`cu128`/`cu124`, or `CPU`), time-budgeted round planning, 30-card deckstring validation, round-level pause/resume, and `.zip` experiment archives.
+- **Bounded-Memory Sample & Hard-Case Library with Redacted AI Review**: Passively streams per-step board snapshots across `HearthPilot` (live & read-only overlay), NetEase Box (DOM & OCR), Open SDK / built-in rule policies, and 256 KB-chunked offline `Power.log` imports directly to disk (`.jsonl.zst` + SQLite WAL index + dual count/MB ring-quota eviction, zero unbounded memory growth). Supports 3-column turn/board/candidate replay, multi-select PII-redacted `.zip` batch export, zero-API local Claude Code / Codex review prompts (`analysis.jsonl` roundtrip), Hard-Case Benchmark regression checks, and automatic opponent 30-card archetype inference for one-click targeted `FasterStone` self-play training.
 - **Same-Seed Mirrored Paired Evaluation & End-to-End Verification**: Eliminates draw-order variance offline by running baseline and candidate models across identical seeds with swapped first/second player turns (40–500 simulated games), reporting net win-rate delta (`pp`), McNemar significance `p`-values, going-first/second splits, and learning curves; complements offline benchmarks with a read-only overlay and real-environment evaluation harness to inspect checkpoint quality (`.pt` / `.pt2`), surface edge-case flaws, and record diagnostic trajectories.
 - **Training Data Collection & Reference Baseline (Optional Box DOM Adapter)**: Optionally connects to the NetEase Box DOM channel on Windows to **collect reference policy trajectories as offline training data (imitation learning / behavior cloning)** and provide a side-by-side comparison baseline against trained checkpoints.
 - **Model Engineering & Zero-Source Portable Graphs (`.pt2`)**: Includes a PyTorch 2 `torch.export` packaging and numerical parity verifier (`scripts/export_portable_model.py`) for exporting modified Python neural networks as standalone `.pt2` inference graphs, alongside isolated management for experimental community `HearthPilot` branches (`.zip` or Git) without overwriting the built-in baseline.
-- **Arena Experiment Workbench (Multi-Source Weighted Draft Scorer & Evaluation Overlay)**: Inspired by [`Firestone`](https://github.com/Zero-to-Heroes/firestone), [`HdtArenaHelper`](https://github.com/dokson/HdtArenaHelper), and [`Arena-Tracker`](https://github.com/supertriodo/Arena-Tracker), supports four selectable draft sources — defaulting to **Multi-Source Fusion (Firestone + HSReplay ONLY, strictly excluding NetEase Box)** with independent per-source Leave-One-Out empirical-Bayes shrinkage, robust MAD logistic normalization, 23-feature L2 ridge backstop, Firestone `outside_bucket` debiasing & 6+ win pick-rate tie-breaking, HSReplay measured 1+3 package win rates, class-aware mana curves, bidirectional synergies, and class-availability-damped dead-card penalties; provides a pixel-aligned low-latency evaluation overlay showing both weighted and per-source scores, multi-source divergence audit logs, and optional Windows NetEase Box DOM combat handoff with strict ticket/gold safety gates (Runestones strictly prohibited; see [Arena Multi-Source Draft Algorithm Guide (Chinese)](docs/ARENA_DRAFT_ALGORITHM.md)).
+- **Arena Experiment Workbench (Multi-Source Weighted Draft Scorer & Evaluation Overlay)**: Inspired by [`Firestone`](https://github.com/Zero-to-Heroes/firestone), [`HdtArenaHelper`](https://github.com/dokson/HdtArenaHelper), and [`Arena-Tracker`](https://github.com/supertriodo/Arena-Tracker), supports four selectable draft sources — defaulting to **Multi-Source Fusion (Firestone + HSReplay ONLY, strictly excluding NetEase Box)** with independent per-source Leave-One-Out empirical-Bayes shrinkage, robust MAD logistic normalization, 23-feature L2 ridge backstop, Firestone `outside_bucket` debiasing & 6+ win pick-rate tie-breaking, HSReplay measured 1+3 package win rates, class-aware mana curves, bidirectional synergies, and class-availability-damped dead-card penalties; provides a pixel-aligned low-latency evaluation overlay (publishing scores only after 2-frame stability to prevent mid-animation flicker, showing both weighted and per-source scores), active-draft resume (`Continue`) & anti-duplicate-ticket safety locks, multi-source divergence audit logs, and optional Windows NetEase Box DOM baseline comparison with strict ticket/gold safety gates (Runestones strictly prohibited; see [Arena Multi-Source Draft Algorithm Guide (Chinese)](docs/ARENA_DRAFT_ALGORITHM.md)).
 - **MIT Open Policy Evaluation Protocol (`hpc-protocol`)**: Enables ML and algorithm learners to test pure-Python heuristic search, MCTS, RL services, or LLM HTTP endpoints without PyTorch or `.NET` boilerplate via [`packages/hpc-strategy-template`](packages/hpc-strategy-template) and run unified offline/client head-to-head benchmarks with `eval_sim.py`.
 - **Cross-Platform Desktop Engineering & Portless IPC**: Demonstrates Electron 34 + React 18 + Ant Design 5 communicating with an embedded Python 3.12 / `.NET 10` backend purely over stdio NDJSON JSON-RPC (zero local network ports), paired with renderer crash diagnostics (`render-guard.cjs`) and atomic concurrent SQLite configuration storage.
 - **Read-Only Log State Machine & Offline Replay (Ported from `hslegend-arriver`)**: Refactors community-originated `Power.log` / `Decks.log` incremental state tracking and read-only HUD visualization for offline replay verification (`scripts/replay_pilot.py`) and study of complex game-log events (Discover, Choose One, `RESET_GAME` timeline reconstruction).
@@ -115,32 +117,27 @@ make test
 uv run python -m hpc_operator.guardian.selfcheck
 ```
 
-### 3. Local Training, Paired Evaluation & Experimental Model Branches
+### 3. Local Training, Sample Replay & Paired Evaluation (Desktop Workbench)
 
-Open the **Model Training** view in the desktop workbench (on macOS, select **Training-Only Mode** on startup to skip desktop permissions):
+On first launch, tick all 3 commitments on the **Research & Non-Commercial User Agreement Gate** (on macOS, you can then choose **Training-Only Mode** to skip desktop permissions):
 
-- **Offline Self-Play & Rollout Training**: Run ExIt / Gumbel self-play or offline trajectory training with custom 30-card deckstrings, pause/resume, VRAM cleanup, and checkpoint archiving.
+- **Offline Self-Play & Rollout Training (`Model Training & Evaluation`)**: Run ExIt / Gumbel self-play or offline trajectory training with custom 30-card deckstrings, pause/resume, VRAM cleanup, and checkpoint archiving.
 - **Mirrored Paired Evaluation**: Compare a baseline checkpoint (e.g. `R12a`) against a candidate model under identical seeds with swapped turn order across the 52-deck pool or a targeted single deck, producing win-rate delta (`pp`), McNemar `p`-value, and learning curves.
+- **Sample & Replay Library (Top-Level Navigation & Closed-Loop Retraining)**: View live passive-recording status and recent trajectories directly from the home **Evaluation & Recording Workbench**, jump to the top-level **Sample & Replay Library** to inspect board-by-board replays or import historical `Power.log` files, export PII-redacted `.zip` archives or local AI review prompts, and hand off blunder matchups directly into `FasterStone` targeted self-play training.
 - **Custom Models & Isolated `HearthPilot` Forks**: Import fine-tuned `.pt` weights, zero-source `.pt2` portable packages, or isolated experimental `HearthPilot` forks under `data/custom_pilots/`. See the detailed technical guide:
 
 👉 **[Custom Models & Experimental HearthPilot Engines Guide (Chinese)](docs/CUSTOM_MODELS.md)**
 
 ### 4. Arena Experiment Workbench (Multi-Source Weighted Draft Scorer & Overlay)
 
-Open **AI Evaluation Workbench → Arena** to explore Arena draft scoring models and cross-platform overlay geometry:
+Open **Evaluation & Recording Workbench → Arena** to explore Arena draft scoring models and cross-platform overlay geometry:
 
-<<<<<<< HEAD
-- **Public-Stats Draft Scorer (`hpc_strategies.arena`)**: Fetches live HSReplay public Arena stats (with 24h local caching) and combines Bayesian win-rate shrinkage, L2 ridge-regression calibration (`fit_ridge.py`), mana-curve fit, synergy deltas, and legendary package (1+3) averages, falling back cleanly to local `cards.json` heuristics offline.
-- **Cross-Platform Read-Only Draft Overlay**: Parses `Arena.log` incrementally to display live drafted cards and mana curves, rendering pixel-aligned candidate plaques across Hero Pick, Legendary Package Pick, and Card Pick screens without touching the mouse (macOS & Windows).
-- **Windows External Adapter Data Collection & Baseline Comparison**: Optionally pairs with the Windows external adapter (NetEase Box DOM) to collect reference decision data for offline training and compare draft-to-match policies under identical conditions, guarded by opt-in Tavern Ticket / Gold safety gates (never touches Runestones).
-=======
 - **Multi-Source Weighted Draft Scorer (`hpc_strategies.arena`)**: Switch between **Multi-Source Fusion (default: Firestone + HSReplay only, strictly excluding NetEase Box)**, **Firestone**, **HSReplay**, and **NetEase Box (Windows only)**. Combines per-source Leave-One-Out Bayesian shrinkage, MAD logistic standardization, 23-feature ridge calibration (`fit_ridge.py`), Firestone `outside_bucket` debiasing, HSReplay 1+3 package win rates, class-aware curves, bidirectional synergies, and dead-card penalties. Full formulas, ablation benchmarks, and audit log schema:
 
 👉 **[Arena Multi-Source Draft Algorithm Guide (Chinese)](docs/ARENA_DRAFT_ALGORITHM.md)**
 
-- **Low-Latency Draft Overlay & Divergence Audit Logs**: Syncs live drafted cards and mana curves via `Arena.log`, renders pixel-aligned candidate plaques showing weighted totals + per-source scores, and records every pick's Firestone / HSReplay / NetEase Box comparison to `logs/arena_draft_*.jsonl`.
-- **Windows External Adapter Handoff**: Decouples draft source from combat automation on Windows (allowing Multi-Source Fusion drafting + NetEase Box DOM combat), guarded by opt-in Tavern Ticket / Gold safety gates (never touches Runestones).
->>>>>>> 6dff46d (feat(arena,operator,ui): add Firestone+HSReplay multi-source Arena fusion, low-latency overlay, audit logs, and resilience fixes)
+- The **low-latency draft overlay** reads `Arena.log` incrementally to show the drafted cards and mana curve. Scores publish only after 2-frame stability confirmation (preventing mid-animation flicker), unfinished drafts resume cleanly via the `Continue` lobby button, and available source scores & disagreements are logged for each pick in `logs/arena_draft_*.jsonl`.
+- The **Windows external adapter** lets you configure draft scoring and match baseline sampling independently (e.g., drafting with Multi-Source Fusion while using NetEase Box DOM as a reference-policy comparison & training-data baseline). Tavern Ticket and Gold options are off by default, active runs enforce a hard anti-duplicate-purchase lock, and Runestones are strictly excluded.
 
 ### 5. Implementing a Custom Research Policy (MIT Open SDK)
 
@@ -161,7 +158,7 @@ To benchmark your own Python heuristic, tree search, RL service, or LLM HTTP end
    ```bash
    uv run python packages/hpc-strategy-template/eval_sim.py --deck1 打脸法 --deck2 艾雅贼 --seeds 10
    ```
-3. Optionally mount the plugin directory, `.zip`, or remote HTTP service in **AI Evaluation Workbench → Switch Engine → Manage External Strategies** for read-only decision inspection.
+3. Optionally mount the plugin directory, `.zip`, or remote HTTP service in **Evaluation & Recording Workbench → Switch Engine → Manage External Strategies** for read-only decision inspection.
 
 ---
 
@@ -203,6 +200,7 @@ HearthPilot-Client/
 │   ├── match-overlay.cjs              #   Cross-platform read-only decision HUD
 │   └── engine/                        #   Modular Python desktop service backend
 │       ├── rpc_server.py              #     stdio NDJSON request dispatcher
+│       ├── samples.py                 #     Sample & Replay Library RPCs, offline import & redacted export
 │       ├── training.py                #     Training, paired evaluation & model registry RPCs
 │       ├── arena.py                   #     Arena draft scoring, read-only overlay & experiment RPCs
 │       ├── plugins.py                 #     Open SDK external policy lifecycle RPCs
@@ -210,8 +208,8 @@ HearthPilot-Client/
 │       └── ...                        #     Legacy session adapters migrated from hslegend-arriver
 │
 ├── frontend/                          # React 18 + TypeScript + Ant Design 5 workbench UI
-│   ├── src/components/                #   Training center, evaluation reports, read-only HUD & settings
-│   └── tests/                         #   Frontend & Electron bridge unit tests
+│   ├── src/components/                #   Agreement gate, recording workbench, sample library, training & HUD
+│   └── tests/                         #   Frontend, agreement gate, sample library & Electron bridge tests
 │
 ├── packages/                          # 5 decoupled uv workspace packages
 │   ├── hpc-protocol/               #   [MIT] Open policy contracts & trajectory recording format
@@ -219,7 +217,7 @@ HearthPilot-Client/
 │   ├── hpc-sim-pilot/              #   [AGPL-3.0] HearthPilot bridge, .pt2 export, training & eval
 │   │   ├── dotnet/                    #     HpcSimHost (.NET 10 offline simulation host)
 │   │   └── vendor/HearthPilot/        #     [Git Submodule] Upstream AmazingAmbudance/HearthPilot
-│   ├── hpc-operator/               #   [GPL-3.0] Log parser & interaction layer ported from hslegend-arriver
+│   ├── hpc-operator/               #   [GPL-3.0] Log parser, bounded sample library (telemetry/sample_library) & interaction layer
 │   └── hpc-strategies/             #   [GPL-3.0] Heuristic baselines, Arena statistical scorer & migrated adapters
 │
 ├── scripts/                           # Offline replay, export, build & upstream sync utilities
@@ -231,6 +229,7 @@ HearthPilot-Client/
 │
 └── tests/                             # Offline replay & regression test suite
     ├── fixtures/                      #   Offline Power.log state-machine fixtures
+    ├── test_sample_library.py         #   Bounded sample library, PII redaction, import & handoff tests
     ├── test_training_center.py        #   Training, paired eval, pause/resume & model registry tests
     ├── test_portable_model.py         #   .pt2 export/load & dynamic-shape guard tests
     ├── test_custom_pilot_manager.py   #   Experimental fork import, XML sync & isolation tests

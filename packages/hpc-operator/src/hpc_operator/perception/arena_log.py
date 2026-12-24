@@ -24,8 +24,11 @@ _ARENA_SECTION_BLOCK = (
 _REQUIRED_SECTIONS = ("Power", "LoadingScreen", "Decks", "Arena")
 
 _RE_SET_DRAFT_MODE = re.compile(r"SetDraftMode\s*-\s*(\S+)", re.IGNORECASE)
-_RE_HERO_CARD = re.compile(r"Hero\s+CardID\s*=\s*([A-Za-z0-9_]+)", re.IGNORECASE)
-_RE_DECK_CARD = re.compile(r"Deck\s+card\s*:?\s*([A-Za-z0-9_]+)", re.IGNORECASE)
+_RE_HERO_CARD = re.compile(r"Hero\s+Card(?:ID)?\s*=\s*([A-Za-z0-9_]+)", re.IGNORECASE)
+_RE_DECK_CARD = re.compile(
+    r"(?:Deck\s+card\s*:?|Draft\s+deck\s+contains\s+card\s*:?)\s*([A-Za-z0-9_]+)",
+    re.IGNORECASE,
+)
 _RE_CLIENT_CHOOSES = re.compile(r"Client\s+chooses:.*?\(([A-Za-z0-9_]+)\)", re.IGNORECASE)
 _RE_ON_CHOSEN = re.compile(r"OnChosen\(\):.*?hero=([A-Za-z0-9_]+)", re.IGNORECASE)
 _RE_SLOT_NUM = re.compile(r"\bSlot[=:\s]+(\d+)", re.IGNORECASE)
@@ -667,17 +670,25 @@ class ArenaLogTracker:
                         self.hero_class = str(recovered["hero_class"])
             return resolved
 
+    def has_active_log(self) -> bool:
+        """Return True when `Arena.log` is actively feeding deck/pick events for this session."""
+        with self._lock:
+            return bool(self.draft_deck_id or self.pick_seq > 0)
+
     def record_optimistic_pick(
         self,
         card_id: str,
         *,
         hero_class: str = "",
         package_card_ids: tuple[str, ...] = (),
+        allow_when_log_active: bool = False,
     ) -> None:
         """Record a UI-confirmed pick even if `Arena.log` was not enabled before HS launched."""
         with self._lock:
             if hero_class and not self.hero_class:
                 self.hero_class = hero_class
+            if not allow_when_log_active and (self.draft_deck_id or self.pick_seq > 0):
+                return
             if card_id and not card_id.upper().startswith("HERO_") and card_id not in (
                 "DEATHKNIGHT",
                 "DRUID",

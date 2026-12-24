@@ -421,7 +421,7 @@ def screenshot_regions(config=None) -> list[dict]:
          "label": "盒子「AI胜率」浮动条",
          "box": win_rate,
          "config_key": "ai_win_rate_roi",
-         "note": "开了自动投降才用得到：靠它读左上角 AI胜率"},
+         "note": "开启胜率早停检测时读取左上角 AI 胜率"},
         {"key": "win_rate_wide", "color": "#e2705f",
          "label": "AI胜率兜底区域",
          "box": win_rate_wide,
@@ -844,7 +844,7 @@ def build_region_preview(config=None, grabber: Optional[Callable] = None,
     if mapping_provider is None:
         from hpc_operator.viewport.display_mapping import display_mapping as mapping_provider
     if image is None:
-        raise RuntimeError("截屏失败：请确认脚本以管理员身份运行")
+        raise RuntimeError("截屏失败：请确认评测客户端以管理员权限运行")
     image = image.convert("RGB")
     actual_width, actual_height = image.size
 

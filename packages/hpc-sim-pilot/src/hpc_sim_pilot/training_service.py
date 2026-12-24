@@ -2251,7 +2251,7 @@ class HearthPilotTrainingService:
             raise ValueError("未找到可用的起始模型权重。")
         if start_model.get("is_portable") or is_portable_model_path(start_model.get("checkpoint_path")):
             raise ValueError(
-                "所选模型为便携推理包（.zip），仅支持实战挂机与效果评测，不支持作为续训起点；如需续训请使用原版 .pt 权重或切换到其自定义引擎目录。"
+                "所选模型为便携推理包（.zip），仅支持实盘评测与模型推理，不支持作为续训起点；如需续训请使用原版 .pt 权重或切换到其自定义引擎目录。"
             )
 
         budget_minutes = max(2, min(2880, int(payload.get("budget_minutes") or 30)))

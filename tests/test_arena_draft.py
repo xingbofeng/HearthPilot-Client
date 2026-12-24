@@ -3920,6 +3920,320 @@ def test_hsreplay_legacy_cache_backfills_packages_once(tmp_path: Path) -> None:
     assert snap2.lookup_package_win_rate("EX1_559", "MAGE") == pytest.approx(59.2)
 
 
+def test_arena_ocr_blocks_spell_school_and_tribe_tag_false_hits():
+    """Bottom spell-school/tribe/keyword badges must never fuzzy-match unrelated cards (e.g. 自然 -> 自然研习)."""
+    cat = default_catalog()
+    assert cat is not None
+
+    for badge in ("自然", "纳迦", "圣盾", "机械", "亡灵", "奥术", "神圣", "邪能", "德莱尼", "可交易", "变形", "吸血", "复生"):
+        hit = cat.resolve_arena_card(badge, hero_class="SHAMAN")
+        assert hit is None, f"badge {badge!r} must not false-match {hit!r}"
+
+    # Real Shaman cards still resolve accurately (exact and 1-char typo within class)
+    assert cat.resolve_arena_card("妖术", hero_class="SHAMAN").name == "妖术"
+    assert cat.resolve_arena_card("引雷针", hero_class="SHAMAN").name == "引雷针"
+    assert cat.resolve_arena_card("图腾魔像", hero_class="SHAMAN").name == "图腾魔像"
+    assert cat.resolve_arena_card("潮流逆转", hero_class="SHAMAN").name == "潮流逆转"
 
 
+def test_arena_vision_title_ribbon_beats_bottom_badge_and_recovers_slot2_totem_golem():
+    """Bottom spell badges at y=540 must never hijack titles, and Slot 2 (x~1064) must recover 图腾魔像."""
+    cat = default_catalog()
+    assert cat is not None
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    class _MockLine:
+        def __init__(self, text: str, conf: float, cx: float, cy: float) -> None:
+            self.text = text
+            self.confidence = conf
+            self.box = ((cx - 10, cy - 10), (cx + 10, cy - 10), (cx + 10, cy + 10), (cx - 10, cy + 10))
+
+    class _MockEvidence:
+        def __init__(self, lines: list[_MockLine]) -> None:
+            self.lines = tuple(lines)
+
+    seen_tags: list[tuple[str, tuple[int, int]]] = []
+
+    class _Slot2TitleRescueOcr:
+        name = "apple_vision"
+        _use_apple_vision = True
+
+        def recognize(self, image: Any, _fid: str, tag: str) -> _MockEvidence:
+            h, w = image.shape[:2]
+            seen_tags.append((tag, (w, h)))
+            if tag == "arena_full":
+                # Apple Vision returns bottom-to-top lines: "自然" at y=542 appears BEFORE "妖术" at y=412!
+                # Slot 2 (图腾魔像) is missed on full-frame AND missed on full-card Pass 2,
+                # then rescued on Pass 2b tight title-ribbon crop (arena_title_s2).
+                # Note: arena_full ROI offset is (180, 60)
+                return _MockEvidence(
+                    [
+                        _MockLine("为你的套牌选择一张卡牌", 0.95, 800 - 180, 140 - 60),
+                        _MockLine("自然", 0.98, 788 - 180, 542 - 60),
+                        _MockLine("火元素", 0.95, 508 - 180, 412 - 60),
+                        _MockLine("妖术", 0.92, 788 - 180, 412 - 60),
+                    ]
+                )
+            if tag == "arena_card_s2":
+                # Simulate full-card Pass 2 returning 0 lines on curved minion banner
+                return _MockEvidence([])
+            if tag == "arena_title_s2":
+                # Pass 2b title-ribbon crop ROI starts at x0=max(320, 935-15)=920, y0=345, scale=2.5
+                # Local x for global cx=1064 is (1064 - 920) * 2.5 = 360, local y for cy=412 is (412 - 345) * 2.5 = 167.5
+                return _MockEvidence([_MockLine("图腾魔像", 0.90, 360.0, 167.5)])
+            return _MockEvidence([])
+
+    perceiver = ArenaVisionPerceiver(ocr_backend=_Slot2TitleRescueOcr(), catalog=cat)
+    perc = perceiver.inspect_frame(frame, target_mode="normal", hero_class="SHAMAN", drafted_count=29)
+    assert perc.screen == "card_pick"
+    assert [c.name_zh for c in perc.candidates] == ["火元素", "妖术", "图腾魔像"]
+    assert perc.candidates[1].click_point is not None and perc.candidates[1].click_point[1] <= 500
+    assert any(t == "arena_title_s2" for t, _ in seen_tags)
+
+
+def test_arena_runner_confirms_stability_before_overlay_and_guards_lagged_server_pick(tmp_path: Path):
+    """Unconfirmed Frame 1 must not flash overlay scores; Arena.log-confirmed picks must not be re-clicked during server lag."""
+    from hpc_operator.perception.arena_vision import ArenaScreenPerception
+
+    cat = default_catalog()
+    assert cat is not None
+
+    hsr_payload = {
+        "data": {
+            "ALL": [
+                {"card_id": "CS2_029", "num_games": 5000, "win_rate": 55.0, "drawn_win_rate": 58.0, "popularity": 5.0},
+                {"card_id": "CS2_032", "num_games": 5000, "win_rate": 52.0, "drawn_win_rate": 54.0, "popularity": 4.0},
+                {"card_id": "CS2_186", "num_games": 5000, "win_rate": 46.0, "drawn_win_rate": 45.0, "popularity": 2.0},
+                {"card_id": "CS2_024", "num_games": 5000, "win_rate": 54.0, "drawn_win_rate": 57.0, "popularity": 4.5},
+            ],
+            "MAGE": [
+                {"card_id": "CS2_029", "num_games": 3000, "win_rate": 56.0, "drawn_win_rate": 59.0, "popularity": 6.0},
+                {"card_id": "CS2_032", "num_games": 3000, "win_rate": 52.5, "drawn_win_rate": 54.5, "popularity": 4.5},
+                {"card_id": "CS2_186", "num_games": 3000, "win_rate": 46.0, "drawn_win_rate": 45.0, "popularity": 2.0},
+                {"card_id": "CS2_024", "num_games": 3000, "win_rate": 54.5, "drawn_win_rate": 57.5, "popularity": 5.0},
+            ],
+        }
+    }
+    hsr_feed = HsReplayArenaStatsFeed(
+        cache_path=tmp_path / "hsr_lag_guard.json",
+        fetcher=lambda _u: json.dumps(hsr_payload).encode("utf-8"),
+    )
+    hsr_feed.snapshot(allow_network=True)
+
+    cands_jitter = (
+        DraftCandidate(slot=0, card_id="CS2_024", name_zh="寒冰箭", click_point=(508, 420)),
+        DraftCandidate(slot=1, card_id="CS2_032", name_zh="烈焰风暴", click_point=(786, 420)),
+        DraftCandidate(slot=2, card_id="CS2_186", name_zh="作战傀儡", click_point=(1064, 420)),
+    )
+    cands_real = (
+        DraftCandidate(slot=0, card_id="CS2_029", name_zh="火球术", click_point=(508, 420)),
+        DraftCandidate(slot=1, card_id="CS2_032", name_zh="烈焰风暴", click_point=(786, 420)),
+        DraftCandidate(slot=2, card_id="CS2_186", name_zh="作战傀儡", click_point=(1064, 420)),
+    )
+    perc_jitter = ArenaScreenPerception(screen="card_pick", draft_phase="CARD_PICK", candidates=cands_jitter)
+    perc_real = ArenaScreenPerception(screen="card_pick", draft_phase="CARD_PICK", candidates=cands_real)
+    perc_ready = ArenaScreenPerception(screen="ready_up", draft_phase="READY_UP", action_point=(1050, 885))
+
+    # Sequence:
+    # 1) Frame 1 jitter (different slot 0) -> MUST NOT publish overlay scores or audit row!
+    # 2) Frame 2 real (stability 1/2) -> MUST NOT publish overlay scores yet!
+    # 3) Frame 3 real (stability 2/2) -> publishes ONCE & clicks ONCE -> Arena.log advances!
+    # 4..6) Server lags for 3 frames still showing the exact same already-picked `cands_real` ->
+    #       MUST NOT re-score, MUST NOT re-click, MUST NOT inflate drafted_count!
+    # 7) Ready-up screen -> stops cleanly.
+    frames = [perc_jitter, perc_real, perc_real, perc_real, perc_real, perc_real, perc_ready]
+
+    tracker = ArenaLogTracker(log_root="")
+    tracker.feed_lines(
+        [
+            "D 15:16:33.508 DraftManager.OnBegin - Got new draft deck with ID: 9618777154",
+            "D 15:16:33.508 SetDraftMode - DRAFTING",
+            "D 15:16:36.519 Client chooses: 吉安娜 (HERO_08)",
+        ]
+    )
+
+    class _SeqPerceiver:
+        def __init__(self) -> None:
+            self.idx = 0
+
+        def warmup_async(self) -> None:
+            pass
+
+        def inspect_frame(self, _frame: Any, **_kw: Any) -> ArenaScreenPerception:
+            res = frames[min(self.idx, len(frames) - 1)]
+            self.idx += 1
+            return res
+
+    audit_file = tmp_path / "logs" / "arena_draft_guard.jsonl"
+    clicks: list[tuple[int, int]] = []
+    overlay_visible_before_frame3: list[bool] = []
+
+    def _on_click(x: int, y: int) -> bool:
+        clicks.append((x, y))
+        # Simulate Hearthstone writing Arena.log immediately after accepting click #1
+        tracker.feed_line("D 15:16:46.702 Client chooses: 火球术 (CS2_029)")
+        return True
+
+    runner_box: dict[str, Any] = {}
+
+    def _on_sleep(_sec: float) -> None:
+        r = runner_box.get("runner")
+        if r is not None and not clicks:
+            overlay_visible_before_frame3.append(bool(r.snapshot()["draft_visible"]))
+
+    runner = ArenaAutomationRunner(
+        ArenaRunConfig(
+            arena_mode="normal",
+            draft_source="hsreplay",
+            auto_battle=False,
+            stability_frames=2,
+            draft_audit_path=str(audit_file),
+            log_root=str(tmp_path),
+        ),
+        feed=hsr_feed,
+        perceiver=_SeqPerceiver(),  # type: ignore[arg-type]
+        catalog=cat,
+        log_tracker=tracker,
+        capture_fn=lambda: (object(), None),
+        click_fn=_on_click,
+        sleep_fn=_on_sleep,
+    )
+    runner_box["runner"] = runner
+    snap = runner.run()
+
+    # Unconfirmed frames (jitter + real 1/2) must NEVER flash overlay card scores
+    assert overlay_visible_before_frame3 and all(v is False for v in overlay_visible_before_frame3)
+    # Must click ONCE (never re-clicking during the 3 server-lag frames showing the same old cards)
+    assert clicks == [(508, 420)]
+    # Audit JSONL must have EXACTLY 1 clean row (zero jitter rows, zero duplicate lag rows)
+    assert snap["draft_audit_count"] == 1
+    # Active Arena.log must keep drafted_count == 1 (never double-counted by optimistic pick!)
+    assert snap["drafted_count"] == 1
+    # Even explicit optimistic pick call while Arena.log is active must be a no-op
+    tracker.record_optimistic_pick("CS2_029")
+    assert tracker.snapshot()["drafted_count"] == 1
+
+
+def test_active_draft_resume_hub_clicks_continue_and_never_buys_ticket(tmp_path: Path):
+    """Live regression: unfinished draft hub shows '0张通票 / 获取更多' alongside '当前游戏 / 查看套牌 / 放弃 / 继续'.
+
+    Must classify as `resume_draft` -> click 「继续」 (1482, 828), and even during fade-in when 「继续」
+    is not yet rendered (or if a shop modal is open while Arena.log == DRAFTING), NEVER click 「获取更多」 or 150 Gold!
+    """
+    cat = default_catalog()
+    assert cat is not None
+    blank_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    class _MockLine:
+        def __init__(self, text: str, conf: float, cx: float, cy: float) -> None:
+            self.text = text
+            self.confidence = conf
+            self.box = ((cx - 10, cy - 10), (cx + 10, cy - 10), (cx + 10, cy + 10), (cx - 10, cy + 10))
+
+    class _MockEvidence:
+        def __init__(self, lines: list[_MockLine]) -> None:
+            self.lines = tuple(lines)
+
+    class _ListOcr:
+        name = "apple_vision"
+        _use_apple_vision = True
+
+        def __init__(self) -> None:
+            self.current: list[tuple[str, int, int]] = []
+
+        def recognize(self, _img: Any, _fid: str, tag: str) -> _MockEvidence:
+            if tag != "arena_full":
+                return _MockEvidence([])
+            return _MockEvidence([_MockLine(t, 1.0, x - 180, y - 60) for t, x, y in self.current])
+
+    ocr = _ListOcr()
+    perceiver = ArenaVisionPerceiver(ocr_backend=ocr, catalog=cat)
+
+    # 1) Exact live OCR from Hearthstone unfinished-draft Arena hub -> must return resume_draft on 「继续」!
+    ocr.current = [
+        ("最佳奖励", 778, 354),
+        ("第10赛季", 769, 415),
+        ("0张通票", 1472, 499),
+        ("获取更多", 1478, 568),
+        ("当前游戏", 765, 742),
+        ("胜场：", 762, 771),
+        ("继续", 1482, 828),
+        ("失败：", 760, 874),
+        ("萨满祭司", 534, 872),
+        ("查看套牌", 995, 943),
+        ("放弃", 527, 943),
+    ]
+    p_resume = perceiver.inspect_frame(blank_frame, target_mode="normal", draft_mode_log="DRAFTING", drafted_count=29)
+    assert p_resume.screen == "resume_draft"
+    assert p_resume.action_point == (1482, 828)
+
+    # 2) Fade-in frame where 「继续」 hasn't appeared yet, only 「0张通票 / 获取更多」 visible while Arena.log == DRAFTING:
+    #    MUST return active_run_guard with action_point=None (NEVER open_gold_shop)!
+    ocr.current = [
+        ("最佳奖励", 778, 354),
+        ("0张通票", 1472, 499),
+        ("获取更多", 1478, 568),
+    ]
+    p_guard = perceiver.inspect_frame(blank_frame, target_mode="normal", draft_mode_log="DRAFTING", drafted_count=29)
+    assert p_guard.screen == "ticket_entry"
+    assert p_guard.action_point is None
+    assert p_guard.extra.get("ticket_action") == "active_run_guard"
+
+    # 3) ArenaLogTracker parses real `Draft deck contains card` and `Hero Card = HERO_02k` resume dump lines
+    tracker = ArenaLogTracker(log_root="")
+    tracker.feed_lines(
+        [
+            "D 15:42:09.611 DraftManager.OnChoicesAndContents - Draft Deck ID: 9618777154, Hero Card = HERO_02k",
+            "D 15:42:09.611 DraftManager.OnChoicesAndContents - Draft deck contains card BE_337",
+            "D 15:42:09.611 DraftManager.OnChoicesAndContents - Draft deck contains card TIME_216",
+            "D 15:42:09.611 SetDraftMode - DRAFTING",
+        ]
+    )
+    lsnap = tracker.snapshot()
+    assert lsnap["hero_class"] == "SHAMAN"
+    assert lsnap["draft_mode"] == "DRAFTING"
+    assert lsnap["drafted_cards"] == ["BE_337", "TIME_216"]
+
+    # 4) End-to-end runner test: even with auto_new_ticket=True & auto_buy_ticket_gold=True,
+    #    a fade-in frame followed by the active-draft hub clicks ONLY 「继续」(1482, 828), NEVER 「获取更多」!
+    seq = [
+        [("最佳奖励", 778, 354), ("0张通票", 1472, 499), ("获取更多", 1478, 568)],
+        [
+            ("最佳奖励", 778, 354),
+            ("0张通票", 1472, 499),
+            ("获取更多", 1478, 568),
+            ("当前游戏", 765, 742),
+            ("继续", 1482, 828),
+            ("查看套牌", 995, 943),
+            ("放弃", 527, 943),
+        ],
+        [("做好准备", 1050, 210), ("查看套牌", 1500, 560), ("开始", 1480, 820)],
+    ]
+    step = {"i": 0}
+    clicks: list[tuple[int, int]] = []
+
+    def _capture():
+        ocr.current = seq[min(step["i"], len(seq) - 1)]
+        step["i"] += 1
+        return blank_frame, None
+
+    runner = ArenaAutomationRunner(
+        ArenaRunConfig(
+            arena_mode="normal",
+            draft_source="hsreplay",
+            auto_battle=False,
+            auto_new_ticket=True,
+            auto_buy_ticket_gold=True,
+            stability_frames=1,
+            log_root=str(tmp_path),
+        ),
+        perceiver=perceiver,
+        catalog=cat,
+        log_tracker=tracker,
+        capture_fn=_capture,
+        click_fn=lambda x, y: (clicks.append((x, y)) or True),
+        sleep_fn=lambda _s: None,
+    )
+    runner.run()
+    assert clicks == [(1482, 828)]
 

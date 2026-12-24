@@ -102,6 +102,8 @@ def build_sdk_decision_engine(
     strategy_key: str,
     *,
     record_matches: bool = False,
+    source_mode: str = "auto",
+    sample_store: Any = None,
     report: Callable[[str], None] = print,
 ) -> ProtocolEngineBridge:
     key = str(strategy_key or "").strip()
@@ -136,6 +138,8 @@ def build_sdk_decision_engine(
         strategy_key=key,
         deck_name=deck_name,
         deck_code=deck_code,
+        source_mode=source_mode,
+        sample_store=sample_store,
         report=report,
         record_dir=record_dir,
     )
@@ -196,7 +200,43 @@ class SdkReadOnlyAdvisor:
     def stop(self) -> None:
         self.stopped.set()
 
+    def _finalize_current_sample(self) -> None:
+        if self.match is None:
+            return
+        try:
+            from hpc_operator.telemetry.sample_library import finalize_live_match
+
+            st = self._state
+            won = None
+            conceded = False
+            result = "INCOMPLETE"
+            if getattr(st, "is_end", False) and getattr(st, "my_entity", None) is not None:
+                play_st = str(st.my_entity.query_tag("PLAYSTATE") or "").upper()
+                if play_st == "WON":
+                    won = True
+                    result = "WON"
+                elif play_st == "CONCEDED":
+                    won = False
+                    conceded = True
+                    result = "CONCEDED"
+                elif play_st in ("LOST", "TIED"):
+                    won = False
+                    result = "LOST"
+                else:
+                    won = False
+                    result = "LOST"
+            finalize_live_match(
+                won=won,
+                conceded=conceded,
+                result=result,
+                source_mode="readonly",
+                log_state=st,
+            )
+        except Exception:
+            pass
+
     def close(self) -> None:
+        self._finalize_current_sample()
         if self._bridge is not None:
             self._bridge.close()
         self._bridge = None
@@ -207,15 +247,22 @@ class SdkReadOnlyAdvisor:
     def _read(self, path: Path) -> None:
         from hpc_operator.perception import log_op
         from hpc_operator.perception.log_state import LogState, update_state
+        from hpc_operator.perception.power_log import find_last_create_game_offset
 
         stat = path.stat()
         if path != self._path or stat.st_ino != self._inode or stat.st_size < self._offset:
             self.close()
             self._state = LogState()
             self._bridge = build_sdk_decision_engine(
-                self.strategy, report=self._reports.append
+                self.strategy, source_mode="readonly", report=self._reports.append
             )
-            self._path, self._inode, self._offset = path, stat.st_ino, 0
+            initial_offset = 0
+            fast_off = find_last_create_game_offset(path)
+            if fast_off is not None and fast_off > 0:
+                initial_offset = fast_off
+            elif stat.st_size > 4 * 1024 * 1024:
+                initial_offset = stat.st_size
+            self._path, self._inode, self._offset = path, stat.st_ino, initial_offset
         if stat.st_size == self._offset:
             return
         with path.open("rb") as fh:
@@ -227,7 +274,15 @@ class SdkReadOnlyAdvisor:
         self._offset += end
         start = data.rfind(b"GameState.DebugPrintPower() - CREATE_GAME", 0, end)
         start = data.rfind(b"\n", 0, start) + 1 if start >= 0 else 0
+        if start > 0 and self.match is not None:
+            prev_tail = data[:start].decode("utf-8", errors="replace").splitlines()
+            for pline in prev_tail:
+                prec = log_op.parse_line(pline)
+                if prec is not None:
+                    update_state(self._state, prec)
         lines = data[start:end].decode("utf-8", errors="replace").splitlines()
+        if start or any(line.endswith(" - CREATE_GAME") for line in lines):
+            self._finalize_current_sample()
         for line in lines:
             rec = log_op.parse_line(line)
             if rec is not None:
@@ -335,6 +390,8 @@ class SdkReadOnlyAdvisor:
         self._read(path)
         state = self._state
         if not state.available or not state.my_entity_id or state.is_end:
+            if self.match is not None:
+                self._finalize_current_sample()
             self.match = None
             self._decision = None
             return

@@ -178,13 +178,13 @@ def read_rank_target(
     target = rank_target_number(fsm, cfg)
     if action == "keep":
         fsm.manual_controller.output(
-            f"[SYS] 控分检测（{label}）：当前名次 {number} 比目标 {target} 更靠前，本局将开局即投降把名次压后。"
+            f"[SYS] 分段区间检测（{label}）：当前名次 {number} 高于目标区间 {target}，本局按区间维持策略提前早停。"
         )
         return "keep"
     if action == "stop":
         fsm._rank_stop_triggered = True
-        fsm._rank_stop_stop_reason = f"已上传说到传说 {number} 名，自动化停止（本局结束后生效）。"
-        fsm.manual_controller.output(f"[SYS] 上分目标已达成（{label}）：{fsm._rank_stop_stop_reason}")
+        fsm._rank_stop_stop_reason = f"已到达目标分段（传说 {number} 名），本局结束后停止实盘评测。"
+        fsm.manual_controller.output(f"[SYS] 分段评测目标已达成（{label}）：{fsm._rank_stop_stop_reason}")
         fsm.request_stop_after_game()
         return "stop"
     fsm.manual_controller.output(f"[SYS] 段位目标检测（{label}）：当前名次 {number}（目标 {target}），未触发动作。")

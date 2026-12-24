@@ -74,12 +74,17 @@ PHASE_LABELS = {
 # 这些日志行不进块：OCR 推理细节、内存/自检/热键等与「这一步做了什么」无关。
 IGNORE_TOKENS = (
     "内存 RSS",
+    "早停阈值检测",
     "自动投降检测",
     "环境自检",
     "本局算法",
     "cards.json",
     "进入对战",
     "热键",
+    "实盘评测启动",
+    "实盘评测结束",
+    "AI 实测启动",
+    "AI 实测结束",
     "自动化启动",
     "自动化结束",
     "已打开最新一份对战日志",
@@ -367,7 +372,7 @@ def _is_noise_row(text: str) -> bool:
     * 内部轮询/等待提示：「等待动作结果确认」「等待盒子更新推荐」「重试前刷新」等调试细节；
     * 识别结果：「已检测到/尚未检测到「结束回合」」改到上方的识别轮播窗口显示。
     """
-    if "活人感" in text or "延时" in text:
+    if "交互节拍" in text or "活人感" in text or "延时" in text:
         return True
     if ("重试前刷新" in text
             or "等待动作结果确认" in text
@@ -568,7 +573,7 @@ def _is_exec_line(normalized: str) -> bool:
             or "执行结果" in normalized
             or "操作结束" in normalized):
         return True
-    if "活人感" in normalized and "延时" in normalized:
+    if ("交互节拍" in normalized or "活人感" in normalized) and "延时" in normalized:
         return True
     if "延时结束" in normalized:
         return True

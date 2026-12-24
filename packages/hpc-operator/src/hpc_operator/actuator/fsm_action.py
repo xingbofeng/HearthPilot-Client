@@ -787,7 +787,7 @@ def _maybe_send_lethal_emote(snapshot=None, *, force_on_win: bool = False) -> bo
         if not force_on_win and not _has_lethal_signal(snapshot):
             return False
         _well_played_game_generation = gen
-        click.sys_print("[SYS] 活人感：斩杀对手，发送「打得不错」表情")
+        click.sys_print("[SYS] 交互节拍：终局礼仪表情「打得不错」")
         click.run_hearthstone_action(click.send_well_played_emote)
         return True
     except ActionCancelled:
@@ -854,7 +854,7 @@ def _on_player_turn_became_ready(snapshot, probe_key) -> None:
         ):
             _greeted_game_generation = gen
             try:
-                click.sys_print("[SYS] 活人感：开局向对手发送「你好」表情")
+                click.sys_print("[SYS] 交互节拍：开局礼仪表情「你好」")
                 click.run_hearthstone_action(click.send_greeting_emote)
             except ActionCancelled:
                 raise
@@ -864,7 +864,7 @@ def _on_player_turn_became_ready(snapshot, probe_key) -> None:
         ctx = _current_turn_context(snapshot)
         delay = rt.sample_turn_start_delay(ctx)
         if delay > 0:
-            click.sys_print(f"[SYS] 活人感 延时 {delay:.1f}s 后（回合开始思考）")
+            click.sys_print(f"[SYS] 交互节拍 延时 {delay:.1f}s 后（回合初盘面稳定）")
             if rt.config.idle.think_hand_hover_enabled and rt.time_budget.allow_idle():
                 hm = click._build_humanized_mouse(
                     cfg=rt.config, client_space=True, require_foreground=True,
@@ -905,7 +905,7 @@ def _log_opponent_idle_action(kind: str) -> None:
     if not label:
         return
     _LAST_IDLE_LOG_AT = now
-    click.sys_print(f"[SYS] 活人感：{label}")
+    click.sys_print(f"[SYS] 交互节拍：{label}")
 
 
 def _run_opponent_turn_idle_step(snapshot) -> None:
@@ -945,7 +945,7 @@ def _run_opponent_turn_idle_step(snapshot) -> None:
         now = time.monotonic()
         if now - _LAST_IDLE_ERROR_AT >= 15.0:
             _LAST_IDLE_ERROR_AT = now
-            warn_print(f"[SYS] 活人感对手回合空闲异常：{exc}")
+            warn_print(f"[SYS] 对手回合节拍异常：{exc}")
 
 
 def _record_human_session_game_end() -> None:
@@ -955,7 +955,7 @@ def _record_human_session_game_end() -> None:
             return
         pause_s = rt.record_game_completed()
         if pause_s > 0:
-            click.sys_print(f"[SYS] 活人感 局间自动休息 {pause_s:.0f}s")
+            click.sys_print(f"[SYS] 交互节拍 局间冷却 {pause_s:.0f}s")
             _interruptible_idle_sleep(pause_s)
             rt.session_rhythm.mark_break_taken()
     except ActionCancelled:
@@ -1070,7 +1070,7 @@ def _human_like_post_action_pause(action_kind=None) -> bool:
         try:
             tail = hs_logging.format_exception_tail(exc)
             suffix = f" [{tail}]" if tail else ""
-            print(f"[ERROR] 活人感延时失败，回退固定延时：{type(exc).__name__}: {exc}{suffix}")
+            print(f"[ERROR] 节拍延时异常，回退固定间隔：{type(exc).__name__}: {exc}{suffix}")
         except Exception:
             pass
         return False
@@ -1207,7 +1207,7 @@ def _human_like_opponent_minions(snapshot) -> int:
             try:
                 tail = hs_logging.format_exception_tail(exc)
                 suffix = f" [{tail}]" if tail else ""
-                print(f"[ERROR] 活人感对手随从悬停失败：{type(exc).__name__}: {exc}{suffix}")
+                print(f"[ERROR] 对手回合观察动作异常：{type(exc).__name__}: {exc}{suffix}")
             except Exception:
                 pass
             break
@@ -1226,6 +1226,14 @@ def reset_game_session():
     global _name_match_result
     global _oppo_minion_ids, _my_hand_card_ids
     global _rank_stop_triggered, _rank_stop_stop_reason
+    if active_game_generation >= 0 and active_game_generation != getattr(log_state, "game_generation", -1):
+        try:
+            from hpc_operator.telemetry.sample_library import finalize_live_match
+
+            # `log_state` already belongs to the NEW game generation; never harvest its cards into the OLD match!
+            finalize_live_match(result="INCOMPLETE", source_mode="auto", log_state=None)
+        except Exception:
+            pass
     initialize_recommendation_automation()
     active_game_generation = log_state.game_generation
     try:
@@ -1561,25 +1569,22 @@ def request_stop_after_game():
     """
     global stop_after_current_game
     stop_after_current_game = True
-    info_print("已请求：本局对战结束后停止自动化。")
+    info_print("已请求：本局结束后停止实盘评测。")
     return True
 
 
 def request_cancel_stop_after_game():
-    """撤销“本局结束后停止”，让自动化继续打下去。
-
-    在线程退出前调用即可，无需重启脚本；本局结束前都可自由更改。
-    """
+    """撤销“本局结束后停止”，让评测会话继续运行。"""
     global stop_after_current_game
     stop_after_current_game = False
-    info_print("已取消「本局结束后停止」，自动化继续运行。")
+    info_print("已取消「本局结束后停止」，实盘评测继续运行。")
     return True
 
 
 def request_immediate_stop():
-    """Web 模式下的立即停止：只终止自动化线程，不影响服务器主线程。"""
+    """立即停止：只终止当前实盘评测线程，不影响客户端主进程。"""
     global quitting_flag
-    info_print("收到立即停止指令，正在终止自动化……")
+    info_print("收到立即停止指令，正在终止实盘评测……")
     quitting_flag = True
     shutdown_event.set()
     return True
@@ -1759,7 +1764,7 @@ def ChoosingHeroAction():
                     warn_print(
                         f"⚠️ 当前停在选择套牌界面但尚未选中套牌（「开始」按钮不可用，"
                         f"score={_start_diag.get('score', -1)}{_sz_txt}{_chroma_txt}），"
-                        "请在炉石中先选择一套卡组，脚本将继续等待…"
+                        "请在炉石中先选择一套卡组，评测客户端将继续等待…"
                     )
                     # 明确等待用户点选卡组时不计入异常横跳次数，避免等满 40s 误触发重启炉石
                     choose_hero_count = max(0, choose_hero_count - 1)
@@ -2049,6 +2054,27 @@ def ChoosingCardAction():
                     chooser=_box_fallback["chooser"])
             elif box_ai:
                 result = auto_mulligan_flow.run()
+                if result.status == MulliganStatus.CONFIRMED:
+                    try:
+                        from hpc_operator.telemetry.sample_library import record_box_step
+
+                        mull_snap = StrategyState(log_state)
+                        rep_slots = tuple(getattr(result, "selected_zero_based_slots", ()) or ())
+                        rep_txt = (
+                            "替换 " + "、".join(f"{i + 1}号位" for i in rep_slots)
+                            if rep_slots
+                            else "保留全部卡牌"
+                        )
+                        b_mode = "dom" if _box_dom_mulligan_reader is not None else "ocr"
+                        record_box_step(
+                            state=mull_snap,
+                            phase="MULLIGAN",
+                            action_text_override=rep_txt,
+                            raw_text_override=rep_txt,
+                            box_mode=b_mode,
+                        )
+                    except Exception:
+                        pass
                 if mulligan_fallback is not None:
                     if result.status == MulliganStatus.CONFIRMED:
                         mulligan_fallback.note_box_success()
@@ -2216,16 +2242,16 @@ def _liveness_detail() -> str:
     """存活告警的旁证：最近一次自动化诊断 + 连续推荐读取失败次数。"""
     parts = []
     if last_automation_diagnostic:
-        parts.append(f"最近自动化诊断：{last_automation_diagnostic}")
+        parts.append(f"最近实测诊断：{last_automation_diagnostic}")
     if _ocr_fail_streak:
         parts.append(f"连续 {_ocr_fail_streak} 次推荐读取失败")
     return "；".join(parts)
 
 
 def _alert_hearthstone_gone(message: str) -> None:
-    """判定炉石已退出/无响应：醒目告警并自动停止自动化。"""
+    """判定炉石已退出/无响应：醒目告警并停止实盘评测。"""
     global quitting_flag, _liveness_alert
-    alert = f"⚠️ {message}；自动化已自动停止。请重新启动炉石后再点「开始运行」。"
+    alert = f"⚠️ {message}；实盘评测已停止。请重新启动炉石后再启动评测。"
     _liveness_alert = alert
     try:
         error_print(alert)
@@ -2281,7 +2307,7 @@ def check_hearthstone_liveness():
             try:
                 manual_controller.output(
                     f"[SYS] {event.get('message', '')}"
-                    "：交由「守护」自动重启恢复（不停止自动化）。")
+                    "：交由「守护」执行故障恢复（保持实测会话）。")
             except Exception:
                 pass
             return event
@@ -2359,7 +2385,7 @@ def check_player_name_match():
         warn_print(
             f"⚠️ 用户 ID 与日志玩家名不匹配：日志中玩家为 {names}，"
             f"当前配置为 {info['config']}。若刚换过战网账号，请把网页里的"
-            f"「用户 ID」改成现在的完整战网昵称（含 #编号），否则脚本会把"
+            f"「用户 ID」改成现在的完整战网昵称（含 #编号），否则评测客户端会把"
             f"整局都当成对手回合而不出牌。")
     return info
 
@@ -3426,11 +3452,28 @@ def Battling():
             _warn_if_box_cdp_degraded()
             next_state = run_automatic_battle_step()
             if next_state == FSM_QUITTING_BATTLE:
+                my_playstate = (
+                    str(log_state.my_entity.query_tag("PLAYSTATE") or "").upper()
+                    if getattr(log_state, "my_entity", None) is not None
+                    else ""
+                )
+                won_game = my_playstate == "WON"
+                try:
+                    from hpc_operator.telemetry.sample_library import finalize_live_match
+
+                    finalize_live_match(
+                        won=won_game,
+                        conceded=bool(_concede_triggered or my_playstate == "CONCEDED"),
+                        game_mode="arena" if runtime_strategy_override else "standard",
+                        source_mode="auto",
+                        log_state=log_state,
+                    )
+                except Exception:
+                    pass
                 if runtime_strategy_override:
                     return next_state  # ArenaRunner records Arena results separately.
                 # 对局真正结束才计数：game_count=已完成场数，win_count=胜场。
                 game_count += 1
-                won_game = log_state.my_entity.query_tag("PLAYSTATE") == "WON"
                 if won_game:
                     win_count += 1
                     info_print("你赢得了这场对战")
@@ -3724,30 +3767,30 @@ def _try_dismiss_blocking_modal(*, allow_matching_cancel: bool = False) -> str |
             return None
         upd_pt = battle_entry.detect_update_required_point(frame)
         if upd_pt is not None:
-            info_print(f"[SYS] 检测到炉石「有新版本可用」弹窗，自动点击「退出游戏」{upd_pt} 并交由战网更新重开……")
+            info_print(f"[SYS] 检测到炉石「有新版本可用」弹窗，触发点击「退出游戏」{upd_pt} 并交由战网更新重开……")
             click.run_hearthstone_action(lambda: click.left_click(upd_pt[0], upd_pt[1]))
             time.sleep(1.5)
             get_screen.terminate_HS()
             return "update_required"
         pt = battle_entry.detect_offline_reconnect_point(frame)
         if pt is not None:
-            info_print(f"[SYS] 检测到炉石离线弹窗，自动点击「重新连接」{pt}……")
+            info_print(f"[SYS] 检测到炉石离线弹窗，触发点击「重新连接」{pt}……")
             click.run_hearthstone_action(lambda: click.left_click(pt[0], pt[1]))
             return "offline_reconnect"
         err_pt = battle_entry.check_start_game_error(frame)
         if err_pt is not None:
-            info_print(f"[SYS] 检测到炉石「开始游戏/匹配错误」弹窗，自动点击「确定」{err_pt}……")
+            info_print(f"[SYS] 检测到炉石「开始游戏/匹配错误」弹窗，触发点击「确定」{err_pt}……")
             click.run_hearthstone_action(lambda: click.left_click(err_pt[0], err_pt[1]))
             return "start_game_error"
         if allow_matching_cancel:
             cancel_pt = battle_entry.detect_matching_cancel_point(frame)
             if cancel_pt is not None:
-                info_print(f"[SYS] 检测到匹配轮盘卡死，自动点击「取消」{cancel_pt} 退出匹配重排……")
+                info_print(f"[SYS] 检测到匹配轮盘卡死，触发点击「取消」{cancel_pt} 退出匹配重排……")
                 click.run_hearthstone_action(lambda: click.left_click(cancel_pt[0], cancel_pt[1]))
                 return "matching_cancel"
         confirm_pt = battle_entry.detect_modal_confirm_point(frame)
         if confirm_pt is not None:
-            info_print(f"[SYS] 检测到模态确认按钮（确定/继续），自动点击 {confirm_pt}……")
+            info_print(f"[SYS] 检测到模态确认按钮（确定/继续），触发点击 {confirm_pt}……")
             click.run_hearthstone_action(lambda: click.left_click(confirm_pt[0], confirm_pt[1]))
             return "modal_confirm"
     except Exception:
@@ -3763,14 +3806,14 @@ def _try_click_offline_reconnect() -> bool:
         frame, _ = battle_entry.capture_client_frame()
         upd_pt = battle_entry.detect_update_required_point(frame)
         if upd_pt is not None:
-            info_print(f"[SYS] 检测到炉石「有新版本可用」弹窗，自动点击「退出游戏」{upd_pt} 并交由战网更新重开……")
+            info_print(f"[SYS] 检测到炉石「有新版本可用」弹窗，触发点击「退出游戏」{upd_pt} 并交由战网更新重开……")
             click.run_hearthstone_action(lambda: click.left_click(upd_pt[0], upd_pt[1]))
             time.sleep(1.5)
             get_screen.terminate_HS()
             return True
         pt = battle_entry.detect_offline_reconnect_point(frame)
         if pt is not None:
-            info_print(f"[SYS] 检测到炉石离线弹窗，自动点击「重新连接」{pt}……")
+            info_print(f"[SYS] 检测到炉石离线弹窗，触发点击「重新连接」{pt}……")
             click.run_hearthstone_action(lambda: click.left_click(pt[0], pt[1]))
             return True
     except Exception:
@@ -3918,9 +3961,9 @@ def AutoHS_automata():
             and (game_count > 0 or FSM_state in (FSM_MAIN_MENU, FSM_CHOOSING_HERO))
         ):
             if _rank_stop_stop_reason:
-                info_print(f"自动化停止：{_rank_stop_stop_reason}")
+                info_print(f"实盘评测停止：{_rank_stop_stop_reason}")
             else:
-                info_print("已到计划停止时间，本局对战已经结束，自动化停止。")
+                info_print("已到计划结束窗口，本局对战已完结，实盘评测停止。")
             quitting_flag = True
             shutdown_event.set()
             sys.exit(0)

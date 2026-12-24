@@ -13,23 +13,32 @@ from typing import Any, Callable, Optional
 
 from hpc_protocol import ArenaMode, DraftCandidate, DraftPhase
 
-from .card_catalog import CardCatalog, class_label, default_catalog
+from .card_catalog import (
+    ARENA_NON_TITLE_TAGS,
+    CardCatalog,
+    card_eligible_for_hero_class,
+    class_label,
+    default_catalog,
+    normalize as normalize_card_name,
+)
 
 REFERENCE_SIZE = (1920, 1080)
 
 # Main Menu "竞技模式" fallback point (measured in battle_entry.py: traditional=(961,330), BG=(961,407), Arena=(960,482))
 MAIN_MENU_ARENA_POINT = (960, 482)
 
-# Canonical 1920x1080 3-slot draft columns (offset left of center due to right-hand deck list sidebar x=1390..1780)
+# Canonical 1920x1080 3-slot draft columns (offset left of center due to right-hand deck list sidebar x=1360..1780).
+# Measured live card centers are ~508 / ~786 / ~1064 (~278px spacing, ~245px card width);
+# bounds also encompass hero-pick portraits (~518 / ~845 / ~1097) and legacy synthetic test coords (518 / 845 / 1172).
 SLOT_COLUMNS: tuple[tuple[int, int], ...] = (
-    (335, 680),   # Slot 0 (Left, center ~515)
-    (680, 1005),  # Slot 1 (Center, center ~845)
-    (1005, 1355), # Slot 2 (Right, center ~1175)
+    (340, 650),   # Slot 0 (Left, center ~508)
+    (650, 935),   # Slot 1 (Center, center ~786)
+    (935, 1340),  # Slot 2 (Right, center ~1064)
 )
 SLOT_DEFAULT_POINTS: tuple[tuple[int, int], ...] = (
-    (518, 470),
-    (845, 470),
-    (1172, 470),
+    (508, 450),
+    (786, 450),
+    (1064, 450),
 )
 HERO_CONFIRM_DEFAULT_POINT = (960, 815)
 ARENA_READY_START_DEFAULT_POINT = (1050, 885)
@@ -363,6 +372,7 @@ class ArenaVisionPerceiver:
         *,
         scale: float = 1.0,
         tag: str = "arena",
+        enhance_contrast: bool = False,
     ) -> list[tuple[str, float, tuple[int, int]]]:
         """Run OCR on `roi=(l, t, r, b)` of a 1920x1080 frame and return `(text, conf, (cx, cy))` in 1920x1080 coords."""
         if ref_frame is None:
@@ -380,6 +390,18 @@ class ArenaVisionPerceiver:
 
             interp = cv2.INTER_AREA if eff_scale < 1.0 else cv2.INTER_CUBIC
             crop = cv2.resize(crop, None, fx=eff_scale, fy=eff_scale, interpolation=interp)
+        if enhance_contrast:
+            import cv2
+
+            if crop.ndim == 3 and crop.shape[2] >= 3:
+                gray = cv2.cvtColor(crop[:, :, :3], cv2.COLOR_BGR2GRAY)
+            else:
+                gray = crop
+            if float(gray.std()) < 4.0:
+                return []
+            clahe = cv2.createCLAHE(clipLimit=2.6, tileGridSize=(4, 4))
+            boosted = clahe.apply(gray)
+            crop = cv2.cvtColor(boosted, cv2.COLOR_GRAY2BGR)
         evidence = self._get_ocr().recognize(crop, f"{tag}", tag)
         out: list[tuple[str, float, tuple[int, int]]] = []
         for ln in getattr(evidence, "lines", ()) or ():
@@ -413,7 +435,7 @@ class ArenaVisionPerceiver:
             return None, "insufficient_gold", None, "检测到金币不足，无法使用金币购买旅店通票"
 
         if any(k in pay_text for k in _REAL_MONEY_SHOP_KWS):
-            return None, "blocked_real_money", None, "检测到充值或商城礼包提示，已拦截自动点击"
+            return None, "blocked_real_money", None, "检测到充值或商城礼包提示，已拦截点击操作"
 
         hazard_points: list[tuple[int, int]] = []
         for txt, _conf, pt in work_lines:
@@ -858,6 +880,53 @@ class ArenaVisionPerceiver:
                     note="识别到竞技场备战界面（套牌已就绪，可点击开始对战）",
                 )
 
+        # Active-Draft Resume Hub (user already paid & drafted 1..29 cards, re-entered Arena from Main Menu):
+        # The right-hand ticket inventory ALWAYS displays "0张通票 / 获取更多", while the bottom-right button
+        # says "继续" alongside "当前游戏 / 查看套牌 / 放弃". Check BEFORE Rewards & ticket_entry so we click
+        # "继续" to resume the unfinished draft and NEVER click "获取更多" to buy an extra ticket!
+        has_active_run_landmarks = any(k in joined for k in ("当前游戏", "查看套牌", "放弃", "做好准备"))
+        has_active_draft_log = draft_mode_log in ("DRAFTING", "REDRAFTING", "EDITING_DECK")
+        has_active_any_log = draft_mode_log in ("DRAFTING", "REDRAFTING", "EDITING_DECK", "ACTIVE_DRAFT_DECK")
+        if (
+            (has_active_run_landmarks or has_active_draft_log)
+            and not has_shop_modal_kw
+            and menu_info.get("state") != "deck_select"
+            and "选择套牌" not in joined
+            and "选择英雄" not in joined
+            and "选一张" not in joined
+            and "选择一张" not in joined
+            and "30/30" not in joined
+        ):
+            resume_pt: Optional[tuple[int, int]] = None
+            for text, conf, pt in lines:
+                if (
+                    conf >= 0.45
+                    and 1180 <= pt[0] <= 1760
+                    and 680 <= pt[1] <= 950
+                    and _strip_edge_symbols(text) in ("继续", "繼續", "继续选牌", "继续编辑", "继续游戏", "Resume")
+                ):
+                    resume_pt = pt
+                    break
+            if resume_pt is None and is_paddle and has_active_run_landmarks:
+                btn_lines = self._recognize_roi(ref, (1300, 720, 1660, 950), scale=1.5, tag="arena_resume_btn")
+                for text, conf, pt in btn_lines:
+                    if (
+                        conf >= 0.45
+                        and 1180 <= pt[0] <= 1760
+                        and 680 <= pt[1] <= 950
+                        and _strip_edge_symbols(text) in ("继续", "繼續", "继续选牌", "继续编辑", "继续游戏", "Resume")
+                    ):
+                        resume_pt = pt
+                        break
+            if resume_pt is not None:
+                return ArenaScreenPerception(
+                    screen="resume_draft",
+                    draft_phase="LOBBY",
+                    action_point=resume_pt,
+                    raw_lines=raw_texts,
+                    note="识别到进行中的竞技场轮次，点击「继续」恢复选牌…",
+                )
+
         # Rewards / Run Complete Screen: check BEFORE ticket_entry so opening a reward chest
         # that grants Gold ("55金币") or a Tavern Ticket ("旅店通票") is never misclassified
         # as a shop/ticket payment prompt! Any shop/entry/Runestone keyword strictly vetoes this branch.
@@ -922,6 +991,18 @@ class ArenaVisionPerceiver:
         # Strip collectible card name "免票入场" (DMF_113) so drafting it never false-triggers ticket_entry.
         money = any(k in pay_joined for k in ("金币", "符文石", "购买", "支付", "充值"))
         if money or any(k in pay_joined for k in ("通票", "门票", "通行证", "入场", "扣费")):
+            # Ironclad guard: if Arena.log or on-screen landmarks confirm an active run is ALREADY in progress
+            # (e.g. unfinished 1..29 card draft lobby showing "0张通票 / 获取更多" on the side while "继续" fades in),
+            # NEVER authorize clicking "获取更多" / "150金币" / "购买" / "入场"!
+            if has_active_any_log or has_active_run_landmarks or "30/30" in joined:
+                return ArenaScreenPerception(
+                    screen="ticket_entry",
+                    draft_phase="LOBBY",
+                    raw_lines=raw_texts,
+                    action_point=None,
+                    note="检测到当前已有进行中的竞技场轮次，已禁止购票或重复消耗通票",
+                    extra={"ticket_action": "active_run_guard", "gold_cost": None},
+                )
             act_pt, ticket_act, gold_cost, ticket_note = self._resolve_ticket_action_from_lines(
                 lines,
                 pay_joined,
@@ -1370,30 +1451,81 @@ class ArenaVisionPerceiver:
         if cat is None:
             return []
 
+        raw_db = cat.raw_cards_dict()
+        pool = pool_ids or frozenset()
+        hero_cls_upper = str(hero_class or "").strip().upper()
+        skip_ui_tokens = frozenset({"选择英雄", "竞技模式", "普通", "地下", "确认", "确定", "开始", "构筑套牌"})
+
+        def _pick_best_title_hit(
+            cand_lines: list[tuple[str, float, tuple[int, int]]],
+        ) -> Optional[tuple[Any, tuple[int, int]]]:
+            """Rank title-zone OCR lines so card ribbons (y~355..475) always beat body text or bottom tags."""
+            best: Optional[tuple[tuple[int, int, int, int, int, float], Any, tuple[int, int]]] = None
+            for txt, conf, (cx, cy) in cand_lines:
+                # Bottom spell-school / minion-tribe badges sit around y=525..585; never match titles past y=515.
+                if not (180 <= cy <= 515):
+                    continue
+                ct = _compact(txt)
+                if len(ct) < 2 or ct in skip_ui_tokens:
+                    continue
+                norm_ct = normalize_card_name(ct)
+                # Standalone keyword words that also happen to be card names (风怒/冲锋/沉默) below y=465 are body text.
+                if cy >= 465 and norm_ct in ARENA_NON_TITLE_TAGS:
+                    continue
+                hit = cat.resolve_arena_card(ct, hero_class=hero_cls_upper, pool_ids=pool_ids)
+                if hit is None or hit.card_type == "HERO_POWER":
+                    continue
+                in_primary_band = 1 if (315 <= cy <= 480) else 0
+                is_exact = 1 if norm_ct == normalize_card_name(hit.name) else 0
+                class_ok = (
+                    1
+                    if (
+                        not hero_cls_upper
+                        or any(
+                            card_eligible_for_hero_class(
+                                raw_db.get(cid) or {"cardClass": hit.card_class},
+                                hero_cls_upper,
+                            )
+                            for cid in hit.ids
+                        )
+                    )
+                    else 0
+                )
+                in_pool = 1 if (pool and any(cid in pool for cid in hit.ids)) else 0
+                rank = (in_primary_band, is_exact, class_ok, in_pool, -abs(cy - 420), float(conf))
+                click_pt = (cx, max(410, min(500, cy)))
+                if best is None or rank > best[0]:
+                    best = (rank, hit, click_pt)
+            if best is None:
+                return None
+            return best[1], best[2]
+
         main_hits: dict[int, tuple[Any, tuple[int, int]]] = {}
         sub_pkg_hits: dict[int, list[str]] = {0: [], 1: [], 2: []}
+        slot_title_lines: dict[int, list[tuple[str, float, tuple[int, int]]]] = {0: [], 1: [], 2: []}
         slot_body_lines: dict[int, list[tuple[int, int, str]]] = {0: [], 1: [], 2: []}
 
-        for txt, _conf, (cx, cy) in lines:
+        for txt, conf, (cx, cy) in lines:
             slot = _slot_for_x(cx)
             if slot is None:
                 continue
             ct = _compact(txt)
-            if len(ct) < 2 or ct in ("选择英雄", "竞技模式", "普通", "地下", "确认", "确定", "开始", "构筑套牌"):
+            if len(ct) < 2 or ct in skip_ui_tokens:
                 continue
             if 180 <= cy <= 635:
+                if 180 <= cy <= 515:
+                    slot_title_lines[slot].append((txt, conf, (cx, cy)))
                 if 420 <= cy <= 575:
                     slot_body_lines[slot].append((cy, cx, ct))
-                if slot in main_hits:
-                    continue
-                hit = cat.resolve_arena_card(ct, hero_class=hero_class, pool_ids=pool_ids)
-                if hit is not None and hit.card_type != "HERO_POWER":
-                    click_pt = (cx, max(410, min(555, cy)))
-                    main_hits[slot] = (hit, click_pt)
             elif drafted_count == 0 and 635 < cy <= 910:
-                hit = cat.resolve_arena_card(ct, hero_class=hero_class, pool_ids=pool_ids)
+                hit = cat.resolve_arena_card(ct, hero_class=hero_cls_upper, pool_ids=pool_ids)
                 if hit is not None and len(sub_pkg_hits[slot]) < 3:
                     sub_pkg_hits[slot].append(hit.primary_id)
+
+        for slot in range(3):
+            picked = _pick_best_title_hit(slot_title_lines[slot])
+            if picked is not None:
+                main_hits[slot] = picked
 
         # Pass 1b: match card body description text when curved name ribbons are missed by OCR
         if len(main_hits) < 3 and hasattr(cat, "resolve_arena_card_by_body"):
@@ -1404,12 +1536,14 @@ class ArenaVisionPerceiver:
                 if not body_items:
                     continue
                 body_joined = "".join(item[2] for item in body_items)
-                hit = cat.resolve_arena_card_by_body(body_joined, hero_class=hero_class, pool_ids=pool_ids)
+                hit = cat.resolve_arena_card_by_body(body_joined, hero_class=hero_cls_upper, pool_ids=pool_ids)
                 if hit is not None and hit.card_type != "HERO_POWER":
                     avg_x = int(round(sum(item[1] for item in body_items) / len(body_items)))
                     main_hits[slot] = (hit, (avg_x, 425))
 
         # Pass 2: targeted 2x upscaled ROI repair on any missing slot.
+        # Crop with generous horizontal margin around SLOT_COLUMNS so full curved titles (e.g. Slot 2 center ~1064)
+        # are never clipped, then strictly filter line centers back to [x0, x1) so neighbors cannot bleed in.
         # Skip when PaddleOCR saw 0 card titles AND 0 card body text across all 3 columns (mid-swap animation!).
         has_any_body_text = any(bool(slot_body_lines[s]) for s in range(3))
         if (
@@ -1421,30 +1555,61 @@ class ArenaVisionPerceiver:
                 if slot in main_hits:
                     continue
                 x0, x1 = SLOT_COLUMNS[slot]
-                sub_lines = self._recognize_roi(ref_frame, (x0 + 10, 260, x1 - 10, 620), scale=2.0, tag=f"arena_card_s{slot}")
+                crop_roi = (max(320, x0 - 25), 235, min(1355, x1 + 25), 625)
+                sub_lines = [
+                    item
+                    for item in self._recognize_roi(ref_frame, crop_roi, scale=2.0, tag=f"arena_card_s{slot}")
+                    if x0 <= item[2][0] < x1
+                ]
+                picked = _pick_best_title_hit(sub_lines)
+                if picked is not None:
+                    main_hits[slot] = picked
+                    continue
                 sub_bodies: list[tuple[int, int, str]] = []
                 for txt, _conf, (cx, cy) in sub_lines:
                     ct = _compact(txt)
-                    if len(ct) < 2:
-                        continue
-                    if 420 <= cy <= 575:
+                    if len(ct) >= 2 and 420 <= cy <= 575:
                         sub_bodies.append((cy, cx, ct))
-                    hit = cat.resolve_arena_card(ct, hero_class=hero_class, pool_ids=pool_ids)
-                    if hit is not None and hit.card_type != "HERO_POWER":
-                        main_hits[slot] = (hit, (cx, max(410, min(555, cy))))
-                        break
-                if slot not in main_hits and sub_bodies and hasattr(cat, "resolve_arena_card_by_body"):
+                if sub_bodies and hasattr(cat, "resolve_arena_card_by_body"):
                     sub_bodies.sort(key=lambda item: (item[0] // 14, item[1]))
                     hit = cat.resolve_arena_card_by_body(
                         "".join(item[2] for item in sub_bodies),
-                        hero_class=hero_class,
+                        hero_class=hero_cls_upper,
                         pool_ids=pool_ids,
                     )
                     if hit is not None and hit.card_type != "HERO_POWER":
                         avg_x = int(round(sum(item[1] for item in sub_bodies) / len(sub_bodies)))
                         main_hits[slot] = (hit, (avg_x, 425))
+                        continue
 
-        raw_db = cat.raw_cards_dict()
+                # Pass 2b: tight 2.5x title-ribbon rescue (with CLAHE retry when artwork hides short curved titles
+                # such as 「图腾魔像」 whose 3-char body 「过载：(1)」 cannot use body-text fallback).
+                title_roi = (max(320, x0 - 15), 345, min(1355, x1 + 15), 475)
+                ribbon_lines = [
+                    item
+                    for item in self._recognize_roi(ref_frame, title_roi, scale=2.5, tag=f"arena_title_s{slot}")
+                    if x0 <= item[2][0] < x1
+                ]
+                picked = _pick_best_title_hit(ribbon_lines)
+                if picked is not None:
+                    main_hits[slot] = picked
+                    continue
+                if not ribbon_lines:
+                    clahe_lines = [
+                        item
+                        for item in self._recognize_roi(
+                            ref_frame,
+                            title_roi,
+                            scale=2.5,
+                            tag=f"arena_title_s{slot}_clahe",
+                            enhance_contrast=True,
+                        )
+                        if x0 <= item[2][0] < x1
+                    ]
+                    picked = _pick_best_title_hit(clahe_lines)
+                    if picked is not None:
+                        main_hits[slot] = picked
+
         result: list[DraftCandidate] = []
         for slot in sorted(main_hits):
             hit, click_pt = main_hits[slot]

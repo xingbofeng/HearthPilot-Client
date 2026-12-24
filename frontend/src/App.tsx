@@ -19,6 +19,7 @@ import {
   CalendarCheck,
   Compass,
   Desktop,
+  FolderOpen,
   GithubLogo,
   HandPointing,
   Info,
@@ -33,20 +34,28 @@ import { overlayView } from './matchView';
 import { useLogTail } from './useLogTail';
 import type {
   HearthPilotEndpointInfo,
+  SampleTrainingHandoff,
   StatusSnapshot,
   ThemeMode,
 } from './types';
 import { RunCockpit } from './components/RunCockpit';
+import { SampleLibraryPanel } from './components/SampleLibraryPanel';
 import { ModelTrainingPanel, type TrainingSubTab } from './components/ModelTrainingPanel';
 import { SurrenderPanel } from './components/SurrenderPanel';
 import { HumanizationPanel } from './components/HumanizationPanel';
 import { ScheduleSystemPanel } from './components/ScheduleSystemPanel';
 import { AboutPanel, GITHUB_REPO_URL } from './components/AboutPanel';
+import { ComplianceAgreementGate } from './components/ComplianceAgreementGate';
 import { InitializationPage } from './components/InitializationPage';
+import {
+  USER_AGREEMENT_STORAGE_KEY,
+  USER_AGREEMENT_VERSION,
+  isUserAgreementAccepted,
+} from './userAgreement';
 
 dayjs.locale('zh-cn');
 
-type NavTab = 'cockpit' | 'training' | 'surrender' | 'human' | 'system' | 'about';
+type NavTab = 'cockpit' | 'samples' | 'training' | 'surrender' | 'human' | 'system' | 'about';
 
 const THEME_STORAGE_KEY = 'hs_mac_pilot_theme_mode';
 const THEME_COOLDOWN_MS = 1000;
@@ -71,12 +80,62 @@ function InnerShell({
   const trainingLaunch = window.location.hash.includes('training=1');
   const [activeTab, setActiveTab] = useState<NavTab>(trainingLaunch ? 'training' : 'cockpit');
   const [trainingSubTab, setTrainingSubTab] = useState<TrainingSubTab>('train');
+  const [pendingOpenSampleId, setPendingOpenSampleId] = useState<string | null>(null);
+  const [pendingSampleQuickView, setPendingSampleQuickView] = useState<
+    'all' | 'hard' | 'starred' | 'benchmark' | null
+  >(null);
+  const [pendingSampleHandoff, setPendingSampleHandoff] = useState<SampleTrainingHandoff | null>(null);
   const [status, setStatus] = useState<StatusSnapshot | null>(null);
   const [pilotInfo, setPilotInfo] = useState<HearthPilotEndpointInfo | null>(null);
   const [connected, setConnected] = useState<boolean>(true);
   const [showInitPage, setShowInitPage] = useState(() =>
     detectHostPlatform() === 'darwin' && window.location.hash.includes('permissions=1')
   );
+  const [agreementAccepted, setAgreementAccepted] = useState<boolean>(() => {
+    let localVer: string | null = null;
+    try {
+      localVer = localStorage.getItem(USER_AGREEMENT_STORAGE_KEY);
+    } catch {
+      localVer = null;
+    }
+    return isUserAgreementAccepted({
+      localVersion: localVer,
+      desktopVersion: window.hsDesktop?.initialAgreementVersion ?? null,
+    });
+  });
+
+  useEffect(() => {
+    if (agreementAccepted) return;
+    let active = true;
+    void window.hsDesktop
+      ?.getUiPreferences?.()
+      .then((prefs) => {
+        if (!active || !prefs?.ok) return;
+        if (isUserAgreementAccepted({ desktopVersion: prefs.userAgreementVersion })) {
+          try {
+            localStorage.setItem(USER_AGREEMENT_STORAGE_KEY, USER_AGREEMENT_VERSION);
+          } catch {
+            // ignore storage access errors
+          }
+          setAgreementAccepted(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [agreementAccepted]);
+
+  const handleAcceptAgreement = useCallback(async () => {
+    try {
+      localStorage.setItem(USER_AGREEMENT_STORAGE_KEY, USER_AGREEMENT_VERSION);
+    } catch {
+      // ignore storage access errors
+    }
+    await window.hsDesktop?.acceptUserAgreement?.(USER_AGREEMENT_VERSION).catch(() => {});
+    setAgreementAccepted(true);
+  }, []);
+
   const followingMatch = Boolean(
     status?.running ||
       status?.advising ||
@@ -85,7 +144,7 @@ function InnerShell({
       status?.phase === 'waiting'
   );
   const { lines: logs, clear: clearLogs } = useLogTail(
-    api.getLogs, followingMatch || (activeTab === 'cockpit' && !showInitPage), followingMatch ? 500 : 1000, 700,
+    api.getLogs, followingMatch || (activeTab === 'cockpit' && agreementAccepted && !showInitPage), followingMatch ? 500 : 1000, 700,
   );
   const statusRequest = useRef(0);
   const serverThemeSyncedRef = useRef<boolean>(false);
@@ -195,6 +254,7 @@ function InnerShell({
       void handleEmergencyCancel();
     };
     const onOpenSetup = () => {
+      if (!agreementAccepted) return;
       setShowInitPage(true);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -218,7 +278,7 @@ function InnerShell({
       window.removeEventListener('hs-open-permissions', onOpenSetup);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [handleEmergencyCancel, isElectron]);
+  }, [agreementAccepted, handleEmergencyCancel, isElectron]);
 
   const finishSetup = useCallback((trainingOnly: boolean) => {
     if (window.location.hash.includes('permissions=1')) {
@@ -232,9 +292,11 @@ function InnerShell({
 
   useEffect(() => {
     const onNavigateTab = (e: Event) => {
+      if (!agreementAccepted) return;
       const target = (e as CustomEvent<string>).detail;
       if (
         target === 'cockpit' ||
+        target === 'samples' ||
         target === 'training' ||
         target === 'surrender' ||
         target === 'human' ||
@@ -247,7 +309,7 @@ function InnerShell({
     };
     window.addEventListener('hs-navigate-tab', onNavigateTab);
     return () => window.removeEventListener('hs-navigate-tab', onNavigateTab);
-  }, []);
+  }, [agreementAccepted]);
 
   const isRunning = Boolean(status?.running || status?.starting);
   const isInitializing = status === null;
@@ -255,9 +317,9 @@ function InnerShell({
   const isArenaActive = Boolean(status?.arena?.running || status?.arena?.starting);
   const view = useMemo(() => overlayView(status, logs), [status, logs]);
   useEffect(() => {
-    const visible = connected && !showInitPage && view?.window;
+    const visible = connected && agreementAccepted && !showInitPage && view?.window;
     window.hsDesktop?.updateOverlay?.(visible && view ? { ...view, dark: resolvedDark } : null);
-  }, [connected, showInitPage, view, resolvedDark]);
+  }, [agreementAccepted, connected, showInitPage, view, resolvedDark]);
 
   return (
     <div
@@ -293,7 +355,7 @@ function InnerShell({
               <Tag
                 bordered={false}
                 color={
-                  showInitPage || isInitializing
+                  !agreementAccepted || showInitPage || isInitializing
                     ? 'processing'
                     : isReconnecting
                       ? 'error'
@@ -316,7 +378,7 @@ function InnerShell({
                 <span
                   className={`hs-status-dot ${isRunning || isArenaActive ? 'pulsing' : ''}`}
                   style={{
-                    backgroundColor: showInitPage || isInitializing
+                    backgroundColor: !agreementAccepted || showInitPage || isInitializing
                       ? '#3b82f6'
                       : isReconnecting
                         ? '#ef4444'
@@ -327,22 +389,24 @@ function InnerShell({
                             : '#94a3b8',
                   }}
                 />
-                {showInitPage
-                  ? '系统授权'
-                  : !status
+                {!agreementAccepted
+                  ? '用户协议'
+                  : showInitPage
+                    ? '系统授权'
+                    : !status
                     ? '正在初始化…'
                     : isReconnecting
                       ? '正在重新连接…'
                       : status.advising
-                        ? '只读推荐'
+                        ? '只读录制中'
                         : isArenaActive
                           ? status.arena?.advising_only
-                            ? '竞技场 · 选牌助手'
+                            ? '竞技场 · 只读选牌'
                             : `竞技场 · ${status.arena?.stage_label || '运行中'}`
                           : isRunning
-                            ? `实测中 · ${status.state_label || '对局'}`
+                            ? `评测录制中 · ${status.state_label || '对局'}`
                             : status.phase === 'waiting'
-                              ? '定时待命'
+                              ? '采样预约中'
                               : '就绪待机'}
               </Tag>
             </div>
@@ -406,7 +470,7 @@ function InnerShell({
             </Button>
           </Tooltip>
 
-          <Tooltip title="纯技术学习开源项目（永久免费，不接受任何付费或赞赏），欢迎前往 GitHub 交流或点亮 Star">
+          <Tooltip title="AI 模型训练 · 实盘评测 · 对局复盘开源客户端（永久免费，不接受任何付费或赞赏），欢迎前往 GitHub 点亮 Star">
             <Button
               size="small"
               icon={<GithubLogo size={14} weight="fill" />}
@@ -422,7 +486,7 @@ function InnerShell({
 
       {/* Body Shell: Left Sidebar Navigation + Scrollable Main Content Viewport */}
       <div className="hs-body-shell">
-        {!showInitPage && (
+        {agreementAccepted && !showInitPage && (
           <aside className="hs-sidebar" aria-label="主导航">
             <div className="hs-sidebar-section">
               <button
@@ -431,7 +495,15 @@ function InnerShell({
                 onClick={() => setActiveTab('cockpit')}
               >
                 <Compass size={17} weight={activeTab === 'cockpit' ? 'fill' : 'regular'} />
-                <span className="hs-sidebar-item-label">AI 实测台</span>
+                <span className="hs-sidebar-item-label">实测与录制台</span>
+              </button>
+              <button
+                type="button"
+                className={`hs-sidebar-item ${activeTab === 'samples' ? 'is-active' : ''}`}
+                onClick={() => setActiveTab('samples')}
+              >
+                <FolderOpen size={17} weight={activeTab === 'samples' ? 'fill' : 'regular'} />
+                <span className="hs-sidebar-item-label">样本与复盘库</span>
               </button>
               <button
                 type="button"
@@ -439,7 +511,7 @@ function InnerShell({
                 onClick={() => setActiveTab('training')}
               >
                 <Brain size={17} weight={activeTab === 'training' ? 'fill' : 'regular'} />
-                <span className="hs-sidebar-item-label">模型训练</span>
+                <span className="hs-sidebar-item-label">模型训练与评测</span>
                 {status?.training_running && (
                   <span
                     className="hs-status-dot pulsing"
@@ -461,7 +533,7 @@ function InnerShell({
                 onClick={() => setActiveTab('human')}
               >
                 <HandPointing size={17} weight={activeTab === 'human' ? 'fill' : 'regular'} />
-                <span className="hs-sidebar-item-label">交互节拍与延时</span>
+                <span className="hs-sidebar-item-label">同步延时与节拍</span>
               </button>
               <button
                 type="button"
@@ -469,7 +541,7 @@ function InnerShell({
                 onClick={() => setActiveTab('system')}
               >
                 <CalendarCheck size={17} weight={activeTab === 'system' ? 'fill' : 'regular'} />
-                <span className="hs-sidebar-item-label">计划与系统</span>
+                <span className="hs-sidebar-item-label">采样窗口与系统</span>
               </button>
             </div>
 
@@ -488,11 +560,13 @@ function InnerShell({
 
         <div
           className={`hs-main-scroll${
-            activeTab === 'cockpit' && !showInitPage && status ? ' is-cockpit-viewport' : ''
+            activeTab === 'cockpit' && agreementAccepted && !showInitPage && status ? ' is-cockpit-viewport' : ''
           }`}
         >
           <main className="hs-main-container" style={{ width: '100%' }}>
-            {showInitPage ? (
+            {!agreementAccepted ? (
+              <ComplianceAgreementGate onAccept={handleAcceptAgreement} />
+            ) : showInitPage ? (
               <InitializationPage
                 onComplete={finishSetup}
               />
@@ -513,6 +587,20 @@ function InnerShell({
                       setTrainingSubTab('models');
                       setActiveTab('training');
                     }}
+                    onOpenSampleLibrary={(opts) => {
+                      if (opts?.matchId) {
+                        setPendingOpenSampleId(opts.matchId);
+                      }
+                      if (opts?.quickView) {
+                        setPendingSampleQuickView(opts.quickView);
+                      }
+                      setActiveTab('samples');
+                    }}
+                    onTrainWithHandoff={(handoff) => {
+                      setPendingSampleHandoff(handoff);
+                      setTrainingSubTab('train');
+                      setActiveTab('training');
+                    }}
                   />
                 ) : (
                   <div className="hs-cockpit-loading" role="status">
@@ -520,12 +608,27 @@ function InnerShell({
                     <span>正在启动本地服务，请稍候…</span>
                   </div>
                 ))}
+                {activeTab === 'samples' && (
+                  <SampleLibraryPanel
+                    initialMatchId={pendingOpenSampleId}
+                    onConsumeInitialMatchId={() => setPendingOpenSampleId(null)}
+                    initialQuickView={pendingSampleQuickView}
+                    onConsumeInitialQuickView={() => setPendingSampleQuickView(null)}
+                    onTrainWithHandoff={(handoff) => {
+                      setPendingSampleHandoff(handoff);
+                      setTrainingSubTab('train');
+                      setActiveTab('training');
+                    }}
+                  />
+                )}
                 {activeTab === 'training' && (
                   <ModelTrainingPanel
                     subTab={trainingSubTab}
                     onChangeSubTab={setTrainingSubTab}
                     onRefreshStatus={fetchStatus}
                     onRefreshPilot={fetchPilot}
+                    pendingSampleHandoff={pendingSampleHandoff}
+                    onConsumePendingSampleHandoff={() => setPendingSampleHandoff(null)}
                   />
                 )}
                 {activeTab === 'surrender' && (status ? (

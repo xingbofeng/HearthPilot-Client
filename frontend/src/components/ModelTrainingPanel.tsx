@@ -60,6 +60,7 @@ import { CudaInstallProgress } from './CudaInstallProgress';
 import { useListPagination } from './ListPagination';
 import { EvaluationReportDetails, TrainingLearningCurvePanel } from './EvaluationInsights';
 import { EvaluationJobsListView, TrainingJobsListView } from './TrainingTaskLists';
+import { SampleLibraryPanel } from './SampleLibraryPanel';
 import type {
   BuiltinDeckItem,
   DecodedDeckDetail,
@@ -68,6 +69,7 @@ import type {
   EvaluationJobSummary,
   ManagedModelItem,
   PairedEvaluationReport,
+  SampleTrainingHandoff,
   TrainingEnvironmentOverview,
   TrainingCudaUpgradeStatus,
   TrainingJobStatus,
@@ -81,13 +83,15 @@ import type {
 
 const { Text, Title } = Typography;
 
-export type TrainingSubTab = 'train' | 'eval' | 'models';
+export type TrainingSubTab = 'train' | 'eval' | 'models' | 'samples';
 
 interface ModelTrainingPanelProps {
   subTab: TrainingSubTab;
   onChangeSubTab: (tab: TrainingSubTab) => void;
   onRefreshStatus: () => Promise<void>;
   onRefreshPilot: () => Promise<void>;
+  pendingSampleHandoff?: SampleTrainingHandoff | null;
+  onConsumePendingSampleHandoff?: () => void;
 }
 
 const DRAFT_STORAGE_KEY = 'hs_mac_pilot_training_draft_v1';
@@ -173,6 +177,8 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
   onChangeSubTab,
   onRefreshStatus,
   onRefreshPilot,
+  pendingSampleHandoff,
+  onConsumePendingSampleHandoff,
 }) => {
   const { message } = AntdApp.useApp();
   const initialDraft = useMemo(() => loadSavedDraft(), []);
@@ -192,6 +198,13 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
   const lastResolvedPlanKeyRef = useRef<string>('');
   const [trainView, setTrainView] = useState<'list' | 'detail'>('list');
   const [evalView, setEvalView] = useState<'list' | 'detail'>('list');
+  const [sampleTotalCount, setSampleTotalCount] = useState<number>(0);
+
+  useEffect(() => {
+    api.getSampleStats().then((res) => {
+      if (res.ok && res.stats) setSampleTotalCount(res.stats.total_matches || 0);
+    }).catch(() => {});
+  }, [subTab]);
   const [selectedEvalReport, setSelectedEvalReport] = useState<PairedEvaluationReport | null>(null);
   const [historyLogModal, setHistoryLogModal] = useState<{
     open: boolean;
@@ -632,8 +645,8 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
     }
   };
 
-  const handleValidateOpponents = async () => {
-    const raw = opponentPasteCodes.trim();
+  const handleValidateOpponents = async (rawOverride?: string) => {
+    const raw = (rawOverride ?? opponentPasteCodes).trim();
     if (!raw) {
       message.warning('请先粘贴至少一套对手套牌码');
       return;
@@ -984,6 +997,91 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
     setTrainView('detail');
     message.info(`已载入「${job.display_name}」的训练参数，可直接微调后启动`);
   };
+
+  const handleTrainFromSampleHandoff = (handoff: SampleTrainingHandoff) => {
+    setMode('online');
+    setManualPlan(true);
+    setRounds(Math.max(2, handoff.suggested_rounds || 8));
+    setGamesPerRound(
+      ALLOWED_GAMES_PER_ROUND.includes(handoff.suggested_games_per_round)
+        ? handoff.suggested_games_per_round
+        : 24
+    );
+
+    let pendingPrimaryCode = '';
+    let pendingPrimaryLabel = '';
+    let pendingOppCode = '';
+
+    const cleanMyName = (handoff.my_deck_name || '').replace(/^推断\s*·\s*/, '').trim();
+    const matchedOwn = builtinDecks.find(
+      (d) =>
+        (handoff.my_deck_code && d.code === handoff.my_deck_code) ||
+        (cleanMyName && d.name === cleanMyName)
+    );
+    if (matchedOwn) {
+      setDeckSource('builtin');
+      setBuiltinTarget(matchedOwn.name);
+    } else if (handoff.my_deck_code) {
+      setDeckSource('custom');
+      const label = handoff.my_deck_name || `${handoff.my_class_zh || '复盘'}主练套牌`;
+      const formattedPrimary = `### ${label}\n${handoff.my_deck_code}`;
+      setCustomDeckName(label);
+      setCustomDeckCode(formattedPrimary);
+      setPrimaryValidation(null);
+      setValidatedPrimaryKey('');
+      pendingPrimaryCode = formattedPrimary;
+      pendingPrimaryLabel = label;
+    } else {
+      const byClass = builtinDecks.find((d) => d.hero_class === handoff.my_class);
+      setDeckSource('builtin');
+      setBuiltinTarget(byClass ? byClass.name : ALL_BUILTIN_VALUE);
+    }
+
+    const matchedOpp = builtinDecks.find(
+      (d) =>
+        (handoff.opp_archetype && d.name === handoff.opp_archetype) ||
+        (handoff.opp_deck_code && d.code === handoff.opp_deck_code)
+    );
+    if (matchedOpp) {
+      setOpponentMode('builtin');
+      setOpponentBuiltinNames([matchedOpp.name]);
+    } else if (handoff.opp_deck_code) {
+      setOpponentMode('paste');
+      const oppLabel = handoff.opp_archetype || `${handoff.opp_class_zh || '对手'}原型套牌`;
+      const formattedOpp = `### ${oppLabel}\n${handoff.opp_deck_code}`;
+      setOpponentPasteCodes(formattedOpp);
+      setOpponentValidation(null);
+      setValidatedOpponentKey('');
+      pendingOppCode = formattedOpp;
+    } else {
+      setOpponentMode('auto');
+    }
+
+    const runTitle = `${cleanMyName || handoff.my_class_zh || '主卡组'}-针对${
+      handoff.opp_archetype || handoff.opp_class_zh || '错题'
+    }加练`;
+    setCustomModelName(runTitle);
+    setTrainView('detail');
+    onChangeSubTab('train');
+    message.success(
+      `已从复盘样本带入对局双方卡组（${cleanMyName || handoff.my_class_zh} vs ${
+        handoff.opp_archetype || handoff.opp_class_zh
+      }）${pendingPrimaryCode || pendingOppCode ? '，正在自动校验自定义卡组码…' : '，可直接启动定向自博弈加练'}`
+    );
+    if (pendingPrimaryCode) {
+      void handleValidatePrimaryDeck(pendingPrimaryCode, pendingPrimaryLabel);
+    }
+    if (pendingOppCode) {
+      void handleValidateOpponents(pendingOppCode);
+    }
+  };
+
+  useEffect(() => {
+    if (!pendingSampleHandoff) return;
+    handleTrainFromSampleHandoff(pendingSampleHandoff);
+    onConsumePendingSampleHandoff?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingSampleHandoff]);
 
   const handleEvalFromTrainingJob = (job: TrainingJobSummary) => {
     const baseId =
@@ -1568,6 +1666,17 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                 <Space size={6} style={{ paddingInline: 6 }}>
                   <Cube size={15} weight={subTab === 'models' ? 'fill' : 'regular'} />
                   <span>模型管理 ({models.length})</span>
+                </Space>
+              ),
+            },
+            {
+              value: 'samples',
+              label: (
+                <Space size={6} style={{ paddingInline: 6 }}>
+                  <FolderOpen size={15} weight={subTab === 'samples' ? 'fill' : 'regular'} />
+                  <span>
+                    样本与错题库{sampleTotalCount > 0 ? ` (${sampleTotalCount})` : ''}
+                  </span>
                 </Space>
               ),
             },
@@ -3875,6 +3984,11 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
             </div>
           </Col>
         </Row>
+      )}
+
+      {/* ==================== SUB-TAB 4: 样本与错题库 ==================== */}
+      {subTab === 'samples' && (
+        <SampleLibraryPanel onTrainWithHandoff={handleTrainFromSampleHandoff} />
       )}
 
       {/* ==================== MODAL 1: Deck Card-List Preview ==================== */}

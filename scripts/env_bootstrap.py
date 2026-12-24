@@ -681,7 +681,7 @@ def probe_environment(project_root: Optional[Path] = None) -> dict[str, Any]:
         "torch_cuda_available": torch_cuda_available,
         "components": components,
         "summary": (
-            "操作层与 HearthPilot 推理层全部运行依赖已就绪，可直接开始挂机"
+            "操作层与 HearthPilot 推理层全部运行依赖已就绪，可直接启动 AI 模型评测"
             if pilot_ready
             else "内置组件不可用，请检查安装包完整性"
             if runtime

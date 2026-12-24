@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const themeArg = (process.argv || []).find((a) => a.startsWith('--hs-theme-mode='));
 const initialThemeMode = themeArg ? themeArg.slice('--hs-theme-mode='.length) : '';
+const agreementArg = (process.argv || []).find((a) => a.startsWith('--hs-agreement-version='));
+const initialAgreementVersion = agreementArg ? agreementArg.slice('--hs-agreement-version='.length) : '';
 const softwareRenderActive = (process.argv || []).includes('--hs-software-render=1');
 const initialAlwaysRunAsAdmin = (process.argv || []).includes('--hs-always-admin=1');
 
@@ -37,6 +39,10 @@ contextBridge.exposeInMainWorld('hsDesktop', isOverlay ? {
   initialThemeMode: ['light', 'dark', 'system'].includes(initialThemeMode)
     ? initialThemeMode
     : null,
+  initialAgreementVersion: initialAgreementVersion || null,
+  acceptUserAgreement: (version) =>
+    ipcRenderer.invoke('hs:accept-user-agreement', String(version || '')),
+  quitApp: () => ipcRenderer.invoke('hs:quit-app'),
   notifyThemeChanged: (isDark) => {
     ipcRenderer.send('hs:theme-changed', Boolean(isDark));
   },
@@ -63,9 +69,13 @@ contextBridge.exposeInMainWorld('hsDesktop', isOverlay ? {
   },
   pickDirectory: (title, defaultPath) =>
     ipcRenderer.invoke('hs:pick-directory', String(title || ''), String(defaultPath || '')),
+  pickFile: (title, defaultPath, extensions) =>
+    ipcRenderer.invoke('hs:pick-file', String(title || ''), String(defaultPath || ''), Array.isArray(extensions) ? extensions : []),
   openPath: (targetPath) => ipcRenderer.invoke('hs:open-path', String(targetPath || '')),
   exportModel: (modelId, kind) =>
     ipcRenderer.invoke('hs:export-model', String(modelId || ''), String(kind || 'weight')),
+  exportSamplesZip: (matchIds) =>
+    ipcRenderer.invoke('hs:export-samples-zip', Array.isArray(matchIds) ? matchIds : []),
   probeEnv: () => ipcRenderer.invoke('hs:env-probe'),
   installEnv: process.argv.includes('--hs-bundled') ? undefined : (mirror, boxOnly) => ipcRenderer.invoke('hs:env-install', String(mirror || 'tuna'), boxOnly === true),
   enterCockpit: (destination) => ipcRenderer.invoke('hs:enter-cockpit', destination),

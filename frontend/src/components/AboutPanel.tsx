@@ -1,14 +1,16 @@
-import React from 'react';
-import { Alert, Button, Col, Row, Space, Tag, Typography } from 'antd';
+import React, { useState } from 'react';
+import { Alert, Button, Col, Modal, Row, Space, Tag, Typography } from 'antd';
 import {
   ArrowSquareOut,
   GithubLogo,
   Heart,
+  Scales,
   ShieldWarning,
   Sparkle,
   Star,
 } from '@phosphor-icons/react';
 import { ReleaseUpdatePanel } from './ReleaseUpdatePanel';
+import { USER_AGREEMENT_CLAUSES, USER_AGREEMENT_VERSION } from '../userAgreement';
 
 const { Paragraph, Text, Title } = Typography;
 
@@ -48,6 +50,7 @@ const UPSTREAM_REFS = [
 ];
 
 export const AboutPanel: React.FC = () => {
+  const [agreementModalOpen, setAgreementModalOpen] = useState(false);
   const openUrl = (url: string) => {
     window.open(url, '_blank', 'noopener,noreferrer');
   };
@@ -84,17 +87,17 @@ export const AboutPanel: React.FC = () => {
                   AGPL-3.0 开源
                 </Tag>
                 <Tag bordered={false} color="success" style={{ margin: 0, fontWeight: 600 }}>
-                  HearthPilot 模型训练与评测客户端
+                  AI 模型训练 · 实盘评测 · 对局复盘客户端
                 </Tag>
               </Space>
               <Paragraph
                 type="secondary"
                 style={{ marginTop: 10, marginBottom: 0, fontSize: 13.5, lineHeight: 1.75 }}
               >
-                <Text strong>HearthPilot-Client</Text>（简称 <Text code>HPC</Text>）是围绕上游开源项目 <Text strong>HearthPilot</Text> 构建的<Text strong>第三方非官方模型训练与评测客户端</Text>，由作者纯粹出于学习{' '}
+                <Text strong>HearthPilot-Client</Text>（简称 <Text code>HPC</Text>）是围绕上游开源项目 <Text strong>HearthPilot</Text> 构建的<Text strong>第三方非官方 AI 模型训练、评测与对局复盘客户端</Text>，由作者纯粹出于学习{' '}
                 <Text strong>AI（人工智能）、机器学习（PyTorch 强化学习与神经搜索）、Python 工程与 Electron 跨平台桌面技术</Text>{' '}
-                的目的而构建，仅限个人技术学习与开源研究交流。客户端内的实测自动化执行与可选外部盒子适配器，均用于
-                <Text strong>端到端评测各版本模型好坏、采集训练参考数据与诊断决策边界</Text>。本项目永久完全免费，
+                的目的而构建，仅限个人技术学习与开源研究交流。客户端内的实盘评测执行器、只读悬浮窗与可选外部盒子适配器，均作为
+                <Text strong>评测探针服务于全通道轨迹采集、错题盘面深度复盘及反哺离线自博弈定向训练</Text>。本项目永久完全免费，
                 <Text strong>不接受任何形式的金钱、付费或赞赏/打赏</Text>；如果其中的离线模拟训练、模型评测或桌面端架构对你的学习有启发，欢迎在
                 GitHub 点亮免费的 <Text strong>⭐ Star</Text> 交流探讨。
               </Paragraph>
@@ -133,12 +136,30 @@ export const AboutPanel: React.FC = () => {
       {/* Prominent Legal, Attribution & Zero-Donation Notice */}
       <div className="hs-bezel">
         <div className="hs-bezel-inner" style={{ padding: '20px 24px' }}>
-          <Space size={8} align="center" style={{ marginBottom: 12 }}>
-            <ShieldWarning size={19} weight="fill" style={{ color: '#f59e0b' }} />
-            <Title level={5} style={{ margin: 0 }}>
-              项目定位、操作层溯源与严正声明（请务必阅读）
-            </Title>
-          </Space>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              marginBottom: 12,
+            }}
+          >
+            <Space size={8} align="center">
+              <ShieldWarning size={19} weight="fill" style={{ color: '#f59e0b' }} />
+              <Title level={5} style={{ margin: 0 }}>
+                项目定位、操作层溯源与严正声明（请务必阅读）
+              </Title>
+            </Space>
+            <Button
+              size="small"
+              icon={<Scales size={14} />}
+              onClick={() => setAgreementModalOpen(true)}
+            >
+              查看已签署的用户承诺协议（{USER_AGREEMENT_VERSION}）
+            </Button>
+          </div>
 
           <Alert
             type="warning"
@@ -152,8 +173,8 @@ export const AboutPanel: React.FC = () => {
                   的个人兴趣，仅供开源社区技术学习与研究交流。
                 </div>
                 <div>
-                  <Text strong style={{ color: '#d97706' }}>2. 实测评测用途、训练数据采集与操作层溯源（重点标注）：</Text>
-                  客户端内的自动化实测执行能力本质上是用来<Text strong>端到端评测训练模型决策好坏与采集异常诊断轨迹的评测探针</Text>；可选的网易炉石盒子 DOM 适配器仅用于<Text strong>采集参考策略训练数据（模仿学习/行为克隆参考）及作为模型评测对照组</Text>。作者本人的学习实践聚焦于离线模拟器封装、本地训练与同种子配对评测工作台、便携模型导出及 Electron 无端口 IPC 框架；
+                  <Text strong style={{ color: '#d97706' }}>2. 实盘评测探针、对局复盘采样与操作层溯源（重点标注）：</Text>
+                  本项目聚焦 AI 模型实盘验证与数据采集；其中保留的评测执行器与只读状态机探针，纯粹用于<Text strong>端到端评测各版本模型决策质量、旁路沉淀单步盘面快照至「样本与错题库」开展复盘归因，并将薄弱对局闭环带入 FasterStone 定向加练</Text>；可选的网易炉石盒子（DOM/OCR）适配器仅用于<Text strong>采集参考教师轨迹（模仿学习/行为克隆数据）及作为模型复盘对照组</Text>。作者本人的学习实践聚焦于离线模拟器封装、本地训练与配对评测、零内存膨胀样本复盘库、便携模型导出及 Electron 无端口 IPC 框架；
                   <Text strong>
                     本项目中涉及的游戏操作层与交互适配代码完全基于前人开源项目（HSLegendArriver / HSArriver-Moyu / AutoHS）搬运整合，作者本人未自行生产或原创任何操作层代码
                   </Text>
@@ -239,6 +260,37 @@ export const AboutPanel: React.FC = () => {
           </Row>
         </div>
       </div>
+      <Modal
+        open={agreementModalOpen}
+        onCancel={() => setAgreementModalOpen(false)}
+        footer={
+          <Button type="primary" onClick={() => setAgreementModalOpen(false)}>
+            我知道了
+          </Button>
+        }
+        width={680}
+        title={
+          <Space size={8} align="center">
+            <Scales size={18} weight="duotone" color="var(--hs-accent)" />
+            <span>HearthPilot-Client 科研学习与非商业用途用户承诺协议</span>
+            <Tag bordered={false} color="processing" style={{ margin: 0 }}>
+              {USER_AGREEMENT_VERSION}
+            </Tag>
+          </Space>
+        }
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
+          {USER_AGREEMENT_CLAUSES.map((clause) => (
+            <div
+              key={clause.id}
+              className={`hs-agreement-clause${clause.highlight ? ` is-${clause.highlight}` : ''}`}
+            >
+              <div className="hs-agreement-clause-title">{clause.title}</div>
+              <div className="hs-agreement-clause-body">{clause.body}</div>
+            </div>
+          ))}
+        </div>
+      </Modal>
     </div>
   );
 };

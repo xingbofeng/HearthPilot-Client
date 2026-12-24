@@ -22,6 +22,12 @@ import type {
   RankStopConfig,
   RegionsPreviewResponse,
   ResidentConfig,
+  SampleBenchmarkRunResponse,
+  SampleMatchDetail,
+  SampleMatchSummary,
+  SamplesListResponse,
+  SampleStorageStats,
+  SampleTrainingHandoff,
   SelfCheckResult,
   StatusSnapshot,
   ThemeMode,
@@ -48,6 +54,12 @@ declare global {
       initialAlwaysRunAsAdmin?: boolean;
       backendUrl?: string;
       initialThemeMode?: ThemeMode | null;
+      initialAgreementVersion?: string | null;
+      acceptUserAgreement?: (version: string) => Promise<{
+        ok: boolean;
+        userAgreementVersion?: string;
+      }>;
+      quitApp?: () => Promise<{ ok: boolean }>;
       notifyThemeChanged?: (isDark: boolean) => void;
       saveThemeMode?: (mode: ThemeMode, isDark: boolean) => void;
       getUiPreferences?: () => Promise<{
@@ -55,6 +67,7 @@ declare global {
         alwaysRunAsAdmin: boolean;
         isAdmin: boolean;
         softwareRenderActive?: boolean;
+        userAgreementVersion?: string;
       }>;
       setAlwaysRunAsAdmin?: (enabled: boolean) => Promise<{
         ok: boolean;
@@ -72,11 +85,24 @@ declare global {
       }) => Promise<unknown>;
       getPathForFile?: (file: File) => string;
       pickDirectory?: (title?: string, defaultPath?: string) => Promise<string>;
+      pickFile?: (title?: string, defaultPath?: string, extensions?: string[]) => Promise<string>;
       openPath?: (targetPath: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
       exportModel?: (
         modelId: string,
         kind: 'weight' | 'backup'
       ) => Promise<{ ok: boolean; canceled?: boolean; savedPath?: string; message?: string; error?: string }>;
+      exportSamplesZip?: (
+        matchIds: string[]
+      ) => Promise<{
+        ok: boolean;
+        canceled?: boolean;
+        savedPath?: string;
+        match_count?: number;
+        redactions?: number;
+        redaction_clean?: boolean;
+        message?: string;
+        error?: string;
+      }>;
       probeEnv?: () => Promise<EnvStatusResponse>;
       installEnv?: (mirror: string, boxOnly?: boolean) => Promise<{
         ok: boolean;
@@ -954,4 +980,159 @@ export const api = {
 
   stopArena: (mode: 'now' | 'after_game' | 'cancel_after_game' = 'now') =>
     requestJson<ApiResult>('/api/arena/stop', { method: 'POST', body: JSON.stringify({ mode }) }, 8000),
+
+  // ---------------- Sample & Hard-Case Library (样本与错题库) ----------------
+  listSamples: (params?: {
+    channel?: string;
+    result?: string;
+    my_class?: string;
+    opp_class?: string;
+    starred_only?: boolean;
+    benchmark_only?: boolean;
+    hard_cases_only?: boolean;
+    attribution?: string;
+    card_query?: string;
+    card_role?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params) {
+      if (params.channel && params.channel !== 'all') qs.set('channel', params.channel);
+      if (params.result && params.result !== 'all') qs.set('result', params.result);
+      if (params.my_class && params.my_class !== 'all') qs.set('my_class', params.my_class);
+      if (params.opp_class && params.opp_class !== 'all') qs.set('opp_class', params.opp_class);
+      if (params.starred_only) qs.set('starred_only', '1');
+      if (params.benchmark_only) qs.set('benchmark_only', '1');
+      if (params.hard_cases_only) qs.set('hard_cases_only', '1');
+      if (params.attribution && params.attribution !== 'all') qs.set('attribution', params.attribution);
+      if (params.card_query?.trim()) qs.set('card_query', params.card_query.trim());
+      if (params.card_role && params.card_role !== 'all') qs.set('card_role', params.card_role);
+      if (params.search?.trim()) qs.set('search', params.search.trim());
+      if (params.limit) qs.set('limit', String(params.limit));
+      if (params.offset) qs.set('offset', String(params.offset));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<SamplesListResponse>(`/api/samples${suffix}`, undefined, 10000);
+  },
+
+  getSampleStats: () =>
+    requestJson<{ ok: boolean; stats: SampleStorageStats }>('/api/samples/stats', undefined, 8000),
+
+  getSampleDetail: (matchId: string, maxSteps = 400) =>
+    requestJson<{ ok: boolean; sample?: SampleMatchDetail; error?: string }>(
+      `/api/samples/detail?id=${encodeURIComponent(matchId)}&max_steps=${maxSteps}`,
+      undefined,
+      12000
+    ),
+
+  annotateSample: (payload: {
+    match_id: string;
+    starred?: boolean;
+    in_benchmark?: boolean;
+    attribution?: string;
+    title?: string;
+    notes?: string;
+    my_deck_code?: string;
+    opp_deck_code?: string;
+  }) =>
+    requestJson<{ ok: boolean; sample?: SampleMatchSummary; stats?: SampleStorageStats; error?: string }>(
+      '/api/samples/annotate',
+      { method: 'POST', body: JSON.stringify(payload) },
+      10000
+    ),
+
+  deleteSamples: (matchIds: string[], allowStarred = false) =>
+    requestJson<{
+      ok: boolean;
+      deleted?: number;
+      skipped_protected?: number;
+      stats?: SampleStorageStats;
+      error?: string;
+    }>(
+      '/api/samples/delete',
+      { method: 'POST', body: JSON.stringify({ match_ids: matchIds, allow_starred: allowStarred }) },
+      15000
+    ),
+
+  updateSampleQuota: (payload: { max_unstarred_matches?: number; max_total_mb?: number }) =>
+    requestJson<{
+      ok: boolean;
+      max_unstarred_matches?: number;
+      max_total_mb?: number;
+      evicted?: number;
+      stats?: SampleStorageStats;
+      error?: string;
+    }>('/api/samples/quota', { method: 'POST', body: JSON.stringify(payload) }, 10000),
+
+  buildSampleAiPrompt: (payload: {
+    match_id: string;
+    template?: string;
+    focus_step_index?: number;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      match_id?: string;
+      template?: string;
+      redaction_hits?: number;
+      prompt?: string;
+      error?: string;
+    }>('/api/samples/ai_prompt', { method: 'POST', body: JSON.stringify(payload) }, 15000),
+
+  importSampleAnalysis: (text: string, matchId = '') =>
+    requestJson<{ ok: boolean; updated?: number; message?: string; error?: string }>(
+      '/api/samples/import_analysis',
+      { method: 'POST', body: JSON.stringify({ text, match_id: matchId }) },
+      12000
+    ),
+
+  exportSamplesBundle: async (matchIds: string[]) => {
+    if (typeof window !== 'undefined' && typeof window.hsDesktop?.exportSamplesZip === 'function') {
+      return window.hsDesktop.exportSamplesZip(matchIds);
+    }
+    return requestJson<{
+      ok: boolean;
+      canceled?: boolean;
+      path?: string;
+      savedPath?: string;
+      filename?: string;
+      match_count?: number;
+      redactions?: number;
+      redaction_clean?: boolean;
+      message?: string;
+      error?: string;
+    }>('/api/samples/export', { method: 'POST', body: JSON.stringify({ match_ids: matchIds }) }, 60000);
+  },
+
+  importPowerLogSamples: (payload?: {
+    file_path?: string;
+    max_games?: number;
+    evaluate_strategy?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      source_path?: string;
+      imported_count?: number;
+      deduplicated_count?: number;
+      skipped_empty_count?: number;
+      imported_match_ids?: string[];
+      stats?: SampleStorageStats;
+      message?: string;
+      error?: string;
+    }>('/api/samples/import_power_log', { method: 'POST', body: JSON.stringify(payload || {}) }, 60000),
+
+  getSampleTrainingHandoff: (matchId: string) =>
+    requestJson<SampleTrainingHandoff>(
+      `/api/samples/handoff?id=${encodeURIComponent(matchId)}`,
+      undefined,
+      10000
+    ),
+
+  runSampleBenchmark: (payload: { strategy_key?: string; match_ids?: string[] }) =>
+    requestJson<SampleBenchmarkRunResponse>(
+      '/api/samples/benchmark',
+      { method: 'POST', body: JSON.stringify(payload) },
+      45000
+    ),
 };

@@ -81,7 +81,7 @@ def classify_log_entry(level: str, msg: str) -> dict:
         mod = "OCR"
         is_noise = True
         fold_key = "WAIT_TURN_END"
-    elif "活人感" in clean or clean == "延时结束":
+    elif "交互节拍" in clean or "活人感" in clean or clean == "延时结束":
         mod = "SYS"
         is_noise = True
         fold_key = "HUMAN_DELAY"

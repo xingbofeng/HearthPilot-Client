@@ -32,7 +32,43 @@ class ReadOnlyAdvisor:
     def stop(self):
         self.stopped.set()
 
+    def _finalize_current_sample(self) -> None:
+        if self.match is None:
+            return
+        try:
+            from hpc_operator.telemetry.sample_library import finalize_live_match
+
+            st = self._state
+            won = None
+            conceded = False
+            result = "INCOMPLETE"
+            if getattr(st, "is_end", False) and getattr(st, "my_entity", None) is not None:
+                play_st = str(st.my_entity.query_tag("PLAYSTATE") or "").upper()
+                if play_st == "WON":
+                    won = True
+                    result = "WON"
+                elif play_st == "CONCEDED":
+                    won = False
+                    conceded = True
+                    result = "CONCEDED"
+                elif play_st in ("LOST", "TIED"):
+                    won = False
+                    result = "LOST"
+                else:
+                    won = False
+                    result = "LOST"
+            finalize_live_match(
+                won=won,
+                conceded=conceded,
+                result=result,
+                source_mode="readonly",
+                log_state=st,
+            )
+        except Exception:
+            pass
+
     def close(self):
+        self._finalize_current_sample()
         if self._planner:
             self._planner.close()
         self._planner = None
@@ -50,6 +86,7 @@ class ReadOnlyAdvisor:
             self._planner = HearthPilotPlanner(
                 strategy_key=self.strategy, log_path=path, report=self._reports.append,
                 respect_wall_timers=False, assemble_detector=lambda: False,
+                source_mode="readonly",
             )
             initial_offset = 0
             fast_off = find_last_create_game_offset(path)
@@ -67,10 +104,20 @@ class ReadOnlyAdvisor:
         if not end:
             return
         self._offset += end
-        # On mid-session attachment only the latest match matters.
+        # On mid-session attachment only the latest match matters,
+        # but if we were already tracking a match, consume pre-CREATE_GAME lines first
+        # so its PLAYSTATE (WON/LOST/CONCEDED) is captured before finalizing!
         start = data.rfind(b"GameState.DebugPrintPower() - CREATE_GAME", 0, end)
         start = data.rfind(b"\n", 0, start) + 1 if start >= 0 else 0
+        if start > 0 and self.match is not None:
+            prev_tail = data[:start].decode("utf-8", errors="replace").splitlines()
+            for pline in prev_tail:
+                prec = log_op.parse_line(pline)
+                if prec is not None:
+                    update_state(self._state, prec)
         lines = data[start:end].decode("utf-8", errors="replace").splitlines()
+        if start or any(line.endswith(" - CREATE_GAME") for line in lines):
+            self._finalize_current_sample()
         for line in lines:
             record = log_op.parse_line(line)
             if record is not None:
@@ -101,6 +148,8 @@ class ReadOnlyAdvisor:
         planner = self._planner
         state = self._state
         if not planner.tracker.in_game or not state.available or not state.my_entity_id:
+            if self.match is not None:
+                self._finalize_current_sample()
             self.match = None
             self._decision = None
             return

@@ -64,7 +64,7 @@ if os.name == "nt" and os.getenv("HPC_RUNTIME"):
 
 from hpc_operator.perception import hs_logging, version
 
-from engine import arena, automation, plugins, resident, schedule, settings, state, system, training
+from engine import arena, automation, plugins, resident, samples, schedule, settings, state, system, training
 
 
 def _q_first(query: dict[str, Any], key: str, default: str = "") -> str:
@@ -164,6 +164,18 @@ def dispatch_request(
                 return training.api_evaluation_report(_q_first(q, "id"))
             if path == "/api/models":
                 return training.api_models_list(), 200
+            if path == "/api/samples":
+                return samples.api_samples_list(q)
+            if path == "/api/samples/stats":
+                return samples.api_samples_stats()
+            if path == "/api/samples/detail":
+                try:
+                    max_st = int(_q_first(q, "max_steps", "400") or 400)
+                except ValueError:
+                    max_st = 400
+                return samples.api_sample_detail(_q_first(q, "id"), max_steps=max_st)
+            if path == "/api/samples/handoff":
+                return samples.api_sample_training_handoff(_q_first(q, "id"))
             if path == "/api/release/latest":
                 return system.api_check_release_update()
             return {"ok": False, "error": f"未知接口: GET {path}"}, 404
@@ -176,6 +188,8 @@ def dispatch_request(
                 return training.api_models_delete(_q_first(q, "id") or str(payload.get("id") or ""))
             if path == "/api/hearthpilot/engines":
                 return settings.api_custom_pilots_delete(_q_first(q, "id") or str(payload.get("id") or ""))
+            if path == "/api/samples":
+                return samples.api_samples_delete(payload, q)
             return {"ok": False, "error": f"未知接口: DELETE {path}"}, 404
 
         if verb == "POST":
@@ -309,6 +323,22 @@ def dispatch_request(
                 return arena.api_arena_start(payload), 200
             if path == "/api/arena/stop":
                 return arena.api_arena_stop(payload), 200
+            if path == "/api/samples/annotate":
+                return samples.api_sample_annotate(payload)
+            if path == "/api/samples/delete":
+                return samples.api_samples_delete(payload, q)
+            if path == "/api/samples/quota":
+                return samples.api_samples_quota(payload)
+            if path == "/api/samples/ai_prompt":
+                return samples.api_sample_ai_prompt(payload)
+            if path == "/api/samples/import_analysis":
+                return samples.api_samples_import_analysis(payload)
+            if path == "/api/samples/export":
+                return samples.api_samples_export(payload)
+            if path == "/api/samples/import_power_log":
+                return samples.api_samples_import_power_log(payload)
+            if path == "/api/samples/benchmark":
+                return samples.api_samples_benchmark_run(payload)
             return {"ok": False, "error": f"未知接口: POST {path}"}, 404
 
         return {"ok": False, "error": f"不支持的方法: {verb}"}, 405

@@ -74,6 +74,7 @@ class StrategyState:
             getattr(log_state, "general_choice_entity_ids", {}))
         self.target_choice_id = getattr(log_state, "target_choice_id", None)
         self.my_player_id = log_state.my_player_id
+        self.game_generation = int(getattr(log_state, "game_generation", 0) or 0)
         self.power_options = deepcopy(log_state.power_options)
         self.hand_entry_count = log_state.hand_entry_count
         self.reset_count = int(getattr(log_state, "reset_count", 0) or 0)
@@ -90,8 +91,16 @@ class StrategyState:
             getattr(log_state, "client_animation_busy", False))
         self.client_animation_last_end_at = float(
             getattr(log_state, "ptl_last_block_end_at", 0.0) or 0.0)
+        self.my_deck_card_num = 0
+        self.oppo_deck_card_num = 0
 
         for entity_id, entity in log_state.entity_dict.items():
+            if hasattr(entity, "query_tag") and entity.query_tag("ZONE") == "DECK":
+                if log_state.is_my_entity(entity):
+                    self.my_deck_card_num += 1
+                else:
+                    self.oppo_deck_card_num += 1
+                continue
             if not hasattr(entity, "generate_strategy_entity"):
                 continue
             if entity.query_tag("ZONE") == "HAND":

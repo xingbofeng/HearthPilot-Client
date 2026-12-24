@@ -29,7 +29,7 @@ export function parseLatestStrategy(
   };
   for (let i = logs.length - 1; i >= 0; i--) {
     const line = textOf(logs[i]);
-    if (/The last game last for|AI 实测结束|自动化结束|正在匹配对手|等待对手操作|对手回合开始/.test(line)) break;
+    if (/The last game last for|AI 实测结束|实盘评测停止|自动化结束|正在匹配对手|等待对手操作|对手回合开始/.test(line)) break;
     if (/\[(策略换牌|换牌推荐)\]/.test(line)) {
       plan.mulliganSummary = line.replace(/^.*\[(策略换牌|换牌推荐)\]\s*/, '');
       break;
@@ -280,7 +280,7 @@ function currentArenaLogs(logs: LogEntry[]) {
   let startIdx = 0;
   for (let i = logs.length - 1; i >= 0; i--) {
     const line = textOf(logs[i]);
-    if (/\[竞技场\]\s*启动(?:只读选牌助手|自动选牌)/.test(line)) {
+    if (/\[竞技场\]\s*启动(?:只读选牌助手|选牌与对局实测|选牌实测|自动选牌)/.test(line)) {
       startIdx = i;
       break;
     }
@@ -461,6 +461,8 @@ function arenaPhasePresentation(
         return { standby: true, phaseLabel: '主界面', statusHint: '正在主界面进入竞技模式…' };
       case 'mode_select':
         return { standby: true, phaseLabel: '选择模式', statusHint: '正在确认竞技场模式…' };
+      case 'resume_draft':
+        return { standby: true, phaseLabel: '恢复选牌', statusHint: '检测到进行中的竞技场轮次，正在点击「继续」恢复选牌…' };
       default:
         return {
           standby: true,

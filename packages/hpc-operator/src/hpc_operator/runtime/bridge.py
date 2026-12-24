@@ -38,6 +38,8 @@ class ProtocolEngineBridge:
         strategy_key: str,
         deck_name: str = "",
         deck_code: str = "",
+        source_mode: str = "auto",
+        sample_store: Any = None,
         report: Callable[[str], None] = print,
         record_dir: Optional[Path] = None,
         turn_duration_sec: float = 75.0,
@@ -47,6 +49,8 @@ class ProtocolEngineBridge:
         self.strategy_key = strategy_key
         self.deck_name = deck_name
         self.deck_code = deck_code
+        self._source_mode = str(source_mode or "auto")
+        self._sample_store = sample_store
         self._report = report
         self._record_dir = Path(record_dir) if record_dir else None
         self._turn_duration_sec = float(turn_duration_sec)
@@ -108,6 +112,17 @@ class ProtocolEngineBridge:
             except Exception:
                 pass
         if self._last_match_id:
+            if won is not None:
+                try:
+                    from hpc_operator.telemetry.sample_library import finalize_live_match
+
+                    finalize_live_match(
+                        won=won,
+                        source_mode=self._source_mode,
+                        store=self._sample_store,
+                    )
+                except Exception:
+                    pass
             try:
                 self.provider.on_match_end(match_id=self._last_match_id, won=won)
             except Exception:
@@ -152,6 +167,20 @@ class ProtocolEngineBridge:
         trace = self.provider.decide(obs)
         if self._recorder is not None:
             self._recorder.record_step(obs, trace)
+        try:
+            from hpc_operator.telemetry.sample_library import record_sdk_step
+
+            record_sdk_step(
+                obs=obs,
+                trace=trace,
+                strategy_key=self.strategy_key,
+                deck_name=self.deck_name,
+                deck_code=self.deck_code,
+                source_mode=self._source_mode,
+                store=self._sample_store,
+            )
+        except Exception:
+            pass
         if trace.action.type == "CONCEDE":
             self._concede_requested = True
             return []
@@ -203,6 +232,20 @@ class ProtocolEngineBridge:
         trace: DecisionTrace = self.provider.decide(obs)
         if self._recorder is not None:
             self._recorder.record_step(obs, trace)
+        try:
+            from hpc_operator.telemetry.sample_library import record_sdk_step
+
+            record_sdk_step(
+                obs=obs,
+                trace=trace,
+                strategy_key=self.strategy_key,
+                deck_name=self.deck_name,
+                deck_code=self.deck_code,
+                source_mode=self._source_mode,
+                store=self._sample_store,
+            )
+        except Exception:
+            pass
 
         if trace.winrate is not None:
             self._latest_winrate = float(trace.winrate)

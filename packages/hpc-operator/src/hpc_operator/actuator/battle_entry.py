@@ -1135,7 +1135,7 @@ def _wait_for_state(kind: str, *, timeout, interval, capture, click_at_fn, sleep
                 click_at_fn(*reconnect_pt)
                 last_click = now
                 logger(
-                    f"检测到炉石「当前处于离线状态」弹窗，已自动点击「重新连接」{reconnect_pt}……"
+                    f"检测到炉石「当前处于离线状态」弹窗，已点击「重新连接」{reconnect_pt}……"
                 )
             else:
                 start_err_pt = check_start_game_error(frame)
@@ -1143,7 +1143,7 @@ def _wait_for_state(kind: str, *, timeout, interval, capture, click_at_fn, sleep
                     click_at_fn(*start_err_pt)
                     last_click = now
                     logger(
-                        f"检测到炉石「开始游戏/匹配错误」弹窗，已自动点击「确定」{start_err_pt}……"
+                        f"检测到炉石「开始游戏/匹配错误」弹窗，已点击「确定」{start_err_pt}……"
                     )
                 else:
                     cancel_match_pt = detect_matching_cancel_point(frame)
@@ -1151,7 +1151,7 @@ def _wait_for_state(kind: str, *, timeout, interval, capture, click_at_fn, sleep
                         click_at_fn(*cancel_match_pt)
                         last_click = now
                         logger(
-                            f"检测到卡死匹配轮盘（「正在寻找对手」），已自动点击「取消」{cancel_match_pt}……"
+                            f"检测到卡死匹配轮盘（「正在寻找对手」），已点击「取消」{cancel_match_pt}……"
                         )
                     else:
                         confirm_pt = detect_modal_confirm_point(frame)
@@ -1160,7 +1160,7 @@ def _wait_for_state(kind: str, *, timeout, interval, capture, click_at_fn, sleep
                             # 允许连续多张「这张卡牌有所变动 -> 确定」弹窗快速连点（每 1.0s 一张）
                             last_click = now - max(0.0, CENTER_CLICK_INTERVAL_SECONDS - 1.0)
                             logger(
-                                f"检测到模态确认按钮（确定/继续），已自动点击 {confirm_pt}……"
+                                f"检测到模态确认按钮（确定/继续），已点击 {confirm_pt}……"
                             )
                         else:
                             pt = CENTER_DISMISS_POINT if (dismiss_clicks % 2 == 0) else BACKDROP_DISMISS_POINT

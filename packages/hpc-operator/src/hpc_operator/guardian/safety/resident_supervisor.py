@@ -349,7 +349,7 @@ class ResidentSupervisor:
                 self._last_check = -1e9
                 self._process_gone_since = None
                 self._stale_warned = False
-                text = str(message) if message else "常驻自动恢复完成，重新开始监督。"
+                text = str(message) if message else "守护进程故障恢复完成，重新开始监控。"
                 self._record_event_locked("recovered", text)
                 if self._pause_after_recover:
                     self._pause_after_recover = False
@@ -363,8 +363,7 @@ class ResidentSupervisor:
                 self._pause_after_recover = False
                 self._record_event_locked(
                     "recover_failed",
-                    "常驻自动恢复失败，已停止自愈并告警；请处理后用 "
-                    "hsctl resident on 或浮窗「开启常驻」重新恢复。")
+                    "守护进程故障恢复失败，已停止自愈并告警；请排查后重新开启守护。")
 
     def note_automation_started(self) -> None:
         """外部刚刚（重新）启动了自动化：进入 ``settle_seconds`` 宽限期。
@@ -456,7 +455,7 @@ class ResidentSupervisor:
         if stopped:
             reason = str(stopped)
             if bool(cfg["dry_run"]):
-                message = f"自动化已被停止（{reason}），dry_run：不改变状态，仅报告。"
+                message = f"实盘评测已停止（{reason}），dry_run：不改变状态，仅报告。"
                 self._record_event("would_pause", message)
                 return {"kind": "would_pause", "reason": reason,
                         "dry_run": True, "message": message}
@@ -531,7 +530,7 @@ class ResidentSupervisor:
                     where = "对局中" if in_game else "非对局界面"
                     message = (
                         f"{where}日志已停滞 {age:.0f}s（提前告警阈值 "
-                        f"{warn_limit:.0f}s；达到 {float(threshold):.0f}s 将自动恢复）"
+                        f"{warn_limit:.0f}s；达到 {float(threshold):.0f}s 将触发故障恢复）"
                     )
                     self._record_event_locked("stale_warning", message)
             if fresh:
@@ -586,7 +585,7 @@ class ResidentSupervisor:
     def _maybe_start_automation(self, cfg: dict, now: float) -> Optional[dict]:
         """自动化未运行时尝试拉起（带 10 分钟 3 次限流 + dry_run 不派发）。"""
         if bool(cfg["dry_run"]):
-            message = "自动化未运行（dry_run：不派发启动，仅报告）。"
+            message = "实盘评测未运行（dry_run：不派发启动，仅报告）。"
             self._record_event("would_start_automation", message)
             return {"kind": "would_start_automation", "reason": None,
                     "dry_run": True, "message": message}
@@ -601,9 +600,9 @@ class ResidentSupervisor:
             attempts = len(self._start_times)
             if attempts >= START_RATE_MAX:
                 self._state = "error"
-                message = (f"自动化已停止，且 {START_RATE_WINDOW_SECONDS / 60:.0f} 分钟内"
-                           f"已尝试启动 {attempts} 次（上限 {START_RATE_MAX}），"
-                           f"常驻停止自动拉起，等待人工处理。")
+                message = (f"实盘评测已停止，且 {START_RATE_WINDOW_SECONDS / 60:.0f} 分钟内"
+                           f"已尝试拉起 {attempts} 次（上限 {START_RATE_MAX}），"
+                           f"守护进程暂停重拉，等待人工排查。")
                 self._record_event_locked("error", message)
                 appended = False
             else:
@@ -630,13 +629,13 @@ class ResidentSupervisor:
             started = bool(self._start_automation())
         except Exception as exc:  # noqa: BLE001 - 外部动作失败不能让线程死
             started = False
-            self._alert_throttled(f"常驻启动自动化时异常：{exc!r}")
+            self._alert_throttled(f"守护拉起实盘评测时异常：{exc!r}")
         if started:
-            message = "检测到自动化未运行，已请求启动。"
+            message = "检测到实盘评测未运行，已请求恢复。"
             self._record_event("automation_started", message)
             return {"kind": "automation_started", "reason": None,
                     "dry_run": False, "message": message}
-        message = "检测到自动化未运行，但启动请求未成功；稍后会重试。"
+        message = "检测到实盘评测未运行，但恢复请求未成功；稍后会重试。"
         self._record_event("start_failed", message)
         self._alert(message)
         return {"kind": "start_failed", "reason": None, "dry_run": False,
@@ -664,7 +663,7 @@ class ResidentSupervisor:
                 self._state = "paused_exhausted"
                 message = (f"{detail}；但 {window / 60:.0f} 分钟内已恢复 "
                            f"{in_window}/{limit} 次（达到上限），"
-                           f"常驻已暂停自动恢复，等待人工处理。")
+                           f"守护已暂停故障恢复，等待人工排查。")
                 self._record_event_locked("quota_exhausted", message)
                 should_alert = True
                 event = {"kind": "quota_exhausted", "reason": reason,
@@ -684,7 +683,7 @@ class ResidentSupervisor:
                 self._state = "recovering"
                 self._settle_until = now + float(cfg["settle_seconds"])
                 self._last_check = -1e9
-                message = (f"{detail}，已触发第 {count}/{limit} 次自动恢复"
+                message = (f"{detail}，已触发第 {count}/{limit} 次故障恢复"
                            f"（窗口 {window / 60:.0f} 分钟）。")
                 self._record_event_locked("restart", message)
                 should_alert = False
@@ -704,7 +703,7 @@ class ResidentSupervisor:
             return event
         with self._lock:
             self._state = "running"
-            message = f"{detail}，但自动恢复派发失败，已计入配额，稍后重试。"
+            message = f"{detail}，但故障恢复派发失败，已计入配额，稍后重试。"
             self._record_event_locked("restart_failed", message)
         self._alert(message)
         return {"kind": "restart_failed", "reason": reason, "restart": False,

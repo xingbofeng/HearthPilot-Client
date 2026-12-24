@@ -161,10 +161,10 @@ $$\Delta_{\text{hw}} = \mathrm{clip}_{[-1.5,\;+1.5]}\!\left(\frac{r_{6+} - \tild
 
 ### 8.1 浮窗低延迟刷新与点击前驻留
 - 前端状态轮询（[`frontend/src/App.tsx`](../frontend/src/App.tsx)）在竞技场选牌阶段自动从 `1000 ms` 提速至 **`200 ms`**，非选牌阶段自动恢复 `1000 ms`；
-- 自动选牌执行器（[`arena_runner.py`](../packages/hpc-operator/src/hpc_operator/actuator/arena_runner.py)）对每手新出现的 3 张牌执行 **`min_overlay_dwell_sec = 0.90s`** 最小可见驻留守卫（可被 `Ctrl+Q` 即时打断），确保上方浮窗先清晰刷新出总分与各源分项后再触发点击。
+- 选牌实测执行器（[`arena_runner.py`](../packages/hpc-operator/src/hpc_operator/actuator/arena_runner.py)）对每手新出现的 3 张牌执行 **`min_overlay_dwell_sec = 0.90s`** 最小可见驻留守卫（可被 `Ctrl+Q` 即时打断），确保上方浮窗先清晰刷新出总分与各源分项后再触发点击。
 
 ### 8.2 三方评分对照日志（火石 / HSReplay / 网易盒子）
-每次竞技场会话（含自动选牌与只读选牌助手）都会同时产出两类记录：
+每次竞技场会话（含选牌实测与只读选牌助手）都会同时产出两类记录：
 1. **运行日志摘要**：每一抓列出全部 3 张候选卡的总分与各源缩写（`火` = Firestone、`H` = HSReplay、`盒` = 网易盒子只读对照），若盒子与我方推荐不同或火石与 HSR 存在分歧，行尾直接标注 `[分歧: 盒子推#3...]`；
 2. **结构化 JSONL 审计文件**：自动保存至运行时工作区 `logs/arena_draft_<YYYYMMDD_HHMMSS>.jsonl`（只读助手为 `arena_draft_advise_<stamp>.jsonl`），每行一抓，包含：
    - `phase` / `arena_mode` / `draft_source` / `provider_id` / `hero_class` / `pick_index`

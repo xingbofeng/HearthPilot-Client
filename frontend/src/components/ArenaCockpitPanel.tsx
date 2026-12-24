@@ -3,6 +3,7 @@ import {
   Alert,
   App as AntdApp,
   Button,
+  Collapse,
   Input,
   Modal,
   Popconfirm,
@@ -560,8 +561,8 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                 ) : (
                   <span>
                     {autoBattleEnabled
-                      ? '竞技场模式（AI 实测 / 只读选牌）'
-                      : '竞技场选牌（选牌实测 / 只读选牌）'}
+                      ? '竞技场评分对比（只读评分 / 实景评测）'
+                      : '竞技场选牌研究（只读评分 / 选牌评测）'}
                   </span>
                 )}
               </span>
@@ -569,6 +570,31 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
 
             {!isActiveAuto ? (
               <div className="hs-mode-btn-row">
+                <button
+                  type="button"
+                  className={`hs-mode-cta is-hint ${isAdvising ? 'is-active' : ''}`}
+                  disabled={ladderBusy || busyAction === 'start' || !connected}
+                  onClick={() =>
+                    isAdvising ? void handleStopArena('now') : void handleStartArena(true)
+                  }
+                >
+                  <span className="hs-mode-icon">
+                    {isAdvising ? <Stop size={16} weight="fill" /> : <Sparkle size={16} weight="fill" />}
+                  </span>
+                  <span style={{ minWidth: 0 }}>
+                    <span className="hs-mode-title">
+                      {busyAction === 'advisor' || busyAction === 'stop_now'
+                        ? '切换中…'
+                        : isAdvising
+                          ? '关闭评分助手'
+                          : '只读选牌评分'}
+                    </span>
+                    <span className="hs-mode-sub">
+                      {isAdvising ? '多源评分中 · 点击关闭' : '多源加权对比 · 零交互'}
+                    </span>
+                  </span>
+                </button>
+
                 <button
                   type="button"
                   className="hs-mode-cta is-auto"
@@ -589,36 +615,11 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                       {busyAction === 'start'
                         ? '启动中…'
                         : effectiveAutoBattle
-                          ? '开始竞技场实测'
+                          ? '开始竞技场评测'
                           : '开始选牌实测'}
                     </span>
                     <span className="hs-mode-sub">
-                      {effectiveAutoBattle ? '选牌 + 对局 + 结算衔接' : '选满 30 张停备战页'}
-                    </span>
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className={`hs-mode-cta is-hint ${isAdvising ? 'is-active' : ''}`}
-                  disabled={ladderBusy || busyAction === 'start' || !connected}
-                  onClick={() =>
-                    isAdvising ? void handleStopArena('now') : void handleStartArena(true)
-                  }
-                >
-                  <span className="hs-mode-icon">
-                    {isAdvising ? <Stop size={16} weight="fill" /> : <Sparkle size={16} weight="fill" />}
-                  </span>
-                  <span style={{ minWidth: 0 }}>
-                    <span className="hs-mode-title">
-                      {busyAction === 'advisor' || busyAction === 'stop_now'
-                        ? '切换中…'
-                        : isAdvising
-                          ? '关闭选牌助手'
-                          : '只读选牌助手'}
-                    </span>
-                    <span className="hs-mode-sub">
-                      {isAdvising ? '实时评分中 · 点击关闭' : '三选一评分 · 不交互'}
+                      {effectiveAutoBattle ? '选牌 + 对局采样衔接' : '选满 30 张停备战页'}
                     </span>
                   </span>
                 </button>
@@ -1016,78 +1017,90 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
               </Space>
             </div>
 
-            {/* 4. 自动入场与安全开关 */}
-            <div>
-              <div className="hs-config-step-label">
-                <span>4. 自动入场与安全开关</span>
-              </div>
-              <div className="hs-safety-switch-box">
-                <div className={`hs-safety-switch-row${cfg.auto_new_ticket ? ' is-enabled' : ''}`}>
-                  <Space size={7} style={{ minWidth: 0 }}>
-                    <Ticket size={15} weight="duotone" style={{ color: '#f59e0b', flexShrink: 0 }} />
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 12, fontWeight: 600 }}>使用旅店通票入场</span>
-                        <span className={`hs-state-pill${cfg.auto_new_ticket ? ' is-on' : ''}`}>
-                          {cfg.auto_new_ticket ? '已开启' : '已关闭'}
-                        </span>
+            {/* 4. 入场衔接与防误触安全开关（折叠收纳） */}
+            <Collapse
+              ghost
+              size="small"
+              defaultActiveKey={cfg.auto_new_ticket || goldEntryActive ? ['entry_safety'] : []}
+              items={[
+                {
+                  key: 'entry_safety',
+                  label: (
+                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--hs-text-secondary)' }}>
+                      4. 入场衔接与防误触安全开关（实验选项）
+                    </span>
+                  ),
+                  children: (
+                    <div className="hs-safety-switch-box">
+                      <div className={`hs-safety-switch-row${cfg.auto_new_ticket ? ' is-enabled' : ''}`}>
+                        <Space size={7} style={{ minWidth: 0 }}>
+                          <Ticket size={15} weight="duotone" style={{ color: '#f59e0b', flexShrink: 0 }} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 12, fontWeight: 600 }}>使用旅店通票入场</span>
+                              <span className={`hs-state-pill${cfg.auto_new_ticket ? ' is-on' : ''}`}>
+                                {cfg.auto_new_ticket ? '已开启' : '已关闭'}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 11, color: 'var(--hs-text-muted)', marginTop: 1 }}>
+                              {cfg.auto_new_ticket
+                                ? '有通票时消耗入场；0 票安全暂停'
+                                : '遇到入场页暂停，防止误扣通票'}
+                            </div>
+                          </div>
+                        </Space>
+                        <Switch
+                          size="small"
+                          disabled={isRunning}
+                          checked={cfg.auto_new_ticket}
+                          checkedChildren="开"
+                          unCheckedChildren="关"
+                          onChange={(checked) =>
+                            void handleUpdateConfig({
+                              auto_new_ticket: checked,
+                              ...(checked ? {} : { auto_buy_ticket_gold: false }),
+                            })
+                          }
+                        />
                       </div>
-                      <div style={{ fontSize: 11, color: 'var(--hs-text-muted)', marginTop: 1 }}>
-                        {cfg.auto_new_ticket
-                          ? '有通票时消耗入场；0 票安全暂停'
-                          : '遇到入场页暂停，防止误扣通票'}
-                      </div>
-                    </div>
-                  </Space>
-                  <Switch
-                    size="small"
-                    disabled={isRunning}
-                    checked={cfg.auto_new_ticket}
-                    checkedChildren="开"
-                    unCheckedChildren="关"
-                    onChange={(checked) =>
-                      void handleUpdateConfig({
-                        auto_new_ticket: checked,
-                        ...(checked ? {} : { auto_buy_ticket_gold: false }),
-                      })
-                    }
-                  />
-                </div>
 
-                <div className={`hs-safety-switch-row${goldEntryActive ? ' is-enabled' : ''}`}>
-                  <Space size={7} style={{ minWidth: 0 }}>
-                    <Ticket size={15} weight="duotone" style={{ color: '#eab308', flexShrink: 0 }} />
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 12, fontWeight: 600 }}>使用金币兑换通票</span>
-                        <span className={`hs-state-pill${goldEntryActive ? ' is-on' : ''}`}>
-                          {goldEntryActive ? '已开启' : '已关闭'}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11, color: 'var(--hs-text-muted)', marginTop: 1 }}>
-                        {goldEntryActive
-                          ? `0 票用 ${effectiveArenaMode === 'underground' ? '300/150' : '150'} 金币购票 · 严禁符文石`
-                          : `${effectiveArenaMode === 'underground' ? '300/150' : '150'} 金币购票 · 严禁触碰符文石`}
+                      <div className={`hs-safety-switch-row${goldEntryActive ? ' is-enabled' : ''}`}>
+                        <Space size={7} style={{ minWidth: 0 }}>
+                          <Ticket size={15} weight="duotone" style={{ color: '#eab308', flexShrink: 0 }} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 12, fontWeight: 600 }}>使用金币兑换通票</span>
+                              <span className={`hs-state-pill${goldEntryActive ? ' is-on' : ''}`}>
+                                {goldEntryActive ? '已开启' : '已关闭'}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 11, color: 'var(--hs-text-muted)', marginTop: 1 }}>
+                              {goldEntryActive
+                                ? `0 票用 ${effectiveArenaMode === 'underground' ? '300/150' : '150'} 金币购票 · 严禁符文石`
+                                : `${effectiveArenaMode === 'underground' ? '300/150' : '150'} 金币购票 · 严禁触碰符文石`}
+                            </div>
+                          </div>
+                        </Space>
+                        <Switch
+                          size="small"
+                          disabled={isRunning}
+                          checked={goldEntryActive}
+                          checkedChildren="开"
+                          unCheckedChildren="关"
+                          onChange={(checked) =>
+                            void handleUpdateConfig(
+                              checked
+                                ? { auto_new_ticket: true, auto_buy_ticket_gold: true }
+                                : { auto_buy_ticket_gold: false }
+                            )
+                          }
+                        />
                       </div>
                     </div>
-                  </Space>
-                  <Switch
-                    size="small"
-                    disabled={isRunning}
-                    checked={goldEntryActive}
-                    checkedChildren="开"
-                    unCheckedChildren="关"
-                    onChange={(checked) =>
-                      void handleUpdateConfig(
-                        checked
-                          ? { auto_new_ticket: true, auto_buy_ticket_gold: true }
-                          : { auto_buy_ticket_gold: false }
-                      )
-                    }
-                  />
-                </div>
-              </div>
-            </div>
+                  ),
+                },
+              ]}
+            />
           </div>
         </div>
       </div>

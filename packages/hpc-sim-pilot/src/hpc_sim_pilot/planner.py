@@ -733,6 +733,8 @@ class HearthPilotPlanner:
         respect_wall_timers: bool = True,
         report: Callable[[str], None] = print,
         clock: Callable[[], float] = time.monotonic,
+        source_mode: str = "auto",
+        sample_store: Any = None,
     ) -> None:
         self._strategy_key = (
             strategy_key if strategy_key is not None else config.strategy_setting()
@@ -748,6 +750,8 @@ class HearthPilotPlanner:
         self._respect_wall_timers = bool(respect_wall_timers)
         self._report = report
         self._clock = clock
+        self._source_mode = str(source_mode or "auto")
+        self._sample_store = sample_store
 
         self._lock = threading.RLock()
         self._paths = resolve_hearthpilot_paths(
@@ -1128,6 +1132,62 @@ class HearthPilotPlanner:
             "ready_info": dict(ready_info),
         }
 
+    def _record_sample_step(
+        self,
+        state: Any,
+        *,
+        phase: str,
+        action_type: str,
+        action_text: str,
+        plan_line: str = "",
+        winrate: Optional[float] = None,
+        lethal: bool = False,
+        latency_ms: Optional[float] = None,
+        candidates: Optional[list[dict[str, Any]]] = None,
+        played_card_id: str = "",
+        dedup_token: Any = None,
+    ) -> None:
+        try:
+            from hpc_operator.telemetry.sample_library import record_pilot_step
+
+            ckpt_name = Path(str(self._paths.get("checkpoint") or "")).name
+            record_pilot_step(
+                state=state,
+                strategy_key=str(self._strategy_key or "hearthpilot"),
+                deck_name=str(getattr(self._tracker, "deck_name", "") or self._active_local_deck_label or ""),
+                deck_code=str(getattr(self._tracker, "deck_code", "") or ""),
+                model_name=ckpt_name,
+                source_mode=self._source_mode,
+                phase=phase,
+                action_type=action_type,
+                action_text=action_text,
+                plan_line=plan_line,
+                winrate=winrate,
+                lethal=lethal,
+                latency_ms=latency_ms,
+                candidates=candidates,
+                played_card_id=played_card_id,
+                dedup_token=dedup_token,
+                store=self._sample_store,
+            )
+        except Exception:
+            pass
+
+    def _record_sample_anomaly(self, kind: str, detail: str, *, turn: int = 0) -> None:
+        try:
+            from hpc_operator.telemetry.sample_library import record_live_anomaly
+
+            record_live_anomaly(
+                kind,
+                detail,
+                turn=turn,
+                quality_tag="pilot_inference_error",
+                source_mode=self._source_mode,
+                store=self._sample_store,
+            )
+        except Exception:
+            pass
+
     # --------------------------------------------------------- Power.log Sync
     @property
     def tracker(self):
@@ -1387,7 +1447,17 @@ class HearthPilotPlanner:
             win_tag = f"胜率 {win_pct:.1f}% · " if win_pct is not None else ""
             keep_str = "、".join(keep_labels) if keep_labels else "无"
             rep_str = "、".join(replace_labels) if replace_labels else "不换（全留）"
-            self._report(f"[策略推荐] 换牌决策（{win_tag}{elapsed_ms:.0f}ms）：保留 [{keep_str}] ｜ 替换 [{rep_str}]")
+            mull_summary = f"保留 [{keep_str}] ｜ 替换 [{rep_str}]"
+            self._report(f"[策略推荐] 换牌决策（{win_tag}{elapsed_ms:.0f}ms）：{mull_summary}")
+            self._record_sample_step(
+                state,
+                phase="MULLIGAN",
+                action_type="MULLIGAN",
+                action_text=mull_summary,
+                winrate=win_pct,
+                latency_ms=elapsed_ms,
+                dedup_token=("mulligan", getattr(state, "game_generation", 0), tuple(final_selected)),
+            )
             return final_selected
 
     @staticmethod
@@ -1657,6 +1727,15 @@ class HearthPilotPlanner:
                     turn = int(getattr(state, "game_num_turns_in_play", 0) or 0)
                     tl_action, tl_win = self._decide_rewind_timeline(state, turn)
                     is_undo = tl_action == ActionKind.TIMELINE_UNDO
+                    tl_text = "回溯时间线" if is_undo else "维持时间线"
+                    self._record_sample_step(
+                        state,
+                        phase="TIMELINE",
+                        action_type=str(tl_action.value),
+                        action_text=tl_text,
+                        winrate=tl_win,
+                        dedup_token=("timeline", turn, revision, is_undo),
+                    )
                     return [
                         ProposedAction(
                             action_id=self._next_action_id(),
@@ -1664,7 +1743,7 @@ class HearthPilotPlanner:
                             created_at=time.time(),
                             turn_number=turn,
                             log_revision=revision,
-                            raw_instruction="回溯时间线" if is_undo else "维持时间线",
+                            raw_instruction=tl_text,
                             normalized_instruction="回溯" if is_undo else "维持",
                             action=tl_action,
                             semantic_confidence=1.0,
@@ -1738,6 +1817,7 @@ class HearthPilotPlanner:
             if self._last_logged_plan_sig != sig:
                 self._last_logged_plan_sig = sig
                 self._report(f"[HearthPilot] T{turn} 选择推理返回异常：{err}")
+                self._record_sample_anomaly("pilot_choose_error", err, turn=turn)
             return [], self._last_win_prob
         win_pct = _extract_win_prob_percent(resp)
         if win_pct is not None:
@@ -1756,6 +1836,17 @@ class HearthPilotPlanner:
         except (TypeError, KeyError, IndexError):
             choice_id = 0
 
+        choice_cands: list[dict[str, Any]] = []
+        for opt in options[:5]:
+            if isinstance(opt, dict):
+                ocid = str(opt.get("cardId") or "")
+                oname = _safe_card_name(ocid) or ocid or str(opt.get("entityId") or "")
+                choice_cands.append({
+                    "action": f"选择「{oname}」",
+                    "winrate": _extract_win_prob_percent(opt),
+                    "note": "recommended" if opt is best else "",
+                })
+
         if choice_type == "TARGET":
             target_ref = self._resolve_target_ref(state, chosen_eid, allow_friendly_hand=True)
             if target_ref is None:
@@ -1766,6 +1857,16 @@ class HearthPilotPlanner:
                 self._last_logged_plan_sig = sig
                 w_str = f"胜率 {win_pct:.1f}% · " if win_pct is not None else ""
                 self._report(f"[策略推荐] T{turn} 目标选择（{w_str}{elapsed_ms:.0f}ms）：锁定 → 「{name}」")
+                self._record_sample_step(
+                    state,
+                    phase="CHOICE",
+                    action_type=str(ActionKind.SELECT_TARGET.value),
+                    action_text=f"选择目标 {name}",
+                    winrate=win_pct,
+                    latency_ms=elapsed_ms,
+                    candidates=choice_cands,
+                    dedup_token=sig,
+                )
             action = ProposedAction(
                 action_id=self._next_action_id(),
                 frame_id=f"hp-choose-{choice_id}",
@@ -1806,6 +1907,16 @@ class HearthPilotPlanner:
                     f"[策略推荐] T{turn} 拼装选择（{w_str}{elapsed_ms:.0f}ms · 「{src_name}」）："
                     f"选 {slot_1based}号位部件并确认"
                 )
+                self._record_sample_step(
+                    state,
+                    phase="CHOICE",
+                    action_type=str(ActionKind.ASSEMBLE_CHOICE.value),
+                    action_text=f"拼装选择 {slot_1based}号位（{src_name}）",
+                    winrate=win_pct,
+                    latency_ms=elapsed_ms,
+                    candidates=choice_cands,
+                    dedup_token=sig,
+                )
             return [
                 ProposedAction(
                     action_id=self._next_action_id(),
@@ -1841,6 +1952,16 @@ class HearthPilotPlanner:
             w_str = f"胜率 {win_pct:.1f}% · " if win_pct is not None else ""
             alt_str = f" ｜ 备选：{'、'.join(alts[:3])}" if alts else ""
             self._report(f"[策略推荐] T{turn} 发现/技能选择（{w_str}{elapsed_ms:.0f}ms）：选 {ui_index + 1}号位「{name}」{alt_str}")
+            self._record_sample_step(
+                state,
+                phase="CHOICE",
+                action_type=str(ActionKind.CHOOSE_DISCOVER.value),
+                action_text=f"发现选择 {ui_index + 1}号位 {name}",
+                winrate=win_pct,
+                latency_ms=elapsed_ms,
+                candidates=choice_cands,
+                dedup_token=sig,
+            )
         action = ProposedAction(
             action_id=self._next_action_id(),
             frame_id=f"hp-choose-{choice_id}",
@@ -2004,6 +2125,7 @@ class HearthPilotPlanner:
             if self._last_logged_plan_sig != sig:
                 self._last_logged_plan_sig = sig
                 self._report(f"[HearthPilot] T{turn} 策略推理返回异常：{err}")
+                self._record_sample_anomaly("pilot_advise_error", err, turn=turn)
             return [], self._last_win_prob
         win_pct = _extract_win_prob_percent(resp)
         if win_pct is not None:
@@ -2113,6 +2235,31 @@ class HearthPilotPlanner:
                 self._report(
                     f"[策略推荐] T{turn} 整回合路线（{w_str}{elapsed_ms:.0f}ms）：{plan_text}"
                     f" ｜ 当前执行：{proposed_list[0].normalized_instruction}{alt_str}"
+                )
+                sample_cands: list[dict[str, Any]] = []
+                for cand in candidates_raw[:5]:
+                    if isinstance(cand, dict) and isinstance(cand.get("step"), dict):
+                        sample_cands.append({
+                            "action": self._describe_raw_step(cand["step"]),
+                            "winrate": _extract_win_prob_percent(cand),
+                        })
+                played_cid = ""
+                if chosen_step_idx is not None and 0 <= chosen_step_idx < len(candidate_steps):
+                    cstep = candidate_steps[chosen_step_idx]
+                    if isinstance(cstep, dict) and str(cstep.get("type") or "").upper() == "PLAY":
+                        played_cid = str(cstep.get("cardId") or "")
+                self._record_sample_step(
+                    state,
+                    phase="MAIN_ACTION",
+                    action_type=str(proposed_list[0].action.value),
+                    action_text=str(proposed_list[0].raw_instruction or proposed_list[0].normalized_instruction),
+                    plan_line=plan_text,
+                    winrate=eff_win,
+                    lethal=bool(lethal_tag),
+                    latency_ms=elapsed_ms,
+                    candidates=sample_cands,
+                    played_card_id=played_cid,
+                    dedup_token=sig,
                 )
 
         return proposed_list, win_pct or self._last_win_prob

@@ -4,6 +4,7 @@ import {
   App as AntdApp,
   Button,
   Col,
+  Collapse,
   Divider,
   Empty,
   Input,
@@ -252,7 +253,7 @@ export const SurrenderPanel: React.FC<SurrenderPanelProps> = ({ status, onRefres
               </div>
 
               <Text type="secondary" style={{ display: 'block', marginTop: 8, fontSize: 13 }}>
-                当 HearthPilot 评估我方当前回合胜率连续 N 个回合低于设定阈值时，触发提前结束当前对局流程（配置源自上游适配层）。
+                当实盘评测中模型估值胜率连续 N 个回合低于设定阈值（已失去有效采样与胜负悬念）时，提前结束本局并自动归档错题轨迹，提升单位时间有效评测样本密度。
               </Text>
 
               <div style={{ marginTop: 20 }}>
@@ -337,94 +338,20 @@ export const SurrenderPanel: React.FC<SurrenderPanelProps> = ({ status, onRefres
           </div>
         </Col>
 
-        {/* Right: Rank Target & Watchdog */}
+        {/* Right: Watchdog & Boundary Stop */}
         <Col xs={24} lg={12}>
           <div className="hs-bezel" style={{ height: '100%' }}>
             <div className="hs-bezel-inner">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div>
                   <div className="hs-eyebrow">
-                    <Trophy size={14} weight="bold" />
-                    <span>目标阈值停机与看门狗守护</span>
+                    <ShieldCheck size={14} weight="bold" />
+                    <span>进程守护与测试环境边界</span>
                   </div>
                   <Title level={5} style={{ margin: '4px 0 0' }}>
-                    目标条件停机 & 异常恢复守护
+                    异常恢复看门狗 & 测试边界停机
                   </Title>
                 </div>
-                <Switch
-                  checked={rankStop.enabled}
-                  onChange={(v) => setRankStop((p) => ({ ...p, enabled: v }))}
-                  checkedChildren="达标停"
-                  unCheckedChildren="关闭"
-                />
-              </div>
-
-              <Row gutter={[12, 12]} style={{ marginTop: 14 }}>
-                <Col span={12}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    目标策略
-                  </Text>
-                  <Select
-                    style={{ width: '100%', marginTop: 4 }}
-                    value={rankStop.action}
-                    onChange={(v) => setRankStop((p) => ({ ...p, action: v }))}
-                    options={[
-                      { value: 'stop', label: '达到目标分段后停止实测' },
-                      { value: 'keep', label: '区间维持模式（超阈值时提前早停）' },
-                    ]}
-                  />
-                </Col>
-                <Col span={12}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    目标类型
-                  </Text>
-                  <Select
-                    style={{ width: '100%', marginTop: 4 }}
-                    value={rankStop.mode}
-                    onChange={(v) => setRankStop((p) => ({ ...p, mode: v }))}
-                    options={[
-                      { value: 'legend', label: '达到传说分段即停机' },
-                      { value: 'legend_number', label: '达到指定传说名次' },
-                    ]}
-                  />
-                </Col>
-              </Row>
-
-              {(rankStop.mode === 'legend_number' || rankStop.action === 'keep') && (
-                <div
-                  style={{
-                    marginTop: 12,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                  }}
-                >
-                  <Text>目标传说排名阈值</Text>
-                  <InputNumber
-                    min={1}
-                    max={100000}
-                    value={rankStop.legend_number}
-                    onChange={(v) => setRankStop((p) => ({ ...p, legend_number: Number(v ?? 1000) }))}
-                    addonBefore="第"
-                    addonAfter="名"
-                    style={{ width: 150 }}
-                  />
-                </div>
-              )}
-
-              <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
-                <Button size="small" type="primary" ghost loading={savingRank} onClick={handleSaveRankStop}>
-                  保存段位目标
-                </Button>
-              </div>
-
-              <Divider style={{ margin: '14px 0' }} />
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Space size={8}>
-                  <ShieldCheck size={18} weight="duotone" style={{ color: 'var(--hs-accent)' }} />
-                  <Text strong>常驻看门狗守护（客户端无响应/外部进程异常时尝试恢复）</Text>
-                </Space>
                 <Switch
                   checked={Boolean(resident.enabled)}
                   onChange={(v) => setResident((p) => ({ ...p, enabled: v }))}
@@ -432,6 +359,10 @@ export const SurrenderPanel: React.FC<SurrenderPanelProps> = ({ status, onRefres
                   unCheckedChildren="关闭"
                 />
               </div>
+
+              <Text type="secondary" style={{ display: 'block', marginTop: 8, fontSize: 12.5 }}>
+                客户端无响应或日志长时间停滞时触发异常自愈恢复，避免长时间采样批次中途卡死。
+              </Text>
 
               <Row gutter={12} style={{ marginTop: 12 }}>
                 <Col span={12}>
@@ -469,6 +400,114 @@ export const SurrenderPanel: React.FC<SurrenderPanelProps> = ({ status, onRefres
                   保存看门狗配置
                 </Button>
               </div>
+
+              <Divider style={{ margin: '14px 0' }} />
+
+              <Collapse
+                ghost
+                size="small"
+                defaultActiveKey={rankStop.enabled ? ['boundary'] : []}
+                items={[
+                  {
+                    key: 'boundary',
+                    label: (
+                      <Space size={8}>
+                        <Trophy size={14} weight="duotone" style={{ color: 'var(--hs-text-secondary)' }} />
+                        <Text strong style={{ fontSize: 12.5 }}>
+                          测试环境边界停机（上游兼容选项）
+                        </Text>
+                        {rankStop.enabled && (
+                          <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 11 }}>
+                            已启用
+                          </Tag>
+                        )}
+                      </Space>
+                    ),
+                    children: (
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            当对局测试分段达到设定边界时自动结束本批采样，便于保持对照组环境一致。
+                          </Text>
+                          <Switch
+                            size="small"
+                            checked={rankStop.enabled}
+                            onChange={(v) => setRankStop((p) => ({ ...p, enabled: v }))}
+                            checkedChildren="启用"
+                            unCheckedChildren="关闭"
+                          />
+                        </div>
+
+                        <Row gutter={[12, 12]} style={{ marginTop: 12 }}>
+                          <Col span={12}>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              边界触发策略
+                            </Text>
+                            <Select
+                              style={{ width: '100%', marginTop: 4 }}
+                              value={rankStop.action}
+                              onChange={(v) => setRankStop((p) => ({ ...p, action: v }))}
+                              options={[
+                                { value: 'stop', label: '触达分段边界后停止采样' },
+                                { value: 'keep', label: '保持同分段对照组环境' },
+                              ]}
+                            />
+                          </Col>
+                          <Col span={12}>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              分段边界类型
+                            </Text>
+                            <Select
+                              style={{ width: '100%', marginTop: 4 }}
+                              value={rankStop.mode}
+                              onChange={(v) => setRankStop((p) => ({ ...p, mode: v }))}
+                              options={[
+                                { value: 'legend', label: '传说分段边界停机' },
+                                { value: 'legend_number', label: '指定分段区间阈值' },
+                              ]}
+                            />
+                          </Col>
+                        </Row>
+
+                        {(rankStop.mode === 'legend_number' || rankStop.action === 'keep') && (
+                          <div
+                            style={{
+                              marginTop: 12,
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <Text>边界区间阈值</Text>
+                            <InputNumber
+                              min={1}
+                              max={100000}
+                              value={rankStop.legend_number}
+                              onChange={(v) =>
+                                setRankStop((p) => ({ ...p, legend_number: Number(v ?? 1000) }))
+                              }
+                              addonBefore="阈值"
+                              style={{ width: 150 }}
+                            />
+                          </div>
+                        )}
+
+                        <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
+                          <Button
+                            size="small"
+                            type="primary"
+                            ghost
+                            loading={savingRank}
+                            onClick={handleSaveRankStop}
+                          >
+                            保存边界条件
+                          </Button>
+                        </div>
+                      </div>
+                    ),
+                  },
+                ]}
+              />
             </div>
           </div>
         </Col>
@@ -489,10 +528,10 @@ export const SurrenderPanel: React.FC<SurrenderPanelProps> = ({ status, onRefres
             <div>
               <div className="hs-eyebrow">
                 <Stack size={14} weight="bold" />
-                <span>对手卡组识别规则（支持运行中热更新）</span>
+                <span>评测样本过滤规则（支持运行中热更新）</span>
               </div>
               <Title level={5} style={{ margin: '4px 0 0' }}>
-                识别到指定职业或标志性单卡时提前结束对局
+                识别到非目标测试对局（指定职业或标志性单卡）时提前跳过采样
               </Title>
             </div>
 

@@ -220,6 +220,31 @@ function readAlwaysRunAsAdminPref() {
   return Boolean(prefs && prefs.alwaysRunAsAdmin === true);
 }
 
+function readAcceptedUserAgreementVersion() {
+  const prefs = readJsonSafe(getUiPreferencesPath());
+  const ver = prefs && typeof prefs.userAgreementVersion === 'string'
+    ? prefs.userAgreementVersion.trim()
+    : '';
+  return ver;
+}
+
+function persistUserAgreementVersion(version) {
+  const clean = String(version || '').trim();
+  if (!clean) return '';
+  const patch = {
+    userAgreementVersion: clean,
+    userAgreementAcceptedAt: new Date().toISOString(),
+  };
+  try {
+    const prefsPath = getUiPreferencesPath();
+    const prev = readJsonSafe(prefsPath) || {};
+    writeJsonAtomicSync(prefsPath, { ...prev, ...patch });
+  } catch {
+    writeUiPreferencesPatch(patch);
+  }
+  return clean;
+}
+
 function setAlwaysRunAsAdminPref(enabled) {
   const nextVal = Boolean(enabled);
   try {
@@ -455,14 +480,21 @@ function ensureSeededRuntimeWorkspace(seedDir) {
         'desktop/engine/arena.py',
         'desktop/engine/automation.py',
         'desktop/engine/resident.py',
+        'desktop/engine/samples.py',
         'desktop/engine/settings.py',
         'desktop/engine/state.py',
         'desktop/engine/system.py',
+        'packages/hpc-operator/src/hpc_operator/telemetry/sample_library/__init__.py',
+        'packages/hpc-operator/src/hpc_operator/telemetry/sample_library/store.py',
+        'packages/hpc-operator/src/hpc_operator/telemetry/sample_library/importer.py',
+        'packages/hpc-operator/src/hpc_operator/telemetry/sample_library/redaction.py',
+        'packages/hpc-operator/src/hpc_operator/telemetry/sample_library/snapshot.py',
         'packages/hpc-protocol/src/hpc_protocol/__init__.py',
         'packages/hpc-protocol/src/hpc_protocol/interfaces.py',
         'packages/hpc-protocol/src/hpc_protocol/models.py',
         'packages/hpc-protocol/src/hpc_protocol/arena.py',
         'packages/hpc-operator/src/hpc_operator/actuator/fsm_action.py',
+        'packages/hpc-operator/src/hpc_operator/actuator/fsm_runtime/concede.py',
         'packages/hpc-operator/src/hpc_operator/actuator/arena_runner.py',
         'packages/hpc-operator/src/hpc_operator/perception/arena_log.py',
         'packages/hpc-operator/src/hpc_operator/perception/arena_vision.py',
@@ -484,6 +516,7 @@ function ensureSeededRuntimeWorkspace(seedDir) {
         'packages/hpc-operator/src/hpc_operator/runtime/sdk_host.py',
         'packages/hpc-strategies/src/hpc_strategies/hsbox/box_api/launcher.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/_training_metadata.py',
+        'packages/hpc-sim-pilot/src/hpc_sim_pilot/advisor.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/custom_pilot.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/hardware.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/planner.py',
@@ -1190,9 +1223,9 @@ function buildAppMenu() {
                     title: `关于 ${brandLabel}`,
                     message: `${brandLabel} v${app.getVersion()}`,
                     detail:
-                      '围绕上游开源项目 HearthPilot 构建的第三方非官方桌面学习客户端（简称 HPC，无端口原生 IPC 架构），作者纯粹出于学习 AI、机器学习（PyTorch）、Python 与 Electron 桌面技术的目的构建。\n\n' +
-                      '• 离线训练与推理：内置 .NET 10 FasterStone 离线模拟器、HearthPilot 神经搜索与 MIT 开放策略协议\n' +
-                      '• 操作层代码溯源：操作层与交互适配代码完全基于前人开源项目（HSLegendArriver / HSArriver-Moyu / AutoHS）搬运整合，作者本人未自行生产操作层代码\n' +
+                      '围绕上游开源项目 HearthPilot 构建的第三方非官方 AI 模型训练、评测与对局复盘客户端（简称 HPC，无端口原生 IPC 架构），作者纯粹出于学习 AI、机器学习（PyTorch）、Python 与 Electron 桌面技术的目的构建。\n\n' +
+                      '• 训练与复盘闭环：内置 .NET 10 FasterStone 离线模拟器、HearthPilot 神经搜索、全通道零内存膨胀样本与错题库及 MIT 开放策略协议\n' +
+                      '• 实测探针定位：实盘执行与外部参考通道仅用于采集对局轨迹、赛后错题复盘及反哺模型定向训练，操作层代码搬运整合自前人开源项目（HSLegendArriver / HSArriver-Moyu / AutoHS）\n' +
                       '• 严正声明：本项目永久免费开源，绝不接受任何金钱、付费、赞赏/打赏或商业合作\n' +
                       '• 协议：AGPL-3.0 · 仓库：https://github.com/xingbofeng/HearthPilot-Client',
                   });
@@ -1253,6 +1286,9 @@ async function createMainWindow() {
       backgroundThrottling: false,
       additionalArguments: [
         `--hs-theme-mode=${savedThemeMode}`,
+        ...(readAcceptedUserAgreementVersion()
+          ? [`--hs-agreement-version=${readAcceptedUserAgreementVersion()}`]
+          : []),
         ...(app.isPackaged ? ['--hs-bundled'] : []),
         ...(softwareRenderActive ? ['--hs-software-render=1'] : []),
         ...(readAlwaysRunAsAdminPref() ? ['--hs-always-admin=1'] : []),
@@ -1470,6 +1506,33 @@ ipcMain.handle('hs:pick-directory', async (_event, title, defaultPath) => {
   return res.filePaths[0];
 });
 
+ipcMain.handle('hs:pick-file', async (_event, title, defaultPath, extensions) => {
+  const opts = {
+    title: title || '选择文件',
+    properties: ['openFile'],
+  };
+  if (Array.isArray(extensions) && extensions.length > 0) {
+    opts.filters = [
+      { name: '日志文件', extensions: extensions.map((e) => String(e).replace(/^\./, '')) },
+      { name: '所有文件', extensions: ['*'] },
+    ];
+  }
+  const candidate = String(defaultPath || '').trim();
+  if (candidate) {
+    try {
+      const resolved = path.resolve(candidate);
+      if (fs.existsSync(resolved)) {
+        opts.defaultPath = resolved;
+      }
+    } catch {
+      // ignore invalid defaultPath
+    }
+  }
+  const res = await dialog.showOpenDialog(mainWindow || undefined, opts);
+  if (res.canceled || !res.filePaths || !res.filePaths[0]) return '';
+  return res.filePaths[0];
+});
+
 ipcMain.handle('hs:open-path', async (_event, targetPath) => {
   const raw = String(targetPath || '').trim();
   if (!raw) return { ok: false, error: '目录路径为空' };
@@ -1511,6 +1574,57 @@ ipcMain.handle('hs:export-model', async (_event, modelId, kind) => {
     }
     await fs.promises.copyFile(info.path, saveRes.filePath);
     return { ok: true, savedPath: saveRes.filePath, message: `已保存至 ${saveRes.filePath}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle('hs:export-samples-zip', async (_event, matchIds) => {
+  if (!rpcBridge.isRunning()) {
+    return { ok: false, error: '桌面引擎尚未就绪' };
+  }
+  try {
+    const ids = Array.isArray(matchIds) ? matchIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    if (!ids.length) {
+      return { ok: false, error: '请至少勾选 1 局样本后再导出' };
+    }
+    const prep = await rpcBridge.request({
+      method: 'POST',
+      path: '/api/samples/export',
+      body: { match_ids: ids },
+      timeoutMs: 90000,
+    });
+    const info = prep?.data;
+    if (!info || !info.ok || !info.path) {
+      return { ok: false, error: info?.error || '生成脱敏样本包失败' };
+    }
+    const saveRes = await dialog.showSaveDialog(mainWindow || undefined, {
+      title: `导出脱敏对局样本包（共 ${info.match_count || ids.length} 局）`,
+      defaultPath: info.filename || path.basename(info.path),
+      filters: [{ name: 'ZIP 压缩包', extensions: ['zip'] }],
+    });
+    if (saveRes.canceled || !saveRes.filePath) {
+      try {
+        await fs.promises.unlink(info.path);
+      } catch {
+        // ignore temp zip cleanup error
+      }
+      return { ok: false, canceled: true };
+    }
+    await fs.promises.copyFile(info.path, saveRes.filePath);
+    try {
+      await fs.promises.unlink(info.path);
+    } catch {
+      // clean temporary export zip after user copy so exports_dir never bloats
+    }
+    return {
+      ok: true,
+      savedPath: saveRes.filePath,
+      match_count: info.match_count,
+      redactions: info.redactions,
+      redaction_clean: info.redaction_clean,
+      message: `已导出 ${info.match_count} 局脱敏样本包至 ${saveRes.filePath}`,
+    };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -1651,6 +1765,19 @@ ipcMain.handle('hs:relaunch-app', async () => {
   return { ok: true };
 });
 
+ipcMain.handle('hs:quit-app', async () => {
+  isQuitting = true;
+  await stopManagedBackend(false).catch(() => {});
+  app.quit();
+  setTimeout(() => app.exit(0), 600);
+  return { ok: true };
+});
+
+ipcMain.handle('hs:accept-user-agreement', async (_event, version) => {
+  const saved = persistUserAgreementVersion(version);
+  return { ok: Boolean(saved), userAgreementVersion: saved };
+});
+
 ipcMain.handle('hs:retry-load-ui', async () => {
   const root = activeProjectRoot || (await resolveProjectRoot(false));
   if (!root || !mainWindow || mainWindow.isDestroyed()) return { ok: false };
@@ -1708,6 +1835,7 @@ ipcMain.handle('hs:get-ui-preferences', async () => ({
   alwaysRunAsAdmin: readAlwaysRunAsAdminPref(),
   isAdmin: isWindowsAdmin(),
   softwareRenderActive,
+  userAgreementVersion: readAcceptedUserAgreementVersion(),
 }));
 
 ipcMain.handle('hs:set-always-run-as-admin', async (_event, enabled) => {

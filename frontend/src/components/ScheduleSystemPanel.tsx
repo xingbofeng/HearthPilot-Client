@@ -193,23 +193,23 @@ export const ScheduleSystemPanel: React.FC<ScheduleSystemPanelProps> = ({
               <CalendarCheck size={14} weight="bold" />
               <span>
                 {isWin
-                  ? '定时评测窗口（支持预约起止时段）'
-                  : '定时评测窗口（挂载 macOS caffeinate 防休眠）'}
+                  ? '定时评测与采样窗口（支持预约起止时段）'
+                  : '定时评测与采样窗口（挂载 macOS caffeinate 防休眠）'}
               </span>
             </div>
             <Title level={5} style={{ margin: '4px 0 0' }}>
-              预约 AI 实测时段与本局早停窗口
+              预约 AI 实盘评测与旁路轨迹采集时段
             </Title>
           </div>
           <Space size={6} wrap>
-            <Button size="small" onClick={() => applySchedulePreset('2hours')}>
-              2分钟后测2小时
-            </Button>
             <Button size="small" onClick={() => applySchedulePreset('in30m')}>
-              +30分钟
+              短采样批 (+30分钟)
+            </Button>
+            <Button size="small" onClick={() => applySchedulePreset('2hours')}>
+              标准采样批 (2小时)
             </Button>
             <Button size="small" onClick={() => applySchedulePreset('tonight')}>
-              长时段预设
+              长时段采样窗
             </Button>
           </Space>
         </div>
@@ -222,10 +222,10 @@ export const ScheduleSystemPanel: React.FC<ScheduleSystemPanelProps> = ({
             message={
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span>
-                  已激活计划：<strong>{status.schedule_start.replace('T', ' ')}</strong>
+                  已激活采样窗：<strong>{status.schedule_start.replace('T', ' ')}</strong>
                   {status.schedule_end
-                    ? ` 至 ${status.schedule_end.replace('T', ' ')}（到点打完当局停）`
-                    : '（不设结束时间）'}
+                    ? ` 至 ${status.schedule_end.replace('T', ' ')}（窗口截止后完成当局归档即停）`
+                    : '（持续采样至手动停止）'}
                 </span>
                 <Button
                   size="small"
@@ -256,7 +256,7 @@ export const ScheduleSystemPanel: React.FC<ScheduleSystemPanelProps> = ({
           </Col>
           <Col xs={24} sm={12}>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              计划停止时间（留空则持续实测至手动停止）
+              采样窗口截止时间（留空则持续至手动停止）
             </Text>
             <DatePicker
               showTime
@@ -311,9 +311,9 @@ export const ScheduleSystemPanel: React.FC<ScheduleSystemPanelProps> = ({
       <div className="hs-bezel-inner hs-system-diagnostics">
         <div>
           <Title id="system-diagnostics-title" level={5} style={{ margin: '0 0 4px' }}>
-            诊断日志
+            运行环境诊断包
           </Title>
-          <Text type="secondary">生成脱敏的 ZIP 文件，用于排查运行问题。</Text>
+          <Text type="secondary">生成脱敏的系统运行诊断 ZIP 包（如需批量导出对局复盘轨迹，请前往「训练与复盘库 → 样本与错题库」）。</Text>
         </div>
         <Button
           loading={exportingDiag}

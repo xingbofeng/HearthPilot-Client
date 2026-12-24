@@ -411,7 +411,7 @@ def human_like_pause(
             )
             if allow_hand_hover is False:
                 total = min(total, 0.35)
-            sys_print(f"[SYS] 活人感 延时 {total:.1f}s 后（思考与扫手牌）")
+            sys_print(f"[SYS] 交互节拍 延时 {total:.1f}s 后（步间缓冲与盘面采样）")
             hm = _build_humanized_mouse(
                 mouse=mouse, cfg=h_cfg, client_space=True, require_foreground=True,
             )
@@ -453,7 +453,7 @@ def human_like_pause(
     total = random.uniform(cfg["post_delay_min"], cfg["post_delay_max"])
     # 这句同时驱动浮窗底部的延时进度条（log_overlay 解析“延时 X s 后”取总时长），
     # 措辞保持“延时 X.Xs 后”，剩下的文字会作为进度条下方的说明显示。
-    sys_print(f"[SYS] 活人感 延时 {total:.1f}s 后（手牌区随机悬停等待）")
+    sys_print(f"[SYS] 交互节拍 延时 {total:.1f}s 后（等待动画结算）")
     deadline = time.monotonic() + total
     last = None
     mapping = _display_mapping()
@@ -528,7 +528,7 @@ def hover_opponent_minion(oppo_index, oppo_num, mouse=None, settings=None,
                 mouse=mouse, cfg=h_cfg, client_space=True, require_foreground=True,
             )
             hm.move_to(oppo_minion_box(oppo_index, oppo_num))
-            sys_print(f"[SYS] 活人感 延时 {duration:.1f}s 后（悬停对手新随从）")
+            sys_print(f"[SYS] 交互节拍 延时 {duration:.1f}s 后（对手新随从观察窗口）")
             time.sleep(max(0.0, duration))
             if rt.should_reset_to_corner():
                 smooth_center_mouse(mouse)
@@ -546,7 +546,7 @@ def hover_opponent_minion(oppo_index, oppo_num, mouse=None, settings=None,
             float(cfg.get("minion_hover_max", DEFAULT_HUMAN_LIKE["minion_hover_max"])))
     mouse.position = _to_screen(*opponent_minion_hover_point(oppo_index, oppo_num),
                                 _display_mapping())
-    sys_print(f"[SYS] 活人感 延时 {duration:.1f}s 后（悬停对手新随从）")
+    sys_print(f"[SYS] 交互节拍 延时 {duration:.1f}s 后（对手新随从观察窗口）")
     time.sleep(max(0.0, duration))
     center_mouse(mouse)
     sys_print("[SYS] 延时结束")

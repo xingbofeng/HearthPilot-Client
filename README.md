@@ -1,7 +1,7 @@
 <div align="center">
   <img src="frontend/public/logo.png" alt="HearthPilot-Client Logo" width="112" height="112" />
   <h1>HearthPilot-Client</h1>
-  <p><strong>基于上游 <a href="https://github.com/AmazingAmbudance/HearthPilot">HearthPilot</a> 构建的第三方非官方模型训练与评测客户端 —— 面向 PyTorch 强化学习评测、训练数据采集与 Electron 架构交流</strong></p>
+  <p><strong>基于上游 <a href="https://github.com/AmazingAmbudance/HearthPilot">HearthPilot</a> 构建的第三方非官方 AI 模型训练、评测与对局复盘客户端 —— 面向 PyTorch 强化学习训练、全通道轨迹采样、错题复盘与 Electron 架构交流</strong></p>
   <p><strong>简体中文</strong> · <a href="README_EN.md">English</a></p>
   <p>
     <a href="https://github.com/xingbofeng/HearthPilot-Client/releases/latest"><img src="https://img.shields.io/github/v/release/xingbofeng/HearthPilot-Client?display_name=tag&label=Latest%20Release&color=16a34a" alt="Latest Release" /></a>
@@ -24,27 +24,30 @@
 > **重要声明 · 项目定位、代码溯源与免责声明 / Legal & Research Notice（请务必阅读）**
 >
 > 1. **纯技术学习与模型评测定位**：本项目定位为上游开源神经搜索引擎 [`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot) 的**第三方开源模型训练与评测客户端（Evaluation & Training Client）**，由作者纯粹出于学习 **人工智能（AI）、机器学习（PyTorch 深度学习 / 强化学习与神经搜索）、Python 工程化，以及 Electron 跨平台桌面应用开发技术** 的个人兴趣而构建，仅用于技术学习与开源研究交流。
-> 2. **自动化实测评测、外部数据采集与操作层代码溯源（重点标注）**：
->    - **实测自动化能力的评测属性**：客户端中涉及的自动化对局执行与状态机回放能力，本质上是用来**端到端评测各版本 `HearthPilot` 权重 / 外部策略的决策好坏、收集对局胜率与异常决策轨迹（`.jsonl.zst`）的评测探针（Evaluation Harness）**，用于量化验证模型泛化能力与定位规则边界问题；
->    - **外部盒子适配器的训练数据属性**：Windows 端可选接入的网易炉石盒子 DOM 适配器，仅用于**采集参考策略决策作为后续模型训练数据（模仿学习 / 行为克隆教师信号），并在同环境下作为模型评测对照组**；
+> 2. **实盘评测探针、全通道复盘采样与操作层代码溯源（重点标注）**：
+>    - **实盘评测执行器的复盘与验证属性**：客户端保留的评测执行器与只读状态机探针，纯粹服务于**AI 模型实盘评测、全过程盘面轨迹旁路录制（`.jsonl.zst`）与赛后错题深度复盘**，用于定位估值网络失误、量化模型泛化能力并把薄弱对局闭环送回离线模拟器定向加练；
+>    - **外部盒子适配器的参考基线与训练数据属性**：Windows 端可选接入的网易炉石盒子（DOM / OCR）适配器，仅用于**采集参考教师轨迹作为模仿学习/行为克隆样本，并在「样本与错题库」中与自训模型开展逐回合盘面对照复盘**；
 >    - **操作层代码来源**：作者本人的学习与代码实践聚焦在离线模拟器封装（`hpc-sim-pilot`）、本地模型训练与同种子配对评测工作台、便携计算图导出（`.pt2`）、MIT 开放策略评测协议（`hpc-protocol`）以及 Electron 无端口桌面框架。**仓库中的操作层与交互适配代码（`packages/hpc-operator/` 及相关外部适配器模块）完全基于前人开源项目 [`hslegend-arriver`](https://gitee.com/donaldyip/hslegend-arriver)、`HSArriver-Moyu` 与 `AutoHS` 搬运整合，作者本人未自行生产或原创任何游戏操作层代码**，仅保留用于模型评测验证、只读日志状态机解析与离线回放测试（`scripts/replay_pilot.py`）。
 > 3. **永久免费 · 绝不接受任何金钱、付费或赞赏（重点标注）**：本项目永久完全免费开源，**作者不接受任何形式的金钱、付费定制、赞赏/打赏、赞助、付费交流群或商业合作**。任何以本项目名义收费、售卖或提供代练服务的渠道均与作者无关，属假冒行为，请谨防受骗。
 > 4. **严禁违规与商业用途**：本项目不修改、不注入、不破解任何客户端内存或网络协议。**严禁将本项目用于任何商业用途、收费服务、工作室批量运行，或任何违反《炉石传说》及暴雪战网 / 网易用户协议（EULA）与第三方软件许可条款的行为。** 本项目不鼓励、不支持、也不维护任何面向线上排位对局的违规使用方式。
-> 5. **风险自担与权利人联系**：使用者如违背本声明将代码用于非学习研究场景，须自行承担全部法律与账号风险，作者及贡献者不承担任何直接或间接责任。如相关权利人认为本仓库任何内容存在不妥，请通过 GitHub Issues 联系，本人将在确认后第一时间配合修改或下架相关模块。如您不认同本声明，请立即停止下载、克隆、编译或阅读本项目，并删除本地副本。
+> 5. **首次启动必签承诺协议与纯本地零遥测**：客户端首次启动会展示强制性的**《科研学习与非商业用途用户承诺协议》**（`ComplianceAgreementGate`），用户须逐项勾选全部 3 项合规承诺后方可进入工作台（拒绝即退出）。本软件所有训练、复盘与样本录制均 100% 本地离线存储，无任何数据上报或遥测；批量导出 `.zip` 样本包、AI 复盘 Prompt 及诊断日志均经过强制隐私脱敏（自动剥离战网号、昵称、本机路径与敏感环境变量）。
+> 6. **风险自担与权利人联系**：使用者如违背本声明将代码用于非学习研究场景，须自行承担全部法律与账号风险，作者及贡献者不承担任何直接或间接责任。如相关权利人认为本仓库任何内容存在不妥，请通过 GitHub Issues 联系，本人将在确认后第一时间配合修改或下架相关模块。如您不认同本声明，请立即停止下载、克隆、编译或阅读本项目，并删除本地副本。
 
 ---
 
 ## 项目简介
 
-**HearthPilot-Client**（简称 `HPC`）是围绕上游开源项目 **[`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot)** 构建的**第三方非官方模型训练与评测客户端（Evaluation & Training Client）**（独立个人学习项目，与 `HearthPilot` 官方仓库无隶属关系），支持 **macOS Apple Silicon（`arm64`）** 与 **Windows 10 / 11（`x64`）**，为 `HearthPilot` 提供从**「训练数据采集 → 离线自博弈训练 → 同种子配对评测 → 端到端实测验证」**的一体化图形工作台。
+**HearthPilot-Client**（简称 `HPC`）是围绕上游开源项目 **[`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot)** 构建的**第三方非官方 AI 模型训练、评测与对局复盘客户端（Training, Evaluation & Replay Client）**（独立个人学习项目，与 `HearthPilot` 官方仓库无隶属关系），支持 **macOS Apple Silicon（`arm64`）** 与 **Windows 10 / 11（`x64`）**，为 `HearthPilot` 提供从**「全通道轨迹采样与对局复盘 → 错题基准沉淀 → 离线自博弈定向训练 → 同种子镜像配对评测」**的一体化图形研究工作台。
 
 核心评测与学习研究方向：
 
 - **离线博弈仿真与本地模型训练中心（PyTorch / ExIt / Gumbel）**：基于开源高速离线模拟器 `FasterStone` 与上游 [`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot)，提供可视化的在线自博弈与离线轨迹训练流程；支持识别本机计算后端（Apple Silicon `Metal MPS` / Windows NVIDIA `cu132` / `cu128` / `cu124` / `CPU`）、按时间预算规划轮次、30 张卡组码校验与卡面预览、断点暂停与恢复、以及 `.zip` 训练状态归档。
-- **同种子镜像配对评测与端到端实测验证**：在离线侧严格隔离随机发牌种子，支持 52 套标准卡组池抽样评测与指定单卡组定向评测，在相同随机种子下先后手镜像对弈（40–500 局），输出胜率净变化（`pp`）、McNemar `p` 值、先/后手分项指标与学习曲线；在客户端实测侧，借助只读决策浮窗与自动化评测执行通道验证不同权重（`.pt` / `.pt2`）与外部策略在真实环境中的决策质量、定位规则边界偏差并沉淀诊断日志。
-- **训练数据采集与参考策略对照（可选外部盒子 DOM 适配器）**：在 Windows 端可选接入网易炉石盒子 DOM 通道，用于**采集高质量参考决策轨迹以反哺模型训练（离线轨迹学习 / 行为克隆教师信号）**，并在统一评测界面下作为参考基线评估自研/微调模型与参考策略的决策差距。
+- **全通道零内存驻留「样本与错题库」及 AI 辅助复盘闭环**：对 `HearthPilot`（实测与只读悬浮窗）、炉石盒子（DOM 直读与视觉 OCR）、自定义 SDK / 内置规则策略及离线 `Power.log` 历史回放进行统一流式旁路录制（单步直写磁盘 + `.jsonl.zst` 压缩封包 + SQLite WAL 索引 + 局数/容量双阈值自动滚动淘汰，运行时内存零膨胀）；支持三栏盘面快照还原、胜率骤降（`ΔV`）定位、**批量勾选严格脱敏导出 `.zip`**、零 API 一键生成本地 Claude Code / Codex 深度复盘 Prompt、实战错题基准集（Hard-Case Benchmark）回归检验，以及**自动推断对手 30 张原型卡组并一键带入 `FasterStone` 定向自博弈加练**。
+- **同种子镜像配对评测与端到端实测验证**：在离线侧严格隔离随机发牌种子，支持 52 套标准卡组池抽样评测与指定单卡组定向评测，在相同随机种子下先后手镜像对弈（40–500 局），输出胜率净变化（`pp`）、McNemar `p` 值、先/后手分项指标与学习曲线；在客户端实测侧，借助只读决策浮窗与实盘评测执行通道验证不同权重（`.pt` / `.pt2`）与外部策略在真实环境中的决策质量、定位规则边界偏差并自动归档复盘轨迹。
+- **首次启动合规承诺门禁与强隐私脱敏**：首次启动客户端须阅读并逐项勾选科研学习、严禁商用与风险自担 3 项承诺协议方可进入；全流程纯本地离线运行，无任何遥测上报，导出复盘样本与诊断包自动剥离战网号、昵称与本机路径。
+- **参考策略轨迹采样与基线对照（可选外部盒子适配器）**：在 Windows 端可选接入网易炉石盒子通道，用于**旁路采集参考决策轨迹以反哺模型训练（离线轨迹学习 / 行为克隆教师信号）**，并在统一复盘与评测界面下作为对照基线评估自训模型的决策差距。
 - **模型工程化与零源码便携推理包（`.pt2`）**：内置 PyTorch 2 `torch.export` 导出与数值一致性校验工具（`scripts/export_portable_model.py`），支持将修改过 Python 网络层的实验模型导出为脱离源码的便携计算图（`.pt2`）；同时支持隔离导入社区 `HearthPilot` 实验分支（`.zip` / Git 仓库），保留内置官方基座互不覆盖。
-- **竞技场实验工作台（多数据源加权选牌算法与评测浮窗）**：参考 [`Firestone`](https://github.com/Zero-to-Heroes/firestone)、[`HdtArenaHelper`](https://github.com/dokson/HdtArenaHelper) 与 [`Arena-Tracker`](https://github.com/supertriodo/Arena-Tracker) 的架构思路，实现了支持四源切换的竞技场评分引擎——默认 **多数据源加权** 仅融合 **Firestone（普通/地下独立池、孤立去偏、6+ 胜选率）+ HSReplay（含 1+3 传说包整包实测胜率）**（严格不含盒子），并完整结合 **留一法经验贝叶斯收缩、稳健 MAD Logistic 标准化、23 维 L2 岭回归兜底、分职业法力曲线、五类双向协同与职业供给衰减废牌模型**；提供像素级对齐选牌槽位的跨平台评测浮窗（同步展示加权总分与各数据源分项分）、三方分歧审计日志，以及 Windows 端可选的外部适配器对局与对照实验（内置旅店通票与金币安全闸门，严禁触碰符文石；详见 [《竞技场多数据源加权选牌算法说明》](docs/ARENA_DRAFT_ALGORITHM.md)）。
+- **竞技场实验工作台（多数据源加权选牌算法与评测浮窗）**：参考 [`Firestone`](https://github.com/Zero-to-Heroes/firestone)、[`HdtArenaHelper`](https://github.com/dokson/HdtArenaHelper) 与 [`Arena-Tracker`](https://github.com/supertriodo/Arena-Tracker) 的架构思路，实现了支持四源切换的竞技场评分引擎——默认 **多数据源加权** 仅融合 **Firestone（普通/地下独立池、孤立去偏、6+ 胜选率）+ HSReplay（含 1+3 传说包整包实测胜率）**（严格不含盒子），并完整结合 **留一法经验贝叶斯收缩、稳健 MAD Logistic 标准化、23 维 L2 岭回归兜底、分职业法力曲线、五类双向协同与职业供给衰减废牌模型**；提供像素级对齐选牌槽位的跨平台评测浮窗（两帧稳定后再推送消除跳分，同步展示加权总分与各数据源分项分）、三方分歧审计日志、进行中选牌「继续」断点恢复与双层防重复购票硬锁（严禁触碰符文石），以及 Windows 端可选的外部适配器对照评测与轨迹采样（详见 [《竞技场多数据源加权选牌算法说明》](docs/ARENA_DRAFT_ALGORITHM.md)）。
 - **MIT 开放策略评测协议（`hpc-protocol`）**：面向不熟悉 PyTorch 或 `.NET` 的算法学习者，提供轻量级模板仓 [`packages/hpc-strategy-template`](packages/hpc-strategy-template)（MIT 协议）。开发者可以用纯 Python 规则搜索、蒙特卡洛树搜索、强化学习或大模型 HTTP 接口实现 `StrategyProvider.decide(obs) -> DecisionTrace`，并直接接入 `eval_sim.py` 与评测客户端开展横向策略基准测试。
 - **跨平台桌面工程与无端口 IPC 架构**：展示 Electron 34 + React 18 + Ant Design 5 与 Python 3.12 / `.NET 10` 混合运行时集成的最佳实践——桌面壳与后端通过标准输入输出（stdio NDJSON JSON-RPC）通信，不监听任何本地网络端口；内建 `render-guard.cjs` 渲染进程崩溃诊断与软件渲染回退，以及基于 Python 内置 `sqlite3` 的原子并发配置持久化。
 - **只读日志解析与离线回放研究（搬运重构自上游 `hslegend-arriver`）**：保留并重构了源于社区开源项目的 `Power.log` / `Decks.log` 增量状态机解析器与只读辅助视图，可用于离线对局日志回放（`scripts/replay_pilot.py`）、复杂规则状态追踪研究（如发现、抉择、时间线重置 `RESET_GAME` 等事件解析）及跨平台视口几何学习。
@@ -115,32 +118,27 @@ make test
 uv run python -m hpc_operator.guardian.selfcheck
 ```
 
-### 3. 本地模型训练与配对评测（桌面工作台）
+### 3. 本地模型训练、样本复盘与配对评测（桌面工作台）
 
-启动桌面端后进入 **「模型训练」** 页面（macOS 首次打开可直接选择 **「仅使用模型训练」** 跳过系统辅助功能授权）：
+首次启动桌面端需先勾选**《科研学习与非商业用途用户承诺协议》**（macOS 随后可直接点击 **「仅使用模型训练」** 跳过系统辅助功能授权），进入主工作台后：
 
-- **离线自博弈与轨迹训练**：支持在线自博弈（ExIt / Gumbel）与离线轨迹数据训练，支持自定义 30 张卡组码、断点暂停/继续、每轮显存回收与里程碑权重保存。
+- **离线自博弈与轨迹训练（「模型训练与评测」）**：支持在线自博弈（ExIt / Gumbel）与离线轨迹数据训练，支持自定义 30 张卡组码、断点暂停/继续、每轮显存回收与里程碑权重保存。
 - **严格配对评测**：选择基线模型（如官方 `R12a`）与实验模型，按全卡组池或指定单卡组在同随机种子下镜像对弈，生成胜率变化（`pp`）、McNemar 显著性检验 `p` 值与学习曲线报告。
+- **样本与复盘库（顶层导航 · 复盘与定向加练闭环）**：在首页 **「实测与录制台」** 可实时查看旁路录制状态条与近期轨迹，并直达顶层 **「样本与复盘库」** 查看全通道录制的对局轨迹或流式导入历史 `Power.log`，支持三栏盘面回放、批量勾选导出严格脱敏的 `.zip` 样本包、一键复制本地 AI Agent 复盘 Prompt，以及将薄弱对局双方卡组一键带入「模型训练与评测」开展定向自博弈加练。
 - **自定义模型与 `HearthPilot` 实验分支**：支持导入微调 `.pt` 权重、零源码便携 `.pt2` 推理包，或隔离导入社区 C#/Python 实验分支（独立存放于 `data/custom_pilots/`，随时切回内置基座）。完整技术说明请参阅：
 
 👉 **[《自定义模型与 HearthPilot 实验分支接入指南》](docs/CUSTOM_MODELS.md)**
 
 ### 4. 竞技场实验工作台（多数据源加权选牌与浮窗对照）
 
-在桌面端 **「AI 实测台 → 竞技场」** 中可以开展竞技场选牌评分算法与跨平台浮窗几何实验：
+在桌面端 **「实测与录制台 → 竞技场」** 中可以开展竞技场选牌评分算法与跨平台浮窗几何实验：
 
-<<<<<<< HEAD
-- **公开统计评分引擎（`hpc_strategies.arena`）**：基于 HSReplay 当期竞技场公开接口与本地 24h 缓存，结合 Bayesian 胜率收缩、L2 岭回归校准（`fit_ridge.py`）、法力曲线修正、种族/机制协同与首抓传说组合包（1+3）均分进行综合排序；无网络时自动回退至本地 `cards.json` 启发式评分。
-- **跨平台只读选牌浮窗**：通过 `Arena.log` 增量解析实时同步已选套牌列表与费用曲线，在英雄三选一、首抓传说包与常规卡牌三选一界面渲染像素对齐的评分铭牌（不触碰鼠标，macOS 与 Windows 通用）。
-- **Windows 外部适配器数据采集与对照实验**：在 Windows 端可选接入网易炉石盒子 DOM 通道读取选牌与对局参考建议，用于**采集高质量参考决策作为后续训练数据并作为模型评测对照基线**，同时验证选牌到对局阶段的完整状态机衔接（配备默认关闭的旅店通票/金币安全闸门，绝不触碰符文石）。
-=======
 - **多数据源加权评分引擎（`hpc_strategies.arena`）**：支持在 **多数据源加权（默认，仅融合 Firestone + HSReplay，严格不含盒子）**、**Firestone 公开数据**、**HSReplay 公开数据** 与 **网易炉石盒子（仅 Windows）** 四种数据源间一键切换；底层先在各源内独立执行重印合并、留一法经验贝叶斯收缩、稳健 MAD Logistic 标准化与 23 维岭回归离线兜底，再按样本饱和度与模式先验权重融合（叠加 Firestone 孤立去偏与 6+ 胜选率微调），最后统一施加分职业 7 档曲线、随从比例护栏、武器/地标拥挤惩罚、五类双向协同、结构性废牌惩罚与 1+3 传说包整包胜率评分。完整数学公式、消融数据与审计日志说明请参阅：
 
 👉 **[《竞技场多数据源加权选牌算法说明》](docs/ARENA_DRAFT_ALGORITHM.md)**
 
-- **跨平台低延迟选牌浮窗与三方分歧审计**：通过 `Arena.log` 增量解析实时同步已选套牌与费用曲线，在英雄三选一、首抓传说包与常规卡牌三选一界面渲染像素对齐的评分铭牌（同时展示加权总分与各源分项分），并自动将每抓的 Firestone / HSReplay / 网易盒子评分与分歧记录到 `logs/arena_draft_*.jsonl`。
-- **Windows 外部适配器对局衔接**：在 Windows 端选牌源与对局托管解耦（支持「多数据源加权选牌 + 网易炉石盒子 DOM 对局」），并配备默认关闭的旅店通票/金币安全闸门（绝不触碰符文石）。
->>>>>>> 6dff46d (feat(arena,operator,ui): add Firestone+HSReplay multi-source Arena fusion, low-latency overlay, audit logs, and resilience fixes)
+- **跨平台低延迟选牌浮窗与分歧审计**：通过增量解析 `Arena.log` 同步已选套牌与费用曲线，macOS 与 Windows 均可在英雄三选一、首抓传说包和常规选牌阶段查看只读评分浮窗；两帧稳定性确认后再推送评分（避免翻牌动画期跳分与重复点击），并支持未完成轮次识别「继续」断点恢复；每抓可用的来源评分与分歧自动记录在 `logs/arena_draft_*.jsonl`。
+- **Windows 外部适配器对照与防误扣护栏**：支持独立配置选牌源与对局对照采样（例如以多数据源加权评估选牌、以网易炉石盒子 DOM 作为参考策略基线采集轨迹数据）。旅店通票与金币入场选项默认关闭，内置进行中轮次防重复购票硬锁，且严禁触碰符文石支付。
 
 ### 5. 编写自己的研究策略（开放 SDK · MIT 协议）
 
@@ -161,7 +159,7 @@ uv run python -m hpc_operator.guardian.selfcheck
    ```bash
    uv run python packages/hpc-strategy-template/eval_sim.py --deck1 打脸法 --deck2 艾雅贼 --seeds 10
    ```
-3. 也可在桌面工作台 **「AI 实测台 → 切换引擎 → 管理外部策略」** 中以本地目录 / `.zip`（UTF-8 JSON-Lines 子进程隔离）或远程 HTTP 接口挂载，进行只读决策可视化与调试。
+3. 也可在桌面工作台 **「实测与录制台 → 切换引擎 → 管理外部策略」** 中以本地目录 / `.zip`（UTF-8 JSON-Lines 子进程隔离）或远程 HTTP 接口挂载，进行只读决策可视化与调试。
 
 ---
 
@@ -203,6 +201,7 @@ HearthPilot-Client/
 │   ├── match-overlay.cjs              #   跨平台只读决策提示浮窗
 │   └── engine/                        #   无端口 Python 桌面服务模块
 │       ├── rpc_server.py              #     stdio NDJSON 请求路由
+│       ├── samples.py                 #     样本与复盘库查询、离线导入、AI Prompt 与脱敏导出接口
 │       ├── training.py                #     模型训练、同种子配对评测与模型管理接口
 │       ├── arena.py                   #     竞技场选牌评分、只读选牌助手与实验状态接口
 │       ├── plugins.py                 #     开放 SDK 外部策略挂载与热重载接口
@@ -210,8 +209,8 @@ HearthPilot-Client/
 │       └── ...                        #     其余迁移自上游 hslegend-arriver 的历史会话适配模块
 │
 ├── frontend/                          # 前端工作台（React 18 + TypeScript + Ant Design 5）
-│   ├── src/components/                #   模型训练中心、评测报告、只读浮窗与系统配置界面
-│   └── tests/                         #   前端与 Electron 桥接层单元测试
+│   ├── src/components/                #   合规协议门禁、实测与录制台、样本与复盘库、模型训练与只读浮窗界面
+│   └── tests/                         #   前端、协议门禁、样本库与 Electron 桥接层单元测试
 │
 ├── packages/                          # 5 个解耦工作区核心包（uv workspace）
 │   ├── hpc-protocol/               #   [MIT] 开放策略协议与对局轨迹格式契约
@@ -219,7 +218,7 @@ HearthPilot-Client/
 │   ├── hpc-sim-pilot/              #   [AGPL-3.0] HearthPilot 桥接、.pt2 导出、训练与配对评测引擎
 │   │   ├── dotnet/                    #     HpcSimHost（.NET 10 离线模拟宿主）
 │   │   └── vendor/HearthPilot/        #     [Git Submodule] 上游 AmazingAmbudance/HearthPilot
-│   ├── hpc-operator/               #   [GPL-3.0] 搬运重构自 hslegend-arriver 的日志解析与交互适配层
+│   ├── hpc-operator/               #   [GPL-3.0] 日志解析、零内存样本复盘库（telemetry/sample_library）与交互适配层
 │   └── hpc-strategies/             #   [GPL-3.0] 纯 Python 启发式基准、竞技场统计评分与迁移适配器代码
 │
 ├── scripts/                           # 实验、模型导出、构建与上游同步工具
@@ -231,6 +230,7 @@ HearthPilot-Client/
 │
 └── tests/                             # 离线回放与回归测试套件
     ├── fixtures/                      #   离线 Power.log 状态机测试夹具
+    ├── test_sample_library.py         #   零内存样本复盘库、脱敏导出、离线导入与定向加练测试
     ├── test_training_center.py        #   本地训练、配对评测、断点恢复与模型管理测试
     ├── test_portable_model.py         #   .pt2 便携计算图导出/加载与动态维度回归测试
     ├── test_custom_pilot_manager.py   #   自定义实验分支导入、XML 补齐与隔离切换测试
@@ -266,7 +266,7 @@ uv run python scripts/update_pilot.py use /path/to/checkpoint.pt
 
 ## 问题反馈与技术交流
 
-欢迎通过 [GitHub Issues](https://github.com/xingbofeng/HearthPilot-Client/issues/new/choose) 交流 Python 工程实践、PyTorch 模型训练、离线模拟评测与桌面端开发问题。提交环境或构建类问题时，请附上操作系统版本、复现步骤以及通过应用内 **「计划与系统 → 导出诊断日志 (.zip)」** 生成的脱敏日志。
+欢迎通过 [GitHub Issues](https://github.com/xingbofeng/HearthPilot-Client/issues/new/choose) 交流 Python 工程实践、PyTorch 模型训练、离线模拟评测与桌面端开发问题。提交环境或构建类问题时，请附上操作系统版本、复现步骤以及通过应用内 **「采样窗口与系统 → 导出诊断日志 (.zip)」** 生成的脱敏日志。
 
 ---
 

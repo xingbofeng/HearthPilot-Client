@@ -57,6 +57,49 @@ TYPE_ZH = {
     "BATTLEGROUND_SPELL": "酒馆法术",
 }
 
+# 炉石卡面底部派系/种族标签与高频关键词：绝不能经由 2~3 字模糊匹配误判为不相关卡牌
+# （如萨满自然法术底部「自然」→ 德鲁伊「自然研习」、「纳迦」→「纳迦海盗」、「圣盾」→「圣光护盾」）。
+ARENA_NON_TITLE_TAGS: frozenset[str] = frozenset(
+    {
+        # 法术派系
+        "自然", "火焰", "冰霜", "奥术", "暗影", "神圣", "邪能",
+        # 随从种族
+        "机械", "野兽", "元素", "鱼人", "龙", "恶魔", "海盗", "图腾",
+        "亡灵", "纳迦", "野猪人", "德莱尼", "全部",
+        # 卡牌类型与高频关键词标签
+        "法术", "随从", "武器", "地标", "英雄",
+        "战吼", "亡语", "嘲讽", "圣盾", "风怒", "突袭", "冲锋", "潜行",
+        "吸血", "剧毒", "复生", "扰魔", "过载", "发现", "连击", "抉择",
+        "奥秘", "任务", "流放", "法术迸发", "腐蚀", "暴怒", "交易", "可交易",
+        "磁力", "泰坦", "变形", "冻结", "沉默", "休眠", "锻造", "发掘",
+        "微型", "微缩", "星舰",
+    }
+)
+
+
+def card_eligible_for_hero_class(card: dict, hero_class: str) -> bool:
+    """Return True if `card` can be drafted by `hero_class` (supports Neutral and multi-class `classes`)."""
+    hero_cls = str(hero_class or "").strip().upper()
+    if not hero_cls:
+        return True
+    raw_classes = card.get("classes")
+    if isinstance(raw_classes, list) and raw_classes:
+        allowed = {str(x).strip().upper() for x in raw_classes if str(x).strip()}
+        if allowed:
+            return hero_cls in allowed or "NEUTRAL" in allowed
+    c_cls = str(card.get("cardClass") or "NEUTRAL").strip().upper()
+    return c_cls in (hero_cls, "NEUTRAL", "")
+
+
+def _card_allowed_classes(card: dict) -> frozenset[str]:
+    raw_classes = card.get("classes")
+    if isinstance(raw_classes, list) and raw_classes:
+        allowed = frozenset(str(x).strip().upper() for x in raw_classes if str(x).strip())
+        if allowed:
+            return allowed
+    c_cls = str(card.get("cardClass") or "NEUTRAL").strip().upper()
+    return frozenset({c_cls or "NEUTRAL"})
+
 # 模糊匹配的及格线。中文卡名差一个字时 difflib 的比值大约 0.7~0.8，
 # 所以不能照搬英文的 0.85（会把「裂魂者阿莉扎娜」判成完全找不到）。
 FUZZY_CUTOFF = 0.6
@@ -225,7 +268,7 @@ class CardCatalog:
         cards_path = Path(path) if path is not None else CARDS_PATH
         if not cards_path.exists():
             raise FileNotFoundError(
-                f"找不到卡牌库 {cards_path}；自动投降/查卡需要它（不会联网下载）。")
+                f"找不到卡牌库 {cards_path}；早停规则/查卡需要它（不会联网下载）。")
         with cards_path.open("r", encoding="utf8") as handle:
             data = json.load(handle)
         if not isinstance(data, list):
@@ -561,7 +604,8 @@ class CardCatalog:
             if hit is not None:
                 return hit
 
-        if len(key) < 2:
+        # 2 字短词或法术派系/种族/关键词标签绝不做模糊匹配，避免「自然」→「自然研习」、「纳迦」→「纳迦海盗」
+        if len(key) < 3 or key in ARENA_NON_TITLE_TAGS:
             return None
 
         # 模糊匹配：同时考虑文本相似度、是否在当期竞技场卡池内、以及职业归属
@@ -575,7 +619,7 @@ class CardCatalog:
         if not close:
             return None
 
-        best_choice: Optional[tuple[float, float, CardHit]] = None
+        best_choice: Optional[tuple[float, float, bool, bool, CardHit]] = None
         second_effective = 0.0
         for norm in close:
             group = self._by_name.get(norm, [])
@@ -583,33 +627,42 @@ class CardCatalog:
             if hit is None:
                 continue
             ratio = difflib.SequenceMatcher(None, key, norm).ratio()
+            in_pool = bool(pool_ids and any(cid in pool_ids for cid in hit.ids))
+            class_ok = (not hero_cls_upper) or any(
+                card_eligible_for_hero_class(c, hero_cls_upper) for c in group
+            )
+            # 已知选牌职业时，模糊匹配严格拒绝非本职业/非中立卡（仅极高相似度当期卡池双职业活动特例放行）
+            if hero_cls_upper and not class_ok:
+                if not (in_pool and ratio >= 0.88):
+                    continue
             bonus = 0.0
-            if pool_ids and any(cid in pool_ids for cid in hit.ids):
+            if in_pool:
                 bonus += 0.06
-            if hero_cls_upper and hit.card_class in (hero_cls_upper, "NEUTRAL"):
+            if hero_cls_upper and class_ok:
                 bonus += 0.02
             eff = ratio + bonus
             if best_choice is None or eff > best_choice[0]:
                 if best_choice is not None:
                     second_effective = max(second_effective, best_choice[0])
-                best_choice = (eff, ratio, hit)
+                best_choice = (eff, ratio, in_pool, class_ok, hit)
             else:
                 second_effective = max(second_effective, eff)
 
         if best_choice is None:
             return None
-        eff_score, raw_ratio, best_hit = best_choice
-        if raw_ratio < 0.64:
+        eff_score, raw_ratio, in_pool, class_ok, best_hit = best_choice
+        min_ratio = 0.65 if (in_pool and class_ok) else 0.72
+        if raw_ratio < min_ratio:
             return None
         if second_effective > 0 and (eff_score - second_effective) < 0.04 and raw_ratio < 0.82:
             return None
         return best_hit
 
-    def _get_arena_body_index(self) -> list[tuple[str, frozenset[str], str, str, str]]:
+    def _get_arena_body_index(self) -> list[tuple[str, frozenset[str], frozenset[str], str, str]]:
         cached = getattr(self, "_arena_body_index_cache", None)
         if cached is not None:
             return cached
-        entries: list[tuple[str, frozenset[str], str, str, str]] = []
+        entries: list[tuple[str, frozenset[str], frozenset[str], str, str]] = []
         seen_key_body: set[tuple[str, str]] = set()
         for cid, card in self._by_id.items():
             ctype = str(card.get("type") or "").upper()
@@ -629,8 +682,8 @@ class CardCatalog:
                 continue
             seen_key_body.add(dedupe)
             bigrams = frozenset(norm_body[i : i + 2] for i in range(len(norm_body) - 1))
-            cls = str(card.get("cardClass") or "NEUTRAL").upper()
-            entries.append((norm_body, bigrams, cls, name_key, cid))
+            allowed_classes = _card_allowed_classes(card)
+            entries.append((norm_body, bigrams, allowed_classes, name_key, cid))
         self._arena_body_index_cache = entries
         return entries
 
@@ -653,8 +706,8 @@ class CardCatalog:
         pool = pool_ids or frozenset()
         best_by_name: dict[str, tuple[float, float]] = {}
 
-        for norm_body, bigrams, cls, name_key, cid in self._get_arena_body_index():
-            if hero_cls_upper and cls not in (hero_cls_upper, "NEUTRAL"):
+        for norm_body, bigrams, allowed_classes, name_key, cid in self._get_arena_body_index():
+            if hero_cls_upper and hero_cls_upper not in allowed_classes and "NEUTRAL" not in allowed_classes:
                 continue
             inter = len(q_bigrams & bigrams)
             if inter == 0:
@@ -664,7 +717,8 @@ class CardCatalog:
                 continue
             group = self._by_name.get(name_key, [])
             in_pool = bool(pool and (cid in pool or any(str(c.get("id") or "") in pool for c in group)))
-            eff = raw_score + (0.08 if in_pool else 0.0) + (0.03 if hero_cls_upper and cls == hero_cls_upper else 0.0)
+            cls_bonus = 0.03 if (hero_cls_upper and hero_cls_upper in allowed_classes) else 0.0
+            eff = raw_score + (0.08 if in_pool else 0.0) + cls_bonus
             prev = best_by_name.get(name_key)
             if prev is None or eff > prev[0]:
                 best_by_name[name_key] = (eff, raw_score)
@@ -720,13 +774,8 @@ class CardCatalog:
 
         def _rank_key(c: dict) -> tuple[int, int, int]:
             cid = str(c.get("id") or "")
-            c_cls = str(c.get("cardClass") or "NEUTRAL").upper()
             in_pool = 0 if (pool and cid in pool) else 1
-            cls_fit = (
-                0
-                if (not hero_cls or c_cls in (hero_cls, "NEUTRAL"))
-                else 1
-            )
+            cls_fit = 0 if card_eligible_for_hero_class(c, hero_cls) else 1
             ladder_ok = 0 if is_ladder_playable(c) else 1
             return (in_pool, cls_fit, ladder_ok)
 

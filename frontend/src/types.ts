@@ -1104,3 +1104,209 @@ export function inferDeckClass(keyOrLabel: string): DeckClassMeta {
   if (last === '猎') return HS_CLASSES[10];
   return { code: 'OTHER', name: '通用', color: '#64748b' };
 }
+
+// ---------------- Sample & Hard-Case Library (样本与错题库) ----------------
+export type SampleChannel = 'hearthpilot' | 'hsbox' | 'sdk' | 'offline_import' | string;
+export type SampleResult = 'WON' | 'LOST' | 'CONCEDED' | 'INCOMPLETE' | 'UNKNOWN' | string;
+
+export interface SampleAnalysisPayload {
+  match_id?: string;
+  attribution?: string;
+  key_turn?: number;
+  add_to_benchmark?: boolean;
+  root_cause?: string;
+  summary?: string;
+  recommended_play?: string;
+  [key: string]: unknown;
+}
+
+export interface SampleMatchSummary {
+  match_id: string;
+  created_at: number;
+  updated_at: number;
+  duration_sec: number;
+  channel: SampleChannel;
+  channel_label: string;
+  source_mode: string;
+  strategy_key: string;
+  strategy_label: string;
+  model_name: string;
+  game_mode: string;
+  my_class: string;
+  my_class_zh: string;
+  opp_class: string;
+  opp_class_zh: string;
+  my_deck_name: string;
+  opp_archetype: string;
+  my_deck_code: string;
+  opp_deck_code: string;
+  opp_deck_confidence: number;
+  going_first: boolean | null;
+  result: SampleResult;
+  turns: number;
+  steps_count: number;
+  min_winrate: number | null;
+  max_winrate: number | null;
+  final_winrate: number | null;
+  max_winrate_drop: number;
+  max_drop_turn: number;
+  max_drop_step: number;
+  anomaly_count: number;
+  quality_tags: string[];
+  starred: boolean;
+  in_benchmark: boolean;
+  attribution: string;
+  attribution_label: string;
+  title: string;
+  notes: string;
+  analysis: SampleAnalysisPayload | null;
+  disk_bytes: number;
+}
+
+export interface SampleBoardMinion {
+  slot: number;
+  entity_id?: number;
+  card_id: string;
+  name_zh: string;
+  atk: number;
+  hp: number;
+  max_hp?: number;
+  taunt?: boolean;
+  divine_shield?: boolean;
+  stealth?: boolean;
+  frozen?: boolean;
+  poisonous?: boolean;
+  reborn?: boolean;
+  windfury?: boolean;
+  dormant?: number;
+  can_attack?: boolean;
+  is_location?: boolean;
+  durability?: number;
+}
+
+export interface SampleHandCard {
+  slot: number;
+  entity_id?: number;
+  card_id: string;
+  name_zh: string;
+  card_type?: string;
+  cost: number;
+  can_use?: boolean;
+  is_coin?: boolean;
+}
+
+export interface SampleBoardSide {
+  hero_class: string;
+  hero_class_zh: string;
+  card_id?: string;
+  hp: number;
+  max_hp?: number;
+  armor: number;
+  atk: number;
+  mana?: number;
+  max_mana?: number;
+  hand_count: number;
+  deck_count: number;
+  weapon?: { card_id: string; name_zh: string; atk: number; hp?: number; durability?: number; max_hp?: number } | null;
+  hero_power?: { card_id: string; name_zh: string; cost: number; exhausted: boolean } | null;
+  secrets?: string[];
+  secrets_count?: number;
+  hand?: SampleHandCard[];
+  board: SampleBoardMinion[];
+}
+
+export interface SampleStepRecord {
+  step_index: number;
+  ts: number;
+  turn: number;
+  phase: string;
+  channel: string;
+  action_type: string;
+  action_text: string;
+  raw_instruction?: string;
+  plan_line?: string;
+  winrate: number | null;
+  winrate_delta: number | null;
+  lethal?: boolean;
+  latency_ms?: number | null;
+  candidates?: Array<{ action: string; winrate?: number | null; note?: string }>;
+  board?: {
+    me?: SampleBoardSide;
+    opponent?: SampleBoardSide;
+    choices?: Array<{ slot: number; entity_id?: number; card_id: string; name_zh: string }>;
+  };
+}
+
+export interface SampleMatchDetail extends SampleMatchSummary {
+  concede_reason?: string;
+  anomalies: Array<{ ts: number; turn: number; kind: string; detail: string }>;
+  own_seen_cards: Array<{ card_id: string; name_zh: string }>;
+  opp_seen_cards: Array<{ card_id: string; name_zh: string }>;
+  steps: SampleStepRecord[];
+}
+
+export interface SampleStorageStats {
+  total_matches: number;
+  starred_matches: number;
+  benchmark_matches: number;
+  hard_case_matches: number;
+  total_bytes: number;
+  total_mb: number;
+  max_unstarred_matches: number;
+  max_total_mb: number;
+  active_recording: string | null;
+  by_channel: Record<string, number>;
+}
+
+export interface SamplesListResponse {
+  ok: boolean;
+  total: number;
+  limit: number;
+  offset: number;
+  items: SampleMatchSummary[];
+  stats: SampleStorageStats;
+  attribution_options?: Array<{ key: string; label: string }>;
+  channel_options?: Array<{ key: string; label: string }>;
+  error?: string;
+}
+
+export interface SampleTrainingHandoff {
+  ok: boolean;
+  match_id: string;
+  my_class: string;
+  my_class_zh: string;
+  my_deck_name: string;
+  my_deck_code: string;
+  opp_class: string;
+  opp_class_zh: string;
+  opp_archetype: string;
+  opp_deck_code: string;
+  opp_deck_confidence: number;
+  suggested_rounds: number;
+  suggested_games_per_round: number;
+  can_direct_train: boolean;
+  error?: string;
+}
+
+export interface SampleBenchmarkRunResponse {
+  ok: boolean;
+  strategy_key?: string;
+  total_cases?: number;
+  same_count?: number;
+  changed_count?: number;
+  cases?: Array<{
+    match_id: string;
+    turn: number;
+    step_index: number;
+    matchup: string;
+    recorded_action: string;
+    recorded_winrate: number | null;
+    benchmark_action: string;
+    benchmark_winrate: number | null;
+    reason: string;
+    same_action: boolean;
+    changed_from_blunder: boolean;
+    latency_ms: number;
+  }>;
+  error?: string;
+}
