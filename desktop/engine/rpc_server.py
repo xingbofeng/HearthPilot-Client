@@ -136,7 +136,7 @@ def dispatch_request(
             if path == "/api/plugins":
                 return plugins.api_plugins_overview(), 200
             if path == "/api/arena/status":
-                return arena.api_arena_status(), 200
+                return arena.api_arena_status(warm_ocr=_q_first(q, "warm_ocr") == "1"), 200
             if path == "/api/training/overview":
                 return training.api_training_overview(), 200
             if path == "/api/training/cuda/status":

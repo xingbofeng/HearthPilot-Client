@@ -925,7 +925,12 @@ export const api = {
     }),
 
   // ---------------- Arena Auto-Draft & Auto-Battle ----------------
-  getArenaStatus: () => requestJson<ArenaStatusResponse>('/api/arena/status', undefined, 8000),
+  getArenaStatus: (opts?: { warmOcr?: boolean }) =>
+    requestJson<ArenaStatusResponse>(
+      opts?.warmOcr ? '/api/arena/status?warm_ocr=1' : '/api/arena/status',
+      undefined,
+      8000
+    ),
 
   saveArenaConfig: (cfg: Partial<ArenaConfig>) =>
     requestJson<ApiResult & { config?: ArenaConfig }>('/api/arena/config', {

@@ -444,3 +444,217 @@ def test_warn_if_box_cdp_degraded_throttles_warnings(monkeypatch):
     assert fsm_action._warn_if_box_cdp_degraded() is True
     assert len(warnings) == 1
 
+
+# ---------------------------------------------------------------------------
+# 5. Prepare/Trade single continuous drag + post-drop cancel retreat & board-slot log parity
+# ---------------------------------------------------------------------------
+
+
+def test_windows_trade_card_uses_single_continuous_drag_and_settles_with_cancel():
+    from contextlib import nullcontext
+
+    events = []
+    sleeps = []
+
+    class _ClickStub:
+        _IS_MACOS = False
+        hearthstone_action_session = staticmethod(lambda **_kw: nullcontext())
+        action_cancellation = staticmethod(lambda *_a, **_kw: nullcontext())
+
+        def drag_card_to_deck_from_hand(self, card_index, card_num):
+            events.append(("drag_from_hand", card_index, card_num))
+            return True
+
+        def choose_card(self, card_index, card_num):
+            events.append(("choose_card", card_index, card_num))
+
+        def drag_card_to_deck(self):
+            events.append(("drag_card_to_deck",))
+
+        def cancel_click(self):
+            events.append(("cancel_click",))
+
+    exec_ = manual_controller.ClickExecutor(
+        click_module=_ClickStub(),
+        sleep_func=lambda s: sleeps.append(s),
+    )
+    exec_.trade_card(3, 5)
+    assert events == [("drag_from_hand", 3, 5), ("cancel_click",)]
+    assert sleeps == [pytest.approx(0.18)]
+
+    # Fallback path when click stub has no drag_card_to_deck_from_hand
+    events.clear()
+    sleeps.clear()
+
+    class _LegacyClickStub:
+        _IS_MACOS = False
+        hearthstone_action_session = staticmethod(lambda **_kw: nullcontext())
+        action_cancellation = staticmethod(lambda *_a, **_kw: nullcontext())
+
+        def choose_card(self, card_index, card_num):
+            events.append(("choose_card", card_index, card_num))
+
+        def drag_card_to_deck(self):
+            events.append(("drag_card_to_deck",))
+
+        def cancel_click(self):
+            events.append(("cancel_click",))
+
+    exec2 = manual_controller.ClickExecutor(
+        click_module=_LegacyClickStub(),
+        sleep_func=lambda s: sleeps.append(s),
+    )
+    exec2.trade_card(1, 4)
+    assert events == [("choose_card", 1, 4), ("drag_card_to_deck",), ("cancel_click",)]
+    assert sleeps == [pytest.approx(0.18)]
+
+
+def test_drag_card_to_deck_from_hand_uses_humanized_drag_on_windows(monkeypatch):
+    from hpc_operator.core.adapters.input.humanization.targeting import MY_DECK_BOX
+
+    drag_calls = []
+
+    class _FakeHM:
+        def drag(self, src, dst, *, button=None, hold_range=None):
+            drag_calls.append((src, dst, button, hold_range))
+            return ((0.0, 0.0), (1635.0, 640.0))
+
+    monkeypatch.setattr(click_driver, "_IS_MACOS", False)
+    monkeypatch.setattr(click_driver, "get_HS_hwnd", lambda: 999)
+    monkeypatch.setattr(click_driver, "win32gui", SimpleNamespace(GetForegroundWindow=lambda: 999))
+    monkeypatch.setattr(click_driver, "_display_mapping", lambda: None)
+    monkeypatch.setattr(click_driver, "_default_mouse_controller", lambda: object())
+    monkeypatch.setattr(click_driver, "_humanization_cfg", lambda: SimpleNamespace(enabled=True))
+    monkeypatch.setattr(click_driver, "_build_humanized_mouse", lambda **_kw: _FakeHM())
+
+    assert click_driver.drag_card_to_deck_from_hand(2, 4) is True
+    assert len(drag_calls) == 1
+    src_box, dst_box, btn, hold_range = drag_calls[0]
+    assert dst_box == MY_DECK_BOX
+    assert src_box.top >= 980.0
+    assert btn == click_driver.Button.left
+    assert hold_range is not None and hold_range[0] >= 0.85
+
+
+def test_humanized_cancel_right_click_moves_off_deck_and_end_turn_button(monkeypatch):
+    from hpc_operator.core.adapters.input.humanization.targeting import NEUTRAL_REST_BOXES
+
+    for cursor_pos in ((1635.0, 640.0), (1560.0, 500.0), (1522.0, 500.0)):
+        clicks = []
+
+        class _FakeHM:
+            def _current_client_pos(self):
+                return cursor_pos
+
+            def click_in_place(self, **kw):
+                clicks.append(("in_place", kw))
+                return cursor_pos
+
+            def click(self, target, **kw):
+                clicks.append(("move_click", target, kw))
+                return target.center
+
+        monkeypatch.setattr(click_driver, "_IN_BATTLE", True)
+        monkeypatch.setattr(click_driver, "_humanization_cfg", lambda: SimpleNamespace(enabled=True))
+        monkeypatch.setattr(click_driver, "_is_hearthstone_foreground", lambda: True)
+        monkeypatch.setattr(click_driver, "_build_humanized_mouse", lambda **_kw: _FakeHM())
+
+        assert click_driver._humanized_safe_cancel_right_click() is True
+        assert len(clicks) == 1
+        assert clicks[0][0] == "move_click"
+        assert clicks[0][1] in NEUTRAL_REST_BOXES
+
+
+def test_describe_adapted_and_target_label_use_true_board_zone_pos_with_locations():
+    from hpc_operator.core.adapters.legacy.recommendation import describe_adapted
+
+    # Friendly board: slot 1 = minion, slot 2 = Location (星界之泉), slot 3 = minion (紫罗兰魔翼鸦)
+    # Enemy board: slot 1 = Location (起源熔炉), slot 2 = minion (钢铁魔像), slot 3 = Location (赤红深渊), slot 4 = minion (活体烈焰)
+    my_m1 = SimpleNamespace(entity_id="47", card_id="JAIL_321", name="机灵的即兴舞者", cardtype="MINION", zone_pos=1)
+    my_loc = SimpleNamespace(entity_id="46", card_id="BE_251", name="星界之泉", cardtype="LOCATION", zone_pos=2)
+    my_m2 = SimpleNamespace(entity_id="61", card_id="CORE_DRG_107", name="紫罗兰魔翼鸦", cardtype="MINION", zone_pos=3)
+
+    op_loc1 = SimpleNamespace(entity_id="65", card_id="BE_561", name="起源熔炉", cardtype="LOCATION", zone_pos=1)
+    op_m1 = SimpleNamespace(entity_id="101", card_id="BE_561t", name="钢铁魔像", cardtype="MINION", zone_pos=2)
+    op_loc2 = SimpleNamespace(entity_id="52", card_id="CORE_REV_990", name="赤红深渊", cardtype="LOCATION", zone_pos=3)
+    op_m2 = SimpleNamespace(entity_id="63", card_id="FIR_929", name="活体烈焰", cardtype="MINION", zone_pos=4)
+
+    spell = SimpleNamespace(entity_id="6", card_id="TIME_855", name="奥术弹幕", cardtype="SPELL", zone_pos=1)
+
+    state = SimpleNamespace(
+        game_num_turns_in_play=5,
+        is_my_turn=True,
+        my_player_id="1",
+        my_hand_cards=[spell],
+        my_minions=[my_m1, my_m2],
+        my_locations=[my_loc],
+        oppo_minions=[op_m1, op_m2],
+        oppo_locations=[op_loc1, op_loc2],
+        my_hero=SimpleNamespace(entity_id="68", name="玛里苟斯"),
+        oppo_hero=SimpleNamespace(entity_id="70", name="麦格尼·铜须"),
+        power_options={},
+        discover_choice_count=None,
+        discover_choice_pending=False,
+        general_choice_cards={},
+        general_choice_entity_ids={},
+    )
+
+    # 1) Friendly board slot 3 minion attacking enemy board slot 2 minion
+    atk = ProposedAction(
+        action_id="a-atk",
+        frame_id="f1",
+        created_at=1.0,
+        action=ActionKind.ATTACK,
+        raw_instruction="操作3号位随从攻击",
+        normalized_instruction="操作3号位随从攻击",
+        source=SlotRef("board_slot", "friendly", 3),
+        target=SlotRef("board_slot", "enemy", 2),
+        turn_number=5,
+        log_revision=10,
+        ocr_confidence=0.99,
+        semantic_confidence=1.0,
+    )
+    adapted_atk = adapt_action(atk, state)
+    assert describe_adapted(adapted_atk, atk, state) == "3号位随从「紫罗兰魔翼鸦」攻击 → 对方2号位随从"
+    assert manual_controller.ManualController._target_label(adapted_atk.manual_action.target, state) == "目标：对方2号位"
+
+    # 2) Spell targeting enemy board slot 4 minion (minion collection_index=1, real zone_pos=4)
+    cast = ProposedAction(
+        action_id="a-spell",
+        frame_id="f1",
+        created_at=1.0,
+        action=ActionKind.PLAY_CARD,
+        raw_instruction="打出1号位法术",
+        normalized_instruction="打出1号位法术",
+        source=SlotRef("hand_slot", "friendly", 1),
+        target=SlotRef("board_slot", "enemy", 4),
+        card_type="SPELL",
+        turn_number=5,
+        log_revision=10,
+        ocr_confidence=0.99,
+        semantic_confidence=1.0,
+    )
+    adapted_cast = adapt_action(cast, state)
+    assert describe_adapted(adapted_cast, cast, state).endswith("→ 对方4号位随从")
+
+    # 3) Friendly location at board slot 2 (location collection_index=0, real zone_pos=2)
+    use_loc = ProposedAction(
+        action_id="a-loc",
+        frame_id="f1",
+        created_at=1.0,
+        action=ActionKind.USE_LOCATION,
+        raw_instruction="操作2号位地标",
+        normalized_instruction="操作2号位地标",
+        source=SlotRef("board_slot", "friendly", 2),
+        turn_number=5,
+        log_revision=10,
+        ocr_confidence=0.99,
+        semantic_confidence=1.0,
+    )
+    adapted_loc = adapt_action(use_loc, state)
+    assert describe_adapted(adapted_loc, use_loc, state) == "使用2号位地标"
+
+    # 4) Fallback when state is None keeps collection_index + 1 compatibility
+    assert describe_adapted(adapted_loc, use_loc, None) == "使用1号位地标"
+
+

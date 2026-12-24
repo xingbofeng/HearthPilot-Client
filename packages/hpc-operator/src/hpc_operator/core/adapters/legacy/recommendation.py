@@ -150,8 +150,42 @@ def _state_entity_name(state, entity_id):
     return ""
 
 
-def _target_text(target):
-    """Target → 报告里的中文说法（对方英雄 / 我方N号位随从 …）。"""
+def _board_display_slot(state, side, kind, collection_index, entity_id=None):
+    """把内部集合下标还原为含地标在内的真实战场站位（1 基 zone_pos）。
+
+    ``state`` 缺失或实体没有有效 ``zone_pos`` 时平滑退回 ``collection_index + 1``，
+    绝不影响执行，也保持与旧桩测试兼容。
+    """
+    if collection_index is None:
+        return None
+    fallback = int(collection_index) + 1
+    if state is None or kind not in ("minion", "location"):
+        return fallback
+    try:
+        if side == "enemy":
+            attr = "oppo_locations" if kind == "location" else "oppo_minions"
+        else:
+            attr = "my_locations" if kind == "location" else "my_minions"
+        collection = getattr(state, attr, ()) or ()
+        entity = None
+        if entity_id is not None:
+            wanted = str(entity_id)
+            for cand in collection:
+                if str(getattr(cand, "entity_id", "")) == wanted:
+                    entity = cand
+                    break
+        if entity is None and 0 <= int(collection_index) < len(collection):
+            entity = collection[int(collection_index)]
+        zone_pos = int(getattr(entity, "zone_pos", 0) or 0) if entity is not None else 0
+        if zone_pos > 0:
+            return zone_pos
+    except Exception:
+        return fallback
+    return fallback
+
+
+def _target_text(target, state=None):
+    """Target → 报告里的中文说法（对方英雄 / 我方N号位随从 …，战场实体按真实 zone_pos 编号）。"""
     if target is None:
         return ""
     side = "对方" if getattr(target, "side", "") == "enemy" else "我方"
@@ -162,17 +196,25 @@ def _target_text(target):
     if index is None:
         return f"{side}随从" if kind == "minion" else f"{side}目标"
     if kind == "minion":
-        return f"{side}{index + 1}号位随从"
+        slot = _board_display_slot(
+            state, getattr(target, "side", "friendly"), "minion",
+            index, getattr(target, "entity_id", None),
+        )
+        return f"{side}{slot}号位随从"
     if kind == "location":
-        return f"{side}{index + 1}号位地标"
+        slot = _board_display_slot(
+            state, getattr(target, "side", "friendly"), "location",
+            index, getattr(target, "entity_id", None),
+        )
+        return f"{side}{slot}号位地标"
     if kind == "hand":
         return f"{side}{index + 1}号位手牌"
     return f"{side}{index + 1}号位"
 
 
-def _with_target(text, target):
+def _with_target(text, target, state=None):
     """有目标时在动作描述后面补「→ 对方英雄 / 我方N号位随从」。"""
-    target_text = _target_text(target)
+    target_text = _target_text(target, state)
     return f"{text} → {target_text}" if target_text else text
 
 
@@ -180,8 +222,9 @@ def describe_adapted(adapted, proposed=None, state=None):
     """把适配后的点击动作写成一句中文（执行日志用）。
 
     ``proposed`` 用于兜底（认不出动作时退回推荐原文）；``state`` 可选：能按
-    实体 id 从日志状态里取到卡名时优先用实体名，取不到退回 card_id。任何字段
-    缺失都不抛异常——描述只是日志，绝不能影响执行。
+    实体 id 从日志状态里取到卡名与真实战场站位（含地标占位）时优先使用，
+    取不到退回 card_id 与集合下标。任何字段缺失都不抛异常——描述只是日志，
+    绝不能影响执行。
     """
     manual = getattr(adapted, "manual_action", None)
     if isinstance(manual, PlayCardAction):
@@ -191,22 +234,27 @@ def describe_adapted(adapted, proposed=None, state=None):
         if manual.gap_index is not None:
             side_zh = "对方" if getattr(manual, "board_side", "friendly") == "enemy" else "我方"
             text += f"→ {side_zh}{manual.gap_index + 1}号位"
-        return _with_target(text, manual.target)
+        return _with_target(text, manual.target, state)
     if isinstance(manual, AttackAction):
         attacker = manual.attacker
         if getattr(attacker, "kind", "") == "hero":
             source = "我方英雄"
         else:
-            source = f"{attacker.index + 1}号位随从"
+            slot = _board_display_slot(
+                state, "friendly", getattr(attacker, "kind", "minion"),
+                attacker.index,
+                getattr(attacker, "entity_id", None) or adapted.source_entity_id,
+            )
+            source = f"{slot}号位随从"
             name = _state_entity_name(state, adapted.source_entity_id)
             if name:
                 source += f"「{name}」"
-        return f"{source}攻击 → {_target_text(manual.target)}"
+        return f"{source}攻击 → {_target_text(manual.target, state)}"
     if isinstance(manual, HeroPowerAction):
         name = (_name_of(manual.card_id)
                 or str(getattr(proposed, "source_name", "") or ""))
         text = f"使用英雄技能「{name}」"
-        return _with_target(text, manual.target)
+        return _with_target(text, manual.target, state)
     if isinstance(manual, EndTurnAction):
         return "结束回合（点右侧按钮）"
     if isinstance(manual, DiscoverChoiceAction):
@@ -215,20 +263,32 @@ def describe_adapted(adapted, proposed=None, state=None):
         if manual.timeline_card_id == "TIME_000ta":
             return "维持"
         return _with_target(
-            f"选择第{manual.choice_index + 1}个选项", manual.target)
+            f"选择第{manual.choice_index + 1}个选项", manual.target, state)
     if isinstance(manual, AssembleChoiceAction):
         return f"拼装：选第{manual.choice_index + 1}个部件"
     if isinstance(manual, UseAbilityAction):
         name = str(manual.choice_name or "") or _name_of(manual.card_id)
-        source = (f"{manual.source.index + 1}号位随从"
-                  if manual.source is not None else "随从")
+        if manual.source is not None:
+            slot = _board_display_slot(
+                state, "friendly", getattr(manual.source, "kind", "minion"),
+                manual.source.index,
+                getattr(manual.source, "entity_id", None) or adapted.source_entity_id,
+            )
+            source = f"{slot}号位随从"
+        else:
+            source = "随从"
         text = f"{source}发动技能「{name}」"
-        return _with_target(text, manual.target)
+        return _with_target(text, manual.target, state)
     if isinstance(manual, SelectTargetAction):
-        return f"选择{_target_text(manual.target)}"
+        return f"选择{_target_text(manual.target, state)}"
     if isinstance(manual, UseLocationAction):
-        text = f"使用{manual.location_index + 1}号位地标"
-        return _with_target(text, manual.target)
+        source_kind = getattr(manual, "source_kind", "location") or "location"
+        slot = _board_display_slot(
+            state, "friendly", source_kind, manual.location_index,
+            getattr(manual, "location_entity_id", None) or adapted.source_entity_id,
+        )
+        text = f"使用{slot}号位地标"
+        return _with_target(text, manual.target, state)
     if isinstance(manual, LaunchStarshipAction):
         return "发射星舰"
     if isinstance(manual, TradeCardAction):

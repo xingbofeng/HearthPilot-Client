@@ -483,6 +483,7 @@ export interface ArenaStatusResponse {
   combat_strategy_options: Array<{ key: string; label: string }>;
   runner: ArenaRunnerSnapshot | null;
   public_stats: ArenaPublicStatsInfo;
+  ocr?: { ready: boolean; warming: boolean };
   last_error: string | null;
 }
 

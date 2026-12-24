@@ -130,14 +130,20 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const terminalRef = useRef<HTMLDivElement | null>(null);
   const inflightConfigSaveRef = useRef<Promise<void> | null>(null);
+  const warmOcrRequestedRef = useRef<boolean>(false);
 
   const hostPlatform = useMemo(() => detectHostPlatform(), []);
   const isWin = hostPlatform === 'win32';
+  const ladderActive = Boolean(status.running || status.starting || status.advising);
 
   const fetchArenaStatus = useCallback(async () => {
     if (!connected) return;
     try {
-      const res = await api.getArenaStatus();
+      const shouldWarmOcr = isWin && !ladderActive && !warmOcrRequestedRef.current;
+      if (shouldWarmOcr) {
+        warmOcrRequestedRef.current = true;
+      }
+      const res = await api.getArenaStatus(shouldWarmOcr ? { warmOcr: true } : undefined);
       if (res?.ok) {
         _cachedArenaStatus = res;
         setArenaData(res);
@@ -145,7 +151,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
     } catch {
       // status polling will retry
     }
-  }, [connected]);
+  }, [connected, isWin, ladderActive]);
 
   useEffect(() => {
     let active = true;
@@ -667,6 +673,24 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                 <span className="hs-deck-summary-text">{arenaSummaryText}</span>
               </div>
             </Tooltip>
+
+            {isWin && !ladderActive && arenaData?.ocr?.warming && !arenaData?.ocr?.ready && (
+              <div
+                style={{
+                  marginTop: 6,
+                  fontSize: 11.5,
+                  color: 'var(--hs-text-muted)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 11 }}>
+                  OCR 预热中
+                </Tag>
+                <span>首次加载本地 OCR 引擎（约 20~60s），就绪后启动即秒开</span>
+              </div>
+            )}
           </div>
 
           {ladderBusy && (

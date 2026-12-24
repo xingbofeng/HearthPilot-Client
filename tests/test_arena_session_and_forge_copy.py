@@ -381,3 +381,117 @@ def test_forge_instruction_preserves_forge_verb_and_postcondition() -> None:
     assert flow._pending_already_effective_fallback(pending_forge, after_unchanged) is False
     assert flow._pending_already_effective_fallback(pending_forge, after_transformed_only) is True
     assert flow._pending_already_effective_fallback(pending_forge, after_mana_spent) is True
+
+
+def test_arena_status_lazy_ocr_warmup_gated_by_tab_and_ladder_idle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    from engine import arena, rpc_server, state
+    from hpc_operator.perception import config as cfg_mod
+    from hpc_strategies.hsbox.ocr import paddle_adapter
+
+    cfg_path = tmp_path / "ui_config.json"
+    monkeypatch.setattr(cfg_mod, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(cfg_mod, "_UI_CONFIG_CACHE", None)
+    monkeypatch.setattr(state, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(state, "CTRL", state.Controller())
+    monkeypatch.setattr(arena, "_ensure_stats_warmed_async", lambda *_a, **_kw: None)
+    monkeypatch.setattr(arena, "_passive_arena_log_snapshot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(arena, "_combined_public_stats_dict", lambda **_kw: {"loaded": True})
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    class _FakeSharedOcr:
+        def __init__(self) -> None:
+            self.ready = False
+            self.warming = False
+            self.warmup_calls = 0
+
+        def is_ready(self) -> bool:
+            return self.ready
+
+        def is_warming_up(self) -> bool:
+            return self.warming
+
+        def warmup_async(self) -> bool:
+            self.warmup_calls += 1
+            self.warming = True
+            return True
+
+    fake_ocr = _FakeSharedOcr()
+    monkeypatch.setattr(paddle_adapter, "get_shared_ocr_adapter", lambda: fake_ocr)
+
+    # 1) Default prefetch (warm_ocr=False, used while on Ladder tab) NEVER warms OCR
+    res0, code0 = rpc_server.dispatch_request("GET", "/api/arena/status")
+    assert code0 == 200 and res0["ok"] is True
+    assert fake_ocr.warmup_calls == 0
+    assert res0["ocr"] == {"ready": False, "warming": False}
+
+    # 2) Explicit warm_ocr=1 while Ladder automation is running MUST NOT warm OCR
+    state.CTRL.starting = True
+    res1, code1 = rpc_server.dispatch_request("GET", "/api/arena/status?warm_ocr=1")
+    assert code1 == 200 and fake_ocr.warmup_calls == 0
+    assert res1["ocr"] == {"ready": False, "warming": False}
+
+    # 3) Explicit warm_ocr=1 while Ladder is idle warms PaddleOCR once asynchronously
+    state.CTRL.starting = False
+    res2, code2 = rpc_server.dispatch_request("GET", "/api/arena/status?warm_ocr=1")
+    assert code2 == 200 and fake_ocr.warmup_calls == 1
+    assert res2["ocr"] == {"ready": False, "warming": True}
+
+    # 4) Repeated warm_ocr=1 while already warming stays idempotent
+    res3, _ = rpc_server.dispatch_request("GET", "/api/arena/status?warm_ocr=1")
+    assert fake_ocr.warmup_calls == 1
+    assert res3["ocr"] == {"ready": False, "warming": True}
+
+
+def test_arena_runner_reports_loading_ocr_stage_before_first_cold_inspect() -> None:
+    from hpc_operator.actuator.arena_runner import ArenaAutomationRunner, ArenaRunConfig
+    from hpc_operator.perception.arena_vision import ArenaScreenPerception
+
+    observed_stages_during_inspect: list[tuple[str, str]] = []
+    logs: list[tuple[str, str]] = []
+
+    class _ColdPerceiver:
+        def __init__(self) -> None:
+            self.ready = False
+            self.runner_ref = None
+
+        def warmup_async(self) -> None:
+            pass
+
+        def is_ocr_ready(self) -> bool:
+            return self.ready
+
+        def inspect_frame(self, _frame, **_kw) -> ArenaScreenPerception:
+            snap = self.runner_ref.snapshot()
+            observed_stages_during_inspect.append((snap["stage"], snap["stage_label"]))
+            self.ready = True
+            return ArenaScreenPerception(
+                screen="ready_up",
+                action_point=(1484, 826),
+                note="30/30 套牌就绪",
+            )
+
+    perceiver = _ColdPerceiver()
+    runner = ArenaAutomationRunner(
+        ArenaRunConfig(
+            arena_mode="normal",
+            draft_source="fusion",
+            auto_battle=False,
+            advising_only=False,
+            log_root="",
+        ),
+        perceiver=perceiver,
+        capture_fn=lambda: ("fake-frame", None),
+        click_fn=lambda _x, _y: True,
+        sleep_fn=lambda _s: None,
+        logger=lambda lvl, msg: logs.append((lvl, msg)),
+    )
+    perceiver.runner_ref = runner
+
+    final = runner.run()
+    assert observed_stages_during_inspect == [("loading_ocr", "加载本地 OCR 引擎")]
+    assert any("正在加载本地 OCR 引擎" in msg for _lvl, msg in logs)
+    assert final["stopped_reason"] == "draft_completed"
+

@@ -309,6 +309,17 @@ class ArenaVisionPerceiver:
         ocr = self._get_ocr()
         return (not getattr(ocr, "_use_apple_vision", False)) and getattr(ocr, "name", "") == "paddleocr"
 
+    def is_ocr_ready(self) -> bool:
+        """Non-blocking check: True when native Vision or loaded PaddleOCR engine is ready."""
+        ocr = self._get_ocr()
+        fn = getattr(ocr, "is_ready", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return True
+        return True
+
     def warmup_async(self) -> None:
         ocr = self._get_ocr()
         warmup = getattr(ocr, "warmup_async", None)

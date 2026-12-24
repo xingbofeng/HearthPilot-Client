@@ -289,6 +289,7 @@ class ArenaAutomationRunner:
     STAGE_LABELS: dict[str, str] = {
         "idle": "待机",
         "initializing": "初始化公开数据与日志",
+        "loading_ocr": "加载本地 OCR 引擎",
         "launching_hs": "等待炉石客户端",
         "main_menu": "主菜单 · 进入竞技模式",
         "mode_select": "选择竞技场模式",
@@ -1929,6 +1930,7 @@ class ArenaAutomationRunner:
         redraft_cuts_done = 0
         redraft_stall_streak = 0
         last_redraft_sig: Optional[tuple[str, ...]] = None
+        ocr_cold_notice_logged = False
         try:
             if resuming_arena_match is not None and not self._stop_event.is_set():
                 self.log_tracker.sync()
@@ -2009,6 +2011,21 @@ class ArenaAutomationRunner:
                     }
                     if skip_repair:
                         loop_inspect_kw["skip_card_repair"] = True
+                    is_ocr_ready_fn = getattr(self.perceiver, "is_ocr_ready", None)
+                    if (
+                        not ocr_cold_notice_logged
+                        and callable(is_ocr_ready_fn)
+                        and not is_ocr_ready_fn()
+                    ):
+                        ocr_cold_notice_logged = True
+                        self._set_stage(
+                            "loading_ocr",
+                            "首次启动正在加载本地 OCR 引擎（约需 20~60s，后续热态秒开）…",
+                        )
+                        self._log(
+                            "SYS",
+                            "[竞技场] 首次启动正在加载本地 OCR 引擎（约需 20~60s，完成后自动继续；同进程后续启动无需等待）…",
+                        )
                     perc = self._inspect(frame, **loop_inspect_kw)
                     perc = self._reconcile_hsbox_dom_offer(perc, log_snap)
 
@@ -2722,7 +2739,10 @@ class ArenaAutomationRunner:
 
                 # Unknown / transition animation screen
                 self._reset_stability()
-                self._set_stage(self._stage if self._stage != "initializing" else "launching_hs", perc.note)
+                self._set_stage(
+                    self._stage if self._stage not in ("initializing", "loading_ocr") else "launching_hs",
+                    perc.note,
+                )
                 if not self._sleep(self.config.poll_interval_sec):
                     break
         finally:

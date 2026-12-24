@@ -469,13 +469,21 @@ class ClickExecutor:
             lambda: self._trade_card(hand_index, hand_count))
 
     def _trade_card(self, hand_index, hand_count):
-        if getattr(self.click, "_IS_MACOS", False) is True and callable(
-            getattr(self.click, "drag_card_to_deck_from_hand", None)
-        ):
-            if self.click.drag_card_to_deck_from_hand(hand_index, hand_count):
-                return
+        drag_fn = getattr(self.click, "drag_card_to_deck_from_hand", None)
+        if callable(drag_fn) and drag_fn(hand_index, hand_count):
+            self._settle_after_deck_drop()
+            return
         self.click.choose_card(hand_index, hand_count)
         self.click.drag_card_to_deck()
+        self._settle_after_deck_drop()
+
+    def _settle_after_deck_drop(self):
+        # 牌库交互（预备/锻造/交易）松手后稍等 0.18s 让 DECK_ACTION 提交，
+        # 再移离牌库并右键清理残留交互态，防止鼠标停在牌库/悬停残影卡住后续「结束回合」。
+        self.sleep(0.18)
+        cancel_fn = getattr(self.click, "cancel_click", None)
+        if callable(cancel_fn):
+            cancel_fn()
 
     def use_hero_power(self, target=None, my_count=0, oppo_count=0,
                        choose_one=None, hero_power_slot="primary"):
@@ -1123,11 +1131,17 @@ class ManualController:
         return str(observed) == str(wanted)
 
     @staticmethod
-    def _target_label(target) -> str:
+    def _target_label(target, state=None) -> str:
         side = "己方" if target.side == "friendly" else "对方"
         if target.kind == "hero":
             return f"目标：{side}英雄"
-        position = (target.index + 1) if target.index is not None else "?"
+        display = target
+        if state is not None and target.kind in ("minion", "location"):
+            try:
+                display = ManualController._target_for_click(target, state) or target
+            except Exception:
+                display = target
+        position = (display.index + 1) if display.index is not None else "?"
         return f"目标：{side}{position}号位"
 
     @staticmethod
@@ -1368,7 +1382,7 @@ class ManualController:
                 # 目标、脚本以为做完了），会一直烧到回合结束。
                 return self._reject("发现选项的目标已经不存在，未执行操作。")
             if action.target is not None:
-                label = self._target_label(action.target)
+                label = self._target_label(action.target, state)
                 kwargs = ({"use_skill_panel": True}
                           if getattr(action, "use_skill_panel", False) else {})
                 self.executor.choose_discover_card(
@@ -1409,7 +1423,7 @@ class ManualController:
             name = action.choice_name or "技能"
             detail = f"已发动技能：{name}（第{action.choice_index + 1}个选项）"
             if action.target is not None:
-                detail += f"，{self._target_label(action.target)}"
+                detail += f"，{self._target_label(action.target, state)}"
             self.executor.use_ability(
                 self._target_for_click(action.source, state),
                 self._board_slot_count(state, "friendly"),
@@ -1424,7 +1438,7 @@ class ManualController:
             if action.target is None or not self._target_exists(action.target, state):
                 # 目标已经没了/换了人：一下都不点，交给外层重新读推荐。
                 return self._reject("目标已经不存在，未执行选择。")
-            label = self._target_label(action.target)
+            label = self._target_label(action.target, state)
             self.executor.select_target(
                 self._target_for_click(action.target, state),
                 self._board_slot_count(state, "friendly"),

@@ -848,7 +848,10 @@ def _humanized_safe_cancel_right_click() -> bool:
         require_hearthstone_point=True,
     )
     cur = hm._current_client_pos()
-    safe_interior = Rect(240, 80, 1620, 1050)
+    # Keep right boundary strictly left of End Turn (x>=1500) and Deck (x>=1595)
+    # so cancel_click() after Prepare/Trade or End-Turn retry always glides off
+    # the deck/button onto a neutral board rest box before right-clicking.
+    safe_interior = Rect(240, 80, 1490, 1050)
     my_hero_danger = Rect(
         MY_HERO_BOX.left - 30.0,
         MY_HERO_BOX.top - 30.0,
@@ -1250,7 +1253,7 @@ def click_launch_starship():
 
 
 def drag_card_to_deck_from_hand(card_index: int, card_num: int) -> bool:
-    """Drag a Tradeable / Prepare hand card in ONE continuous gesture onto the friendly deck (1635, 640)."""
+    """Drag a Tradeable / Forge / Prepare hand card in ONE continuous gesture onto the friendly deck."""
     assert 0 <= card_index < card_num < len(HAND_CARD_X)
     hwnd = get_HS_hwnd()
     if not hwnd:
@@ -1263,6 +1266,49 @@ def drag_card_to_deck_from_hand(card_index: int, card_num: int) -> bool:
             _raise_if_cancelled()
     mapping = _display_mapping()
     mouse = _default_mouse_controller()
+    cfg = _humanization_cfg()
+    if (
+        not _IS_MACOS
+        and win32gui is not None
+        and win32gui.GetForegroundWindow() != hwnd
+    ):
+        activate_cx, activate_cy = side_point(
+            hwnd, preferred=(1700, 500), mapping=mapping,
+        )
+        activate_x, activate_y = _to_screen(activate_cx, activate_cy, mapping)
+        if not point_targets_hearthstone(activate_x, activate_y, hwnd):
+            _warn_click_blocked(activate_x, activate_y, "激活炉石辅助点被其他窗口遮挡")
+            return False
+        _send_physical_click(
+            mouse,
+            activate_x,
+            activate_y,
+            Button.right,
+            humanized=bool(cfg is not None and cfg.enabled),
+            mapping=mapping,
+            cfg=cfg,
+        )
+        rand_sleep(0.25)
+        _raise_if_cancelled()
+    if cfg is not None and cfg.enabled:
+        hm = _build_humanized_mouse(
+            mouse=mouse,
+            mapping=mapping,
+            cfg=cfg,
+            client_space=True,
+            require_hearthstone_point=True,
+        )
+        hold_lo = max(0.85, float(DECK_DROP_HOLD_INTERVAL) * 0.95)
+        hold_hi = max(hold_lo + 0.05, float(DECK_DROP_HOLD_INTERVAL) * 1.15)
+        return (
+            hm.drag(
+                hand_card_box(card_index, card_num),
+                MY_DECK_BOX,
+                button=Button.left,
+                hold_range=(hold_lo, hold_hi),
+            )
+            is not None
+        )
     start_pt = _to_screen(
         HAND_CARD_X[card_num][card_index] + random.randint(-2, 2),
         1000 + random.randint(-2, 2),
@@ -1270,6 +1316,10 @@ def drag_card_to_deck_from_hand(card_index: int, card_num: int) -> bool:
     )
     end_pt = _to_screen(1635, 640, mapping)
     if not point_targets_hearthstone(start_pt[0], start_pt[1], hwnd):
+        _warn_click_blocked(start_pt[0], start_pt[1], "手牌拖拽起点被其他窗口遮挡或不在炉石窗口内")
+        return False
+    if not point_targets_hearthstone(end_pt[0], end_pt[1], hwnd):
+        _warn_click_blocked(end_pt[0], end_pt[1], "牌库拖拽落点被其他窗口遮挡或不在炉石窗口内")
         return False
     _smooth_drag_screen(
         mouse,

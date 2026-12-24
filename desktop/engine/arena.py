@@ -519,7 +519,7 @@ def arena_brief_snapshot() -> dict[str, Any]:
         draft_overlay = {"phase": "POST_GAME", "cards": []}
     elif running and stage == "rewards":
         draft_overlay = {"phase": "REWARDS", "cards": []}
-    elif starting or (running and stage in ("initializing", "launching_hs", "main_menu", "mode_select")):
+    elif starting or (running and stage in ("initializing", "loading_ocr", "launching_hs", "main_menu", "mode_select")):
         draft_overlay = {"phase": "ENTERING", "cards": []}
     return {
         "running": running,
@@ -546,11 +546,54 @@ def arena_brief_snapshot() -> dict[str, Any]:
     }
 
 
-def api_arena_status() -> dict[str, Any]:
+def _arena_ocr_status() -> dict[str, bool]:
+    """Non-blocking snapshot of shared OCR engine readiness (never triggers cold load)."""
+    if sys.platform == "darwin":
+        return {"ready": True, "warming": False}
+    try:
+        from hpc_strategies.hsbox.ocr.paddle_adapter import get_shared_ocr_adapter
+
+        shared = get_shared_ocr_adapter()
+        ready = bool(shared.is_ready())
+        warming = bool(shared.is_warming_up()) if not ready else False
+        return {"ready": ready, "warming": warming}
+    except Exception:
+        return {"ready": False, "warming": False}
+
+
+def _maybe_warm_arena_ocr_async() -> bool:
+    """Warm up Windows PaddleOCR lazily when the user explicitly opens the Arena tab.
+
+    Strictly skipped while Ladder automation/advisor is active so Ladder DOM mode keeps its
+    minimal ~280MB memory footprint untouched.
+    """
+    if sys.platform != "win32":
+        return False
+    with state.CTRL.lock:
+        if (
+            state.CTRL.automation_thread is not None
+            or state.CTRL.starting
+            or state.CTRL.advisor is not None
+        ):
+            return False
+    try:
+        from hpc_strategies.hsbox.ocr.paddle_adapter import get_shared_ocr_adapter
+
+        shared = get_shared_ocr_adapter()
+        if shared.is_ready() or shared.is_warming_up():
+            return False
+        return bool(shared.warmup_async())
+    except Exception:
+        return False
+
+
+def api_arena_status(*, warm_ocr: bool = False) -> dict[str, Any]:
     """Return full Arena cockpit snapshot (`/api/arena/status`)."""
     full_cfg = state.load_config()
     cfg = load_arena_config(full_cfg)
     _ensure_stats_warmed_async()
+    if warm_ocr:
+        _maybe_warm_arena_ocr_async()
     with _ARENA_LOCK:
         runner = _ARENA_RUNNER
         running = bool(_ARENA_THREAD is not None and _ARENA_THREAD.is_alive())
@@ -580,6 +623,7 @@ def api_arena_status() -> dict[str, Any]:
         "combat_strategy_options": combat_strategy_options(),
         "runner": live_snap,
         "public_stats": pub_stats,
+        "ocr": _arena_ocr_status(),
         "last_error": last_err,
     }
 
