@@ -42,6 +42,12 @@ from hpc_operator.core.domain.recommendation import ActionKind, ProposedAction, 
 from hpc_operator.perception.power_log import find_last_create_game_offset, find_latest_power_log
 
 from .paths import resolve_dotnet_cli, resolve_workspace_roots
+from .official_bundle import (
+    OFFICIAL_BUNDLE_DISPLAY_NAME,
+    OFFICIAL_BUNDLE_SENTINEL,
+    inspect_official_bundle,
+    is_official_bundle_spec,
+)
 
 PROJECT_ROOT, ARRIVER_ROOT, DEFAULT_PILOT_ROOT = resolve_workspace_roots()
 _OLD_GOD_ABILITY_ALIASES = {"BE_013t6": "BE_013t3"}
@@ -494,8 +500,23 @@ def resolve_hearthpilot_paths(
     bridge_py = exp_dir / "autostone_advisor_bridge.py"
 
     raw_ckpt = str(checkpoint or cfg.get("checkpoint") or "").strip()
+    bundle_info = inspect_official_bundle(PROJECT_ROOT, root, verify_sha256=False)
+    bundle_requested = (not raw_ckpt) or is_official_bundle_spec(raw_ckpt)
+    model_mode = "checkpoint"
+    bundle_work_root: Optional[Path] = None
+    bundle_tokenizer: Optional[Path] = None
     ckpt_path: Optional[Path] = None
-    if raw_ckpt:
+
+    if bundle_requested and bundle_info["ready"]:
+        model_mode = "ensemble"
+        bundle_work_root = Path(bundle_info["work_root"]).resolve()
+        bundle_tokenizer = (
+            Path(bundle_info["tokenizer_path"]).resolve()
+            if bundle_info.get("tokenizer_path")
+            else None
+        )
+        ckpt_path = Path(bundle_info["base_checkpoint_path"]).resolve()
+    elif raw_ckpt and not is_official_bundle_spec(raw_ckpt):
         cand = Path(raw_ckpt).expanduser()
         if not cand.is_absolute():
             for base in (root / "checkpoints", root, PROJECT_ROOT):
@@ -510,10 +531,12 @@ def resolve_hearthpilot_paths(
         found = list_checkpoints(root)
         if found:
             ckpt_path = found[0]
+        elif bundle_info["supported"]:
+            model_mode = "ensemble"
+            ckpt_path = None
         else:
-            # Weightless community forks (e.g. simulator-only repos) can still reuse built-in official R12a
             default_found = list_checkpoints(DEFAULT_PILOT_ROOT) if root != DEFAULT_PILOT_ROOT.resolve() else []
-            ckpt_path = default_found[0] if default_found else (root / "checkpoints" / "hearthpilot-r12a-eotv3-mild-18k.pt")
+            ckpt_path = default_found[0] if default_found else None
 
     raw_decks = str(deck_file or cfg.get("deck_file") or "").strip()
     if raw_decks:
@@ -543,6 +566,11 @@ def resolve_hearthpilot_paths(
         "device": str(cfg.get("device") or "auto"),
         "ev_rerank_top": int(cfg.get("ev_rerank_top", 4)),
         "ev_prior_lambda": float(cfg.get("ev_prior_lambda", 0.002)),
+        "model_mode": model_mode,
+        "bundle_work_root": bundle_work_root,
+        "bundle_tokenizer": bundle_tokenizer,
+        "official_bundle_supported": bool(bundle_info["supported"]),
+        "official_bundle_ready": bool(bundle_info["ready"]),
     }
 
 
@@ -555,7 +583,10 @@ def probe_hearthpilot_environment(pilot_root: str | Path | None = None) -> dict[
     if not paths["worker_dll"].is_file():
         missing.append(f".NET Worker 缺失 ({paths['worker_dll']})")
     if not paths["checkpoint"] or not Path(paths["checkpoint"]).is_file():
-        missing.append(f"模型权重缺失 ({paths['checkpoint']})")
+        if paths.get("official_bundle_supported") and not paths.get("official_bundle_ready"):
+            missing.append("官方冠军集成权重尚未下载（请在「模型管理」或「切换模型」中一键下载）")
+        else:
+            missing.append(f"模型权重缺失 ({paths['checkpoint']})")
     if not paths["decks_file"].is_file():
         missing.append(f"卡组词表缺失 ({paths['decks_file']})")
     if not paths["dotnet_bin"]:
@@ -578,7 +609,12 @@ def probe_hearthpilot_environment(pilot_root: str | Path | None = None) -> dict[
         missing.append("PyTorch 未安装")
 
     ready = not missing
-    ckpt_name = Path(paths["checkpoint"]).name if paths["checkpoint"] else "无"
+    is_ensemble = paths.get("model_mode") == "ensemble"
+    ckpt_name = (
+        OFFICIAL_BUNDLE_DISPLAY_NAME
+        if is_ensemble
+        else (Path(paths["checkpoint"]).name if paths["checkpoint"] else "无")
+    )
     dotnet_name = Path(paths["dotnet_bin"]).name if paths.get("dotnet_bin") else "未安装"
     is_custom_root = Path(paths["pilot_root"]).resolve() != DEFAULT_PILOT_ROOT.resolve()
     engine_label = (
@@ -590,15 +626,18 @@ def probe_hearthpilot_environment(pilot_root: str | Path | None = None) -> dict[
     hint = (
         ""
         if ready
-        else "请运行 `uv run python scripts/update_pilot.py status` 或使用界面一键环境配置检查 hearthpilot 目录、.NET 10 与权重文件。"
+        else "请在界面「模型管理」或「切换模型」中一键下载官方权重，或运行 `uv run python scripts/env_bootstrap.py` 检查环境。"
     )
     return {
         "ready": ready,
         "summary": summary,
         "hint": hint,
         "device": torch_device,
-        "checkpoint": str(paths["checkpoint"]) if paths["checkpoint"] else "",
+        "checkpoint": OFFICIAL_BUNDLE_SENTINEL if is_ensemble else (str(paths["checkpoint"]) if paths["checkpoint"] else ""),
         "checkpoints": [p.name for p in list_checkpoints(paths["pilot_root"])],
+        "model_mode": paths.get("model_mode", "checkpoint"),
+        "official_bundle_supported": bool(paths.get("official_bundle_supported")),
+        "official_bundle_ready": bool(paths.get("official_bundle_ready")),
         "worker_dll": str(paths["worker_dll"]),
         "dotnet_bin": paths["dotnet_bin"] or "",
         "pilot_root": str(paths["pilot_root"]),
@@ -988,7 +1027,33 @@ class HearthPilotPlanner:
         device = device_override or paths["device"]
         from ._training_metadata import is_portable_model_path  # noqa: PLC0415
 
-        if is_portable_model_path(ckpt):
+        if paths.get("model_mode") == "ensemble":
+            work_root = paths.get("bundle_work_root")
+            if not work_root or not Path(work_root).is_dir():
+                raise FileNotFoundError(f"HearthPilot official bundle work root missing: {work_root}")
+            os.environ["HEARTHPILOT_WORK_ROOT"] = str(Path(work_root).resolve())
+            bridge = str((Path(__file__).resolve().parent / "advisor_bridge.py").resolve())
+            backend_command = [
+                sys.executable,
+                bridge,
+                "--exp-dir",
+                str(paths["exp_dir"]),
+                "--v7",
+                "--worker",
+                str(worker),
+                "--decks",
+                "{decks}",
+                "--device",
+                str(device),
+                "--ev-rerank-top",
+                str(paths["ev_rerank_top"]),
+                "--ev-prior-lambda",
+                str(paths["ev_prior_lambda"]),
+            ]
+            tok = paths.get("bundle_tokenizer")
+            if tok and Path(tok).is_file():
+                backend_command.extend(["--tokenizer", str(Path(tok).resolve())])
+        elif is_portable_model_path(ckpt):
             portable_bridge = str((Path(__file__).resolve().parent / "portable_advisor_bridge.py").resolve())
             backend_command = [
                 sys.executable,
@@ -1009,9 +1074,12 @@ class HearthPilotPlanner:
                 str(paths["ev_prior_lambda"]),
             ]
         else:
+            bridge = str((Path(__file__).resolve().parent / "advisor_bridge.py").resolve())
             backend_command = [
                 sys.executable,
-                "autostone_advisor_bridge.py",
+                bridge,
+                "--exp-dir",
+                str(paths["exp_dir"]),
                 "--ckpt",
                 "{model}",
                 "--worker",
@@ -1120,11 +1188,13 @@ class HearthPilotPlanner:
 
     def engine_info(self) -> dict[str, Any]:
         ready_info = getattr(self._client, "ready_info", {}) or {}
+        is_ensemble = self._paths.get("model_mode") == "ensemble"
         return {
             "engine": "hearthpilot",
+            "model_mode": self._paths.get("model_mode", "checkpoint"),
             "strategy_key": self._strategy_key,
             "deck_name": self._tracker.deck_name,
-            "checkpoint": str(self._paths["checkpoint"]),
+            "checkpoint": OFFICIAL_BUNDLE_SENTINEL if is_ensemble else str(self._paths["checkpoint"]),
             "worker_dll": str(self._paths["worker_dll"]),
             "device": ready_info.get("device") or self._device_override or self._paths["device"],
             "started": self._client is not None,

@@ -36,6 +36,7 @@ import type {
   TrainingJobSummary,
   TrainingLearningCurve,
   TrainingLogLine,
+  OfficialBundleStatus,
   TrainingOverviewResponse,
   TrainingPlanRecommendation,
 } from './types';
@@ -775,7 +776,25 @@ export const api = {
       ok: boolean;
       models: ManagedModelItem[];
       active_inference_model: ManagedModelItem | null;
+      official_bundle?: OfficialBundleStatus;
     }>('/api/models'),
+
+  getOfficialBundleStatus: () =>
+    requestJson<OfficialBundleStatus>('/api/models/official/status'),
+
+  downloadOfficialBundle: (payload?: { mirror?: 'tuna' | 'official' | string; auto_activate?: boolean }) =>
+    requestJson<{ ok: boolean; status?: OfficialBundleStatus; error?: string }>(
+      '/api/models/official/download',
+      { method: 'POST', body: JSON.stringify(payload || {}) },
+      20000
+    ),
+
+  cancelOfficialBundleDownload: () =>
+    requestJson<{ ok: boolean; status?: OfficialBundleStatus; error?: string }>(
+      '/api/models/official/cancel',
+      { method: 'POST', body: '{}' },
+      10000
+    ),
 
   renameModel: (modelId: string, name: string) =>
     requestJson<{
@@ -790,6 +809,7 @@ export const api = {
       ok: boolean;
       models?: ManagedModelItem[];
       training?: TrainingJobStatus;
+      official_bundle?: OfficialBundleStatus;
       warning?: string;
       error?: string;
     }>(`/api/models?id=${encodeURIComponent(modelId)}`, { method: 'DELETE' }, 30000),
@@ -799,20 +819,22 @@ export const api = {
       ok: boolean;
       active_model?: ManagedModelItem;
       models?: ManagedModelItem[];
+      official_bundle?: OfficialBundleStatus;
       synced_strategy?: string | null;
       synced_deck_name?: string | null;
       error?: string;
-    }>('/api/models/activate', { method: 'POST', body: JSON.stringify({ model_id: modelId }) }, 90000),
+    }>('/api/models/activate', { method: 'POST', body: JSON.stringify({ model_id: modelId }) }, 120000),
 
   revertToOfficialModel: () =>
     requestJson<{
       ok: boolean;
       active_model?: ManagedModelItem;
       models?: ManagedModelItem[];
+      official_bundle?: OfficialBundleStatus;
       synced_strategy?: string | null;
       synced_deck_name?: string | null;
       error?: string;
-    }>('/api/models/revert_official', { method: 'POST', body: '{}' }, 90000),
+    }>('/api/models/revert_official', { method: 'POST', body: '{}' }, 120000),
 
   revealModelInFinder: (modelId: string) =>
     requestJson<ApiResult>('/api/models/reveal', { method: 'POST', body: JSON.stringify({ model_id: modelId }) }),

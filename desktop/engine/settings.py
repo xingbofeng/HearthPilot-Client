@@ -602,8 +602,10 @@ def api_save_hearthpilot(body: Optional[dict[str, Any]] = None) -> dict[str, Any
             # Avoid carrying an incompatible checkpoint path across different Pilot forks.
             requested_ckpt = str(allowed.get("checkpoint", prev_cfg.get("checkpoint") or "")).strip()
             if requested_ckpt:
+                from hpc_sim_pilot.planner import DEFAULT_PILOT_ROOT
+
                 target_paths = resolve_hearthpilot_paths(
-                    pilot_root=normalized_root or None,
+                    pilot_root=normalized_root or DEFAULT_PILOT_ROOT,
                     checkpoint=requested_ckpt,
                 )
                 ckpt_p = Path(target_paths["checkpoint"]) if target_paths.get("checkpoint") else None

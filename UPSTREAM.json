@@ -6,7 +6,8 @@
       "branch": "main",
       "dir": "packages/hpc-sim-pilot/vendor/HearthPilot",
       "mode": "submodule",
-      "commit": "f41724321d590a845d2ec5fd2947a273582f3d6f",
+      "commit": "68d106f076c76a85afa10b100650941428260a4a",
+      "release": "V7",
       "patches_dir": "patches/HearthPilot",
       "notes": "Pure git submodule nested inside AGPL-3.0 package hpc-sim-pilot. Keep working tree clean; store any future local patches in patches/HearthPilot/."
     },

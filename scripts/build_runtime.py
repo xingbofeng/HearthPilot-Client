@@ -13,8 +13,6 @@ import tarfile
 import tempfile
 import urllib.request
 
-from env_bootstrap import DEFAULT_CHECKPOINT_FILENAME, DEFAULT_CHECKPOINT_SHA256, OFFICIAL_CHECKPOINT_URL
-
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".local-tools"
 SIM = Path("packages/hpc-sim-pilot")
@@ -167,13 +165,6 @@ def build(resources: Path) -> None:
     runtime.mkdir()
     bundle_python(runtime / "python")
     bundle_dotnet(runtime)
-    ckpt = PILOT / "checkpoints" / DEFAULT_CHECKPOINT_FILENAME
-    source = ROOT / ckpt
-    if not source.exists():
-        source = model(OFFICIAL_CHECKPOINT_URL, DEFAULT_CHECKPOINT_SHA256)
-    target = resources / "backend" / ckpt
-    target.parent.mkdir(exist_ok=True, parents=True)
-    shutil.copy2(verified(source, DEFAULT_CHECKPOINT_SHA256), target)
     if WINDOWS:
         for folder, (url, digest) in OCR.items():
             unpack_ocr(model("https://paddleocr.bj.bcebos.com/" + url, digest), runtime / "ocr" / folder)

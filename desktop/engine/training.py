@@ -80,6 +80,7 @@ def api_training_status(*, include_logs: bool = True) -> dict[str, Any]:
         "training": svc.training_status(include_logs=include_logs),
         "models": svc.list_models(),
         "active_inference_model": svc.active_inference_model(),
+        "official_bundle": svc.official_bundle_status(),
     }
 
 
@@ -229,7 +230,32 @@ def api_models_list() -> dict[str, Any]:
         "ok": True,
         "models": svc.list_models(),
         "active_inference_model": svc.active_inference_model(),
+        "official_bundle": svc.official_bundle_status(),
     }
+
+
+def api_models_official_status() -> dict[str, Any]:
+    return get_training_svc().official_bundle_status()
+
+
+def api_models_official_download(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
+    body = body or {}
+    mirror = str(body.get("mirror") or "tuna")
+    auto_activate = bool(body.get("auto_activate", False)) and state.CTRL.advisor is None
+
+    def _invalidate_cache() -> None:
+        state.LIVE_SERVICES_CACHE["pilot_ts"] = 0.0
+        state.LIVE_SERVICES_CACHE["ts"] = 0.0
+
+    return get_training_svc().start_official_bundle_download(
+        mirror=mirror,
+        auto_activate=auto_activate,
+        on_activated=_invalidate_cache,
+    )
+
+
+def api_models_official_cancel() -> dict[str, Any]:
+    return get_training_svc().cancel_official_bundle_download()
 
 
 def api_models_rename(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:

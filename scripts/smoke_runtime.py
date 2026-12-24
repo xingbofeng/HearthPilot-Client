@@ -27,8 +27,11 @@ def smoke():
     assert rpc_server.dispatch_request("POST", "/api/env/install")[1] == 409
     overview, status = rpc_server.dispatch_request("GET", "/api/training/overview")
     assert status == 200, overview.get("error")
+    assert overview.get("official_bundle", {}).get("supported") is True, overview.get("official_bundle")
     training = overview["environment"]
-    assert training["online_ready"] and training["offline_ready"], training["missing_labels"]
+    core_ready = {c["key"]: c["ready"] for c in training["components"]}
+    for key in ("pytorch", "dotnet", "simulator"):
+        assert core_ready.get(key), f"{key} not ready: {training['components']}"
     assert not torch.version.cuda, "The default package must not depend on CUDA"
     if sys.platform == "win32":
         import win32gui
@@ -44,7 +47,9 @@ def smoke():
         import Quartz
         import ApplicationServices
     probe = env_bootstrap.probe_environment()
-    assert probe["pilot_ready"], probe["components"]
+    probe_by_key = {c["key"]: c["ready"] for c in probe["components"]}
+    for key in ("op_python", "pilot_python", "dotnet", "experiment_dll"):
+        assert probe_by_key.get(key), probe["components"]
     paths = resolve_hearthpilot_paths()
     dotnet = paths["dotnet_bin"]
     assert Path(dotnet).resolve().is_relative_to(runtime)
@@ -53,11 +58,12 @@ def smoke():
                    timeout=90, check=True)
     with HearthstoneSimEnv(auto_build=False) as sim:
         assert sim.list_builtin_decks()
-    client = HearthPilotPlanner.start_client(paths, "cpu")
-    try:
-        assert client.ready_info["status"] == "ready"
-    finally:
-        client.stop()
+    if paths.get("checkpoint") and Path(paths["checkpoint"]).is_file():
+        client = HearthPilotPlanner.start_client(paths, "cpu")
+        try:
+            assert client.ready_info["status"] == "ready"
+        finally:
+            client.stop()
     print(f"Bundled runtime OK: Python {sys.version.split()[0]}, torch {torch.__version__}, cv2 {cv2.__version__}")
 
 

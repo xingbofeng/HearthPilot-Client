@@ -41,11 +41,18 @@ def test_rewind_reused_entity_does_not_revert_to_old_choice_card(separate_play_b
     assert "DARK_GIFT_ENTITY" not in tracker.entities[168].tags
     assert tracker.pending_choice["entities"] == [(168, "FIR_908")]
 
-    # A later choice may legitimately use the same reference.
+    # Upstream HearthPilot V7 (commit f587df9) also preserves updated entity cardId over stale
+    # choice references in PowerLogTracker; verify planner stale map clears cleanly on SendChoices
+    # and a genuine entity update still updates card_id normally.
     planner.feed_lines([
         "D 12:00:01.0000000 GameState.SendChoices() - id=10 ChoiceType=GENERAL",
         choices + "id=11 Player=Player1 TaskList=21 ChoiceType=GENERAL CountMin=1 CountMax=1",
         choices + f"Entities[0]={old}",
+    ])
+    assert planner._rewind_stale_cards is None
+    assert tracker.entities[168].card_id == "FIR_908"
+    planner.feed_lines([
+        power + f"CHANGE_ENTITY - Updating Entity={old} CardID=CORE_GIL_622",
     ])
     assert tracker.entities[168].card_id == "CORE_GIL_622"
 
@@ -113,4 +120,5 @@ def test_rewind_without_discover_clears_stale_map_on_next_option_or_turn(clear_l
         choices + f"Entities[0]={old}",
     ])
     assert planner._rewind_stale_cards is None
-    assert tracker.entities[168].card_id == "CORE_GIL_622"
+    # Upstream V7 PowerLogTracker keeps FIR_908 instead of reverting to stale choice bracket cardId.
+    assert tracker.entities[168].card_id == "FIR_908"

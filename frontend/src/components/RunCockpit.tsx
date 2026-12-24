@@ -53,6 +53,7 @@ import { AccountLogModal, AccountLogTrigger } from './AccountLogSettings';
 import { ArenaCockpitPanel, prefetchArenaStatus } from './ArenaCockpitPanel';
 import { HearthPilotEngineModal } from './HearthPilotEngineModal';
 import { ExternalStrategyModal } from './ExternalStrategyModal';
+import { OfficialWeightsCard } from './OfficialWeightsCard';
 import { parseLatestStrategy, type matchView } from '../matchView';
 import {
   HS_CLASSES,
@@ -61,6 +62,7 @@ import {
   type LiveServiceItem,
   type LogEntry,
   type ManagedModelItem,
+  type OfficialBundleStatus,
   type RegionsPreviewResponse,
   type SampleMatchSummary,
   type SampleStorageStats,
@@ -264,6 +266,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [modelListLoading, setModelListLoading] = useState(false);
   const [availableModels, setAvailableModels] = useState<ManagedModelItem[]>([]);
+  const [officialBundle, setOfficialBundle] = useState<OfficialBundleStatus | null>(null);
   const [pickedModelId, setPickedModelId] = useState<string>('');
   const [switchingModelBusy, setSwitchingModelBusy] = useState<'apply' | 'revert' | null>(null);
   const [engineModalOpen, setEngineModalOpen] = useState(false);
@@ -624,6 +627,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       const res = await api.listModels();
       if (res.ok) {
         setAvailableModels(res.models || []);
+        if (res.official_bundle) setOfficialBundle(res.official_bundle);
         const activeId =
           res.active_inference_model?.id ||
           status?.active_inference_model?.id ||
@@ -2798,6 +2802,24 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                 </Space>
               ),
             }))}
+          />
+          <OfficialWeightsCard
+            bundle={officialBundle}
+            compact
+            disabled={advising}
+            onStatusChange={setOfficialBundle}
+            onUpdated={async () => {
+              const res = await api.listModels();
+              if (res.ok) {
+                setAvailableModels(res.models || []);
+                if (res.official_bundle) setOfficialBundle(res.official_bundle);
+                if (res.active_inference_model?.id) {
+                  setPickedModelId(res.active_inference_model.id);
+                }
+              }
+              await onRefreshStatus();
+              await onRefreshPilot?.();
+            }}
           />
         </div>
       </Modal>

@@ -523,7 +523,10 @@ function ensureSeededRuntimeWorkspace(seedDir) {
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/portable_model.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/portable_advisor_bridge.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/training_service.py',
+        'packages/hpc-sim-pilot/src/hpc_sim_pilot/advisor_bridge.py',
+        'packages/hpc-sim-pilot/src/hpc_sim_pilot/official_bundle.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/training_worker.py',
+        'packages/hpc-sim-pilot/vendor/HearthPilot/exp/v62/v7_baseline.json',
       ]
         .map((rel) => {
           const p = path.join(seedDir, rel);
@@ -541,17 +544,13 @@ function ensureSeededRuntimeWorkspace(seedDir) {
   const existingMeta = readJsonSafe(markerPath);
   const seedHasFrontend = fs.existsSync(path.join(seedDir, 'frontend', 'dist', 'index.html'));
   const targetHasFrontend = fs.existsSync(path.join(targetDir, 'frontend', 'dist', 'index.html'));
-  const checkpoints = path.join(seedPilotRel, 'checkpoints');
-  const hasSeedModel = !app.isPackaged || (
-    fs.existsSync(path.join(seedDir, checkpoints)) &&
-    fs.readdirSync(path.join(seedDir, checkpoints)).some(
-      (name) => name.endsWith('.pt') && fs.existsSync(path.join(targetDir, checkpoints, name))
-    )
+  const hasSeedEngine = !app.isPackaged || (
+    fs.existsSync(path.join(targetDir, seedPilotRel, 'exp', 'autostone_advisor_bridge.py'))
   );
   if (
     existingMeta &&
     existingMeta.seedStamp === seedStat &&
-    hasSeedModel &&
+    hasSeedEngine &&
     isValidProjectRoot(targetDir) &&
     (!seedHasFrontend || targetHasFrontend)
   ) {

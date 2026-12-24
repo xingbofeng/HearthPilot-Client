@@ -5,7 +5,7 @@ Covers BOTH the Operation Layer AND the full `HearthPilot/` Strategy/Simulation 
 2. Operation Layer (`pyproject.toml`) + HearthPilot Python dependencies (`HearthPilot/requirements.txt`: PyTorch, NumPy, etc.)
 3. HearthPilot `.NET 10 SDK >= 10.0.402` (required by `HearthPilot/fasterstone/global.json`)
 4. HearthPilot `FasterStone` C# simulator NuGet restore + `Experiment.dll` Release build + `advisor-live-smoke` verification
-5. HearthPilot neural checkpoint (`hearthpilot-r12a-eotv3-mild-18k.pt`) auto-download + strict SHA-256 verification
+5. HearthPilot official champion model bundle auto-download + strict SHA-256 verification
 6. Hearthstone `log.config` & `client.config` (`FileSizeLimit.Int=-1`) auto-provisioning
 
 Supports selectable package mirrors:
@@ -36,9 +36,8 @@ IS_MAC = sys.platform == "darwin"
 
 MIN_DOTNET_SDK_VERSION = (10, 0, 402)
 
-DEFAULT_CHECKPOINT_RELEASE_TAG = "V6"
-DEFAULT_CHECKPOINT_FILENAME = "hearthpilot-r12a-eotv3-mild-18k.pt"
-DEFAULT_CHECKPOINT_SHA256 = "8409979e1b591e2bf92ecdcc135c8001a41d40419eb18275805179e3caa4022a"
+DEFAULT_CHECKPOINT_RELEASE_TAG = "V7"
+DEFAULT_CHECKPOINT_FILENAME = "hearthpilot-v7-s8-checkpoints.zip"
 OFFICIAL_CHECKPOINT_URL = (
     f"https://github.com/AmazingAmbudance/HearthPilot/releases/download/"
     f"{DEFAULT_CHECKPOINT_RELEASE_TAG}/{DEFAULT_CHECKPOINT_FILENAME}"
@@ -596,12 +595,25 @@ def probe_environment(project_root: Optional[Path] = None) -> dict[str, Any]:
 
     ckpt_dir = pilot_dir / "checkpoints"
     ckpts = sorted(ckpt_dir.glob("*.pt")) if ckpt_dir.is_dir() else []
-    ckpt_ok = len(ckpts) > 0
-    ckpt_detail = (
-        f"已就绪：{ckpts[0].name} ({round(ckpts[0].stat().st_size / (1024 * 1024), 1)} MB)"
-        if ckpt_ok
-        else f"未下载（一键配置将自动下载 {DEFAULT_CHECKPOINT_FILENAME} 并校验 SHA-256）"
-    )
+    bundle_info = None
+    try:
+        from hpc_sim_pilot.official_bundle import inspect_official_bundle
+
+        bundle_info = inspect_official_bundle(root, pilot_dir, verify_sha256=False)
+    except Exception:
+        bundle_info = None
+    if bundle_info and bundle_info.get("ready"):
+        ckpt_ok = True
+        ckpt_detail = (
+            f"已就绪：官方冠军集成（{bundle_info['model_count']}/{bundle_info['expected_count']} 份权重 · "
+            f"{bundle_info['size_mb']:.1f} MB）"
+        )
+    elif ckpts:
+        ckpt_ok = True
+        ckpt_detail = f"已就绪：{ckpts[0].name} ({round(ckpts[0].stat().st_size / (1024 * 1024), 1)} MB)"
+    else:
+        ckpt_ok = False
+        ckpt_detail = "未下载（可在客户端「模型管理 / 切换模型」或一键配置中按需下载官方冠军权重包并校验 SHA-256）"
 
     components = [
         {
@@ -1233,74 +1245,29 @@ def _download_checkpoint_if_missing(
     mirror_cfg: dict[str, Any],
     emit: Callable[[str], None],
 ) -> Path:
-    ckpt_dir = _pilot_root(project_root) / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    existing = sorted(ckpt_dir.glob("*.pt"))
-    target_ckpt = ckpt_dir / DEFAULT_CHECKPOINT_FILENAME
+    pilot_dir = _pilot_root(project_root)
+    from hpc_sim_pilot.official_bundle import (
+        download_and_install_official_bundle,
+        inspect_official_bundle,
+    )
 
-    if target_ckpt.is_file():
-        digest = _compute_sha256(target_ckpt)
-        if digest.lower() == DEFAULT_CHECKPOINT_SHA256.lower():
-            emit(f"[5/6] HearthPilot 模型权重已就绪且 SHA-256 校验通过：{target_ckpt.name}")
-            return target_ckpt
-        emit(f"[5/6] 检测到本地 {target_ckpt.name} SHA-256 不匹配，准备重新下载…")
-    elif existing:
-        emit(f"[5/6] 已检测到自定义 HearthPilot 模型权重：{existing[0].name}")
-        return existing[0]
+    existing = inspect_official_bundle(project_root, pilot_dir, verify_sha256=True)
+    if existing.get("ready"):
+        emit(
+            f"[5/6] 官方 HearthPilot 冠军集成权重已就绪且 SHA-256 校验通过"
+            f"（{existing['model_count']} 份权重 · {existing['size_mb']:.1f} MB）"
+        )
+        return Path(existing["base_checkpoint_path"])
 
-    emit(f"[5/6] 正在下载 HearthPilot 官方策略估值模型权重 {DEFAULT_CHECKPOINT_FILENAME} (约 52 MB)…")
-    tmp_path = ckpt_dir / f".{DEFAULT_CHECKPOINT_FILENAME}.downloading"
-
-    last_err = ""
-    for url in mirror_cfg["checkpoint_urls"]:
-        try:
-            emit(f"  尝试下载源：{url}")
-            req = urllib.request.Request(url, headers={"User-Agent": "HearthPilot-Client-Bootstrap/1.4"})
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                total = int(resp.headers.get("Content-Length") or 0)
-                downloaded = 0
-                next_report_pct = 10
-                hasher = hashlib.sha256()
-                with tmp_path.open("wb") as out_f:
-                    while True:
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        out_f.write(chunk)
-                        hasher.update(chunk)
-                        downloaded += len(chunk)
-                        if total > 0:
-                            pct = int(downloaded * 100 / total)
-                            if pct >= next_report_pct:
-                                emit(
-                                    f"  下载进度：{pct}% ({round(downloaded / (1024 * 1024), 1)} / "
-                                    f"{round(total / (1024 * 1024), 1)} MB)"
-                                )
-                                next_report_pct = ((pct // 10) + 1) * 10
-                digest = hasher.hexdigest()
-                if digest.lower() != DEFAULT_CHECKPOINT_SHA256.lower():
-                    raise RuntimeError(
-                        f"下载文件 SHA-256 校验失败（期望 {DEFAULT_CHECKPOINT_SHA256[:12]}…，实际 {digest[:12]}…）"
-                    )
-                tmp_path.replace(target_ckpt)
-                sums_file = ckpt_dir / "SHA256SUMS.txt"
-                if not sums_file.is_file():
-                    sums_file.write_text(
-                        f"{DEFAULT_CHECKPOINT_SHA256}  {DEFAULT_CHECKPOINT_FILENAME}\n",
-                        encoding="utf-8",
-                    )
-                emit(f"[5/6] 模型权重下载完成并通过 SHA-256 完整性校验：{target_ckpt.name}")
-                return target_ckpt
-        except Exception as exc:
-            last_err = str(exc)
-            emit(f"  当前下载源未成功：{last_err}")
-            try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except Exception:
-                pass
-
-    raise RuntimeError(f"自动下载 HearthPilot 模型权重失败：{last_err}")
+    emit("[5/6] 正在下载官方 HearthPilot 冠军集成权重包（约 576 MB）…")
+    info = download_and_install_official_bundle(
+        project_root,
+        pilot_dir,
+        mirror=str(mirror_cfg.get("key") or "tuna"),
+        urls_override=list(mirror_cfg.get("checkpoint_urls") or []) or None,
+        emit=emit,
+    )
+    return Path(info["base_checkpoint_path"])
 
 
 def _provision_hearthstone_log_config(

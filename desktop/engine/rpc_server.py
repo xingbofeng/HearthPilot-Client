@@ -164,6 +164,8 @@ def dispatch_request(
                 return training.api_evaluation_report(_q_first(q, "id"))
             if path == "/api/models":
                 return training.api_models_list(), 200
+            if path == "/api/models/official/status":
+                return training.api_models_official_status(), 200
             if path == "/api/samples":
                 return samples.api_samples_list(q)
             if path == "/api/samples/stats":
@@ -292,6 +294,10 @@ def dispatch_request(
                 return training.api_models_activate(payload)
             if path == "/api/models/revert_official":
                 return training.api_models_revert_official(payload)
+            if path == "/api/models/official/download":
+                return training.api_models_official_download(payload)
+            if path == "/api/models/official/cancel":
+                return training.api_models_official_cancel(), 200
             if path == "/api/models/reveal":
                 return training.api_models_reveal(payload), 200
             if path == "/api/models/import":

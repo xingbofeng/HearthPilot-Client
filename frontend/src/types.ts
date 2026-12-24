@@ -788,6 +788,43 @@ export interface EvaluationJobStatus {
   batch?: EvaluationBatchStatus | null;
 }
 
+export interface OfficialBundleProgress {
+  phase: 'preparing' | 'downloading' | 'extracting' | 'verifying' | 'activating' | 'done' | string;
+  downloaded_bytes: number | null;
+  total_bytes: number | null;
+  percent: number | null;
+  speed_mb_s?: number | null;
+}
+
+export interface OfficialBundleStatus {
+  ok: boolean;
+  supported: boolean;
+  installed: boolean;
+  ready: boolean;
+  verified?: boolean;
+  is_active: boolean;
+  model_id: string;
+  display_name: string;
+  work_root: string;
+  checkpoints_dir: string;
+  tokenizer_path: string;
+  base_checkpoint_path: string;
+  missing_files: string[];
+  corrupt_files: string[];
+  model_count: number;
+  expected_count: number;
+  total_bytes: number;
+  size_mb: number;
+  archive_size_mb: number;
+  version_label: string;
+  running: boolean;
+  succeeded: boolean;
+  error?: string | null;
+  logs: string[];
+  progress?: OfficialBundleProgress | null;
+  finished_at?: number | null;
+}
+
 export interface ManagedModelItem {
   id: string;
   display_name: string;
@@ -796,6 +833,7 @@ export interface ManagedModelItem {
   recommended: boolean;
   is_active_inference: boolean;
   is_portable?: boolean;
+  is_official_ensemble?: boolean;
   trainable?: boolean;
   custom_layers?: string[];
   checkpoint_path: string;
@@ -926,6 +964,7 @@ export interface TrainingOverviewResponse {
   jobs?: TrainingJobSummary[];
   eval_jobs?: EvaluationJobSummary[];
   active_inference_model: ManagedModelItem | null;
+  official_bundle?: OfficialBundleStatus;
   training: TrainingJobStatus;
   evaluation: EvaluationJobStatus;
   default_plan: TrainingPlanRecommendation;

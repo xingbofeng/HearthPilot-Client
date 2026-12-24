@@ -141,7 +141,7 @@ def test_package_rejects_modified_model(tmp_path):
     file = tmp_path / "model.pt"
     file.write_bytes(b"wrong weights")
     with pytest.raises(ValueError, match="SHA-256"):
-        verified(file, bootstrap.DEFAULT_CHECKPOINT_SHA256)
+        verified(file, "0" * 64)
 
 
 def test_ocr_only_extracts_expected_regular_files(tmp_path):

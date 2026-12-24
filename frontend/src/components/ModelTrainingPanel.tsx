@@ -61,6 +61,7 @@ import { useListPagination } from './ListPagination';
 import { EvaluationReportDetails, TrainingLearningCurvePanel } from './EvaluationInsights';
 import { EvaluationJobsListView, TrainingJobsListView } from './TrainingTaskLists';
 import { SampleLibraryPanel } from './SampleLibraryPanel';
+import { OfficialWeightsCard } from './OfficialWeightsCard';
 import type {
   BuiltinDeckItem,
   DecodedDeckDetail,
@@ -68,6 +69,7 @@ import type {
   EvaluationJobStatus,
   EvaluationJobSummary,
   ManagedModelItem,
+  OfficialBundleStatus,
   PairedEvaluationReport,
   SampleTrainingHandoff,
   TrainingEnvironmentOverview,
@@ -189,6 +191,7 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
   const hw = envOverview?.hardware;
   const [builtinDecks, setBuiltinDecks] = useState<BuiltinDeckItem[]>([]);
   const [models, setModels] = useState<ManagedModelItem[]>([]);
+  const [officialBundle, setOfficialBundle] = useState<OfficialBundleStatus | null>(null);
   const { rows: pageModels, pagination: modelPagination, showIndex: showModelIndex } = useListPagination(models);
   const [trainingJobs, setTrainingJobs] = useState<TrainingJobSummary[]>([]);
   const [evalJobs, setEvalJobs] = useState<EvaluationJobSummary[]>([]);
@@ -355,6 +358,7 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
     setBuiltinDecks(ov.builtin_decks || []);
     const nextModels = ov.models || [];
     setModels(nextModels);
+    if (ov.official_bundle) setOfficialBundle(ov.official_bundle);
     const canApplyOverviewJobs =
       seqAtStart === undefined || jobsFetchSeqRef.current <= seqAtStart;
     if (canApplyOverviewJobs) {
@@ -389,10 +393,20 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
       nextModels.find((m) => m.recommended) ||
       nextModels.find((m) => m.source === 'official') ||
       nextModels[0];
+    const trainableModels = nextModels.filter((m) => m.trainable !== false && !m.is_official_ensemble);
+    const recommendedTrainable =
+      trainableModels.find((m) => m.recommended) ||
+      trainableModels.find((m) => m.source === 'official') ||
+      trainableModels[0];
+    const evalEligibleModels = nextModels.filter((m) => !m.is_official_ensemble);
+    const recommendedEval =
+      evalEligibleModels.find((m) => m.recommended) ||
+      evalEligibleModels.find((m) => m.source === 'official') ||
+      evalEligibleModels[0];
 
     setStartModelId((prev) => {
-      if (prev && nextModels.some((m) => m.id === prev)) return prev;
-      return recommended?.id || '';
+      if (prev && trainableModels.some((m) => m.id === prev)) return prev;
+      return recommendedTrainable?.id || '';
     });
 
     setSelectedManagedId((prev) => {
@@ -403,15 +417,15 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
 
     setBeforeModelId((prev) => {
       if (ov.evaluation.status === 'running') return ov.evaluation.before_model_id;
-      if (prev && (nextModels.some((m) => m.id === prev) || prev.includes(':round:'))) return prev;
-      return recommended?.id || '';
+      if (prev && (evalEligibleModels.some((m) => m.id === prev) || prev.includes(':round:'))) return prev;
+      return recommendedEval?.id || '';
     });
 
     setAfterModelId((prev) => {
       if (ov.evaluation.status === 'running') return ov.evaluation.after_model_id;
-      if (prev && (nextModels.some((m) => m.id === prev) || prev.includes(':round:'))) return prev;
-      const nonOfficial = nextModels.find((m) => m.source !== 'official');
-      return nonOfficial?.id || nextModels[1]?.id || recommended?.id || '';
+      if (prev && (evalEligibleModels.some((m) => m.id === prev) || prev.includes(':round:'))) return prev;
+      const nonOfficial = evalEligibleModels.find((m) => m.source !== 'official');
+      return nonOfficial?.id || evalEligibleModels[1]?.id || recommendedEval?.id || '';
     });
     if (ov.evaluation.status === 'running') {
       setEvalGamesPerModel(ov.evaluation.games_per_model);
@@ -1228,9 +1242,10 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
   }, [subTab, curveRunId, curveRoundCount, evaluationResultId, evaluationBatchCompleted]);
 
   const evaluationModels = useMemo(() => {
-    if (!curve || !selectedCurveModel) return models;
+    const eligible = models.filter((m) => !m.is_official_ensemble);
+    if (!curve || !selectedCurveModel) return eligible;
     return [
-      ...models,
+      ...eligible,
       ...curve.rounds.flatMap(row => row.model_id && row.model_id !== curve.run_model_id
         ? [{
             ...selectedCurveModel,
@@ -1426,8 +1441,10 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
         return;
       }
       const remaining = res.models;
-      const baseline = remaining.find(model => model.recommended) || remaining[0];
+      const trainableRemaining = remaining.filter((m) => m.trainable !== false && !m.is_official_ensemble);
+      const baseline = trainableRemaining.find(model => model.recommended) || trainableRemaining[0] || remaining[0];
       setModels(remaining);
+      if (res.official_bundle) setOfficialBundle(res.official_bundle);
       if (res.training) setTraining(res.training);
       setSelectedManagedId(id => belongsToDeleted(id) ? remaining[0]?.id || '' : id);
       setStartModelId(id => belongsToDeleted(id) ? baseline?.id || '' : id);
@@ -1456,6 +1473,7 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
         return;
       }
       if (res.models) setModels(res.models);
+      if (res.official_bundle) setOfficialBundle(res.official_bundle);
       const deckSuffix = res.synced_deck_name ? `（已同步联动套牌「${res.synced_deck_name}」）` : '';
       message.success(`已设为当前推理模型：${res.active_model?.display_name || ''}${deckSuffix}`);
       await onRefreshStatus();
@@ -1476,6 +1494,7 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
         return;
       }
       if (res.models) setModels(res.models);
+      if (res.official_bundle) setOfficialBundle(res.official_bundle);
       message.success(`已切回官方推荐权重：${res.active_model?.display_name || ''}`);
       await onRefreshStatus();
       await onRefreshPilot();
@@ -1912,10 +1931,19 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                       options={[
                         ...models.map((m) => ({
                           value: m.id,
+                          disabled: m.trainable === false || Boolean(m.is_official_ensemble),
                           label: (
                             <Space size={6}>
                               <span style={{ fontWeight: 600 }}>{m.display_name}</span>
-                              {m.recommended && (
+                              {(m.trainable === false || m.is_official_ensemble) ? (
+                                <Tag
+                                  bordered={false}
+                                  color="default"
+                                  style={{ margin: 0, fontSize: 10.5, lineHeight: '16px' }}
+                                >
+                                  仅推理
+                                </Tag>
+                              ) : m.recommended ? (
                                 <Tag
                                   bordered={false}
                                   color="processing"
@@ -1923,7 +1951,7 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                                 >
                                   推荐
                                 </Tag>
-                              )}
+                              ) : null}
                             </Space>
                           ),
                         })),
@@ -3493,6 +3521,23 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
 
       {/* ==================== SUB-TAB 3: 模型管理 ==================== */}
       {subTab === 'models' && (
+        <div>
+          <OfficialWeightsCard
+            bundle={officialBundle}
+            onStatusChange={setOfficialBundle}
+            onUpdated={async () => {
+              const res = await api.listModels();
+              if (res.ok) {
+                setModels(res.models || []);
+                if (res.official_bundle) setOfficialBundle(res.official_bundle);
+              }
+              await onRefreshStatus();
+              await onRefreshPilot();
+            }}
+            onActivateOfficial={async () => {
+              await handleActivateInferenceModel('official:ensemble');
+            }}
+          />
         <Row gutter={[16, 16]}>
           {/* Left: Selectable Model Repository List */}
           <Col xs={24} lg={10}>
@@ -3540,7 +3585,9 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                               },
                             ]
                           : []),
-                        { key: 'rename', label: '重命名', icon: <PencilSimple size={15} /> },
+                        ...(!item.is_official_ensemble
+                          ? [{ key: 'rename', label: '重命名', icon: <PencilSimple size={15} /> }]
+                          : []),
                         { key: 'reveal', label: '在文件夹中显示', icon: <FolderOpen size={15} /> },
                         { type: 'divider' },
                         {
@@ -3703,13 +3750,15 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                         </Space>
                       </div>
 
-                      <Button
-                        size="small"
-                        icon={<PencilSimple size={13} />}
-                        onClick={() => openRenameModal(selectedManagedModel)}
-                      >
-                        修改名称
-                      </Button>
+                      {!selectedManagedModel.is_official_ensemble && (
+                        <Button
+                          size="small"
+                          icon={<PencilSimple size={13} />}
+                          onClick={() => openRenameModal(selectedManagedModel)}
+                        >
+                          修改名称
+                        </Button>
+                      )}
                     </div>
 
                     <div className="hs-plan-card" style={{ marginTop: 14 }}>
@@ -3787,6 +3836,8 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                                 (selectedManagedModel.planned_rounds || 0) > selectedManagedModel.rounds
                                 ? `已完成 ${selectedManagedModel.rounds} / ${selectedManagedModel.planned_rounds} 轮 · 累计 ${selectedManagedModel.total_games} 局`
                                 : `完成 ${selectedManagedModel.rounds} 轮 · 累计 ${selectedManagedModel.total_games} 局`
+                              : selectedManagedModel.is_official_ensemble
+                                ? '官方冠军异构 8 模型集成（文本 Transformer + AutoStoneNet）'
                               : selectedManagedModel.is_portable
                                 ? `便携推理包（免源码自包含${selectedManagedModel.custom_layers?.length ? ` · 含自定义层 ${selectedManagedModel.custom_layers.join(', ')}` : ''}）`
                                 : '预训练基座 / 单文件导入'}
@@ -3943,7 +3994,13 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                         </Tooltip>
                       )}
 
-                      {selectedManagedModel.is_portable ? (
+                      {selectedManagedModel.is_official_ensemble ? (
+                        <Tooltip title="官方冠军集成为冻结的多模型异构集成，用于实盘与只读推理；本地自博弈微调请以单权重 .pt 为起点">
+                          <Button icon={<Play size={13} />} disabled>
+                            作为起始权重继续训练
+                          </Button>
+                        </Tooltip>
+                      ) : selectedManagedModel.is_portable ? (
                         <Tooltip title="便携推理包（.zip）仅支持推理与配对评测，不支持作为续训起点">
                           <Button icon={<Play size={13} />} disabled>
                             作为起始权重继续训练
@@ -3958,12 +4015,14 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                         </Button>
                       )}
 
-                      <Button
-                        icon={<DownloadSimple size={14} />}
-                        onClick={() => void handleExportModel(selectedManagedModel.id, 'weight')}
-                      >
-                        {selectedManagedModel.is_portable ? '导出便携包 (.zip)' : '导出权重 (.pt)'}
-                      </Button>
+                      {!selectedManagedModel.is_official_ensemble && (
+                        <Button
+                          icon={<DownloadSimple size={14} />}
+                          onClick={() => void handleExportModel(selectedManagedModel.id, 'weight')}
+                        >
+                          {selectedManagedModel.is_portable ? '导出便携包 (.zip)' : '导出权重 (.pt)'}
+                        </Button>
+                      )}
 
                       {selectedManagedModel.has_run_backup && (
                         <Tooltip title="打包导出权重、自定义卡组池、训练配置、日志与评测报告，方便跨设备迁移与完整恢复">
@@ -3984,6 +4043,7 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
             </div>
           </Col>
         </Row>
+        </div>
       )}
 
       {/* ==================== SUB-TAB 4: 样本与错题库 ==================== */}

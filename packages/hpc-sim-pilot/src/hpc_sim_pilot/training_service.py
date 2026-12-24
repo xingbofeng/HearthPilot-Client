@@ -68,6 +68,17 @@ from ._training_metadata import (
     RESUME_STATE_FILENAME,
     _atomic_write_json,
 )
+from .official_bundle import (
+    OFFICIAL_ARCHIVE_SIZE_BYTES,
+    OFFICIAL_BUNDLE_DISPLAY_NAME,
+    OFFICIAL_BUNDLE_MODEL_ID,
+    OFFICIAL_BUNDLE_SENTINEL,
+    OFFICIAL_BUNDLE_SOURCE_LABEL,
+    download_and_install_official_bundle,
+    inspect_official_bundle,
+    is_official_bundle_spec,
+    remove_official_bundle,
+)
 
 OFFICIAL_RECOMMENDED_FILENAME = "hearthpilot-r12a-eotv3-mild-18k.pt"
 ALLOWED_GAMES_PER_ROUND = (2, 4, 8, 16, 24, 32)
@@ -374,6 +385,16 @@ class HearthPilotTrainingService:
         self._cuda_logs: list[str] = []
         self._cuda_progress: dict[str, str | int | None] | None = None
         self._cuda_finished_at: Optional[float] = None
+
+        # Official champion bundle on-demand download background task state
+        self._bundle_lock = threading.RLock()
+        self._bundle_running: bool = False
+        self._bundle_ok: bool = False
+        self._bundle_error: Optional[str] = None
+        self._bundle_logs: list[str] = []
+        self._bundle_progress: Optional[dict[str, Any]] = None
+        self._bundle_cancel_event: Optional[threading.Event] = None
+        self._bundle_finished_at: Optional[float] = None
 
         # Active training job runtime state
         self._train_proc: Optional[subprocess.Popen] = None
@@ -722,6 +743,160 @@ class HearthPilotTrainingService:
         threading.Thread(target=_worker, name="hs-cuda-upgrade", daemon=True).start()
         return {"ok": True, "status": self.cuda_upgrade_status()}, 200
 
+    # ------------------------------------------------------------------ Official Ensemble Weights
+    def official_bundle_status(self) -> dict[str, Any]:
+        paths = resolve_hearthpilot_paths()
+        info = inspect_official_bundle(
+            self._project_root,
+            Path(paths["pilot_root"]),
+            verify_sha256=False,
+        )
+        with self._bundle_lock:
+            return {
+                "ok": True,
+                **info,
+                "model_id": OFFICIAL_BUNDLE_MODEL_ID,
+                "display_name": OFFICIAL_BUNDLE_DISPLAY_NAME,
+                "is_active": paths.get("model_mode") == "ensemble" and bool(info["ready"]),
+                "running": self._bundle_running,
+                "succeeded": self._bundle_ok,
+                "error": self._bundle_error,
+                "logs": list(self._bundle_logs),
+                "progress": dict(self._bundle_progress) if self._bundle_progress else None,
+                "finished_at": self._bundle_finished_at,
+            }
+
+    def start_official_bundle_download(
+        self,
+        *,
+        mirror: str = "tuna",
+        auto_activate: bool = False,
+        urls_override: Optional[list[str]] = None,
+        on_activated: Optional[Callable[[], None]] = None,
+    ) -> tuple[dict[str, Any], int]:
+        paths = resolve_hearthpilot_paths()
+        pilot_root = Path(paths["pilot_root"])
+        pre = inspect_official_bundle(self._project_root, pilot_root, verify_sha256=False)
+        if not pre["supported"]:
+            return {
+                "ok": False,
+                "error": "当前启用的 HearthPilot 引擎不支持官方冠军集成权重，请先切回内置官方引擎。",
+            }, 400
+
+        with self._bundle_lock:
+            if self._bundle_running:
+                return {"ok": False, "error": "官方权重正在下载中，请稍候。"}, 409
+            cancel_ev = threading.Event()
+            self._bundle_running = True
+            self._bundle_ok = False
+            self._bundle_error = None
+            self._bundle_logs = [f"准备下载{OFFICIAL_BUNDLE_DISPLAY_NAME}（约 {pre['archive_size_mb']} MB）…"]
+            self._bundle_progress = {
+                "phase": "preparing",
+                "downloaded_bytes": 0,
+                "total_bytes": OFFICIAL_ARCHIVE_SIZE_BYTES,
+                "percent": 0,
+                "speed_mb_s": None,
+            }
+            self._bundle_cancel_event = cancel_ev
+            self._bundle_finished_at = None
+
+        def _append_log(msg: str) -> None:
+            clean = str(msg or "").strip()
+            if not clean:
+                return
+            with self._bundle_lock:
+                self._bundle_logs.append(clean)
+                if len(self._bundle_logs) > 120:
+                    self._bundle_logs = self._bundle_logs[-120:]
+            self._emit_app_log("SYS", f"[官方权重] {clean}")
+
+        def _on_progress(
+            phase: str,
+            downloaded: Optional[int],
+            total: Optional[int],
+            speed_bps: Optional[float],
+        ) -> None:
+            pct: Optional[int] = None
+            if phase == "downloading" and downloaded is not None and total and total > 0:
+                pct = max(0, min(92, int(round((downloaded / total) * 92))))
+            elif phase == "extracting":
+                pct = 95
+            elif phase == "verifying":
+                pct = 98
+            elif phase == "preparing":
+                pct = 0
+            with self._bundle_lock:
+                self._bundle_progress = {
+                    "phase": phase,
+                    "downloaded_bytes": downloaded,
+                    "total_bytes": total,
+                    "percent": pct,
+                    "speed_mb_s": round(speed_bps / (1024 * 1024), 2) if speed_bps is not None else None,
+                }
+
+        def _worker() -> None:
+            try:
+                download_and_install_official_bundle(
+                    self._project_root,
+                    pilot_root,
+                    mirror=mirror,
+                    urls_override=urls_override,
+                    cancel_event=cancel_ev,
+                    emit=_append_log,
+                    progress=_on_progress,
+                )
+                if auto_activate and not cancel_ev.is_set():
+                    try:
+                        with self._bundle_lock:
+                            self._bundle_progress = {
+                                "phase": "activating",
+                                "downloaded_bytes": None,
+                                "total_bytes": None,
+                                "percent": 99,
+                                "speed_mb_s": None,
+                            }
+                        _append_log(f"正在加载并启用{OFFICIAL_BUNDLE_DISPLAY_NAME}…")
+                        self.activate_inference_model(OFFICIAL_BUNDLE_MODEL_ID)
+                        if on_activated is not None:
+                            try:
+                                on_activated()
+                            except Exception:
+                                pass
+                    except Exception as act_exc:
+                        _append_log(f"权重已下载并校验完成，但自动切换被跳过：{act_exc}（可稍后在模型列表中一键切换）")
+                with self._bundle_lock:
+                    self._bundle_ok = True
+                    self._bundle_progress = {
+                        "phase": "done",
+                        "downloaded_bytes": None,
+                        "total_bytes": None,
+                        "percent": 100,
+                        "speed_mb_s": None,
+                    }
+            except Exception as exc:
+                err_msg = str(exc)
+                with self._bundle_lock:
+                    self._bundle_ok = False
+                    self._bundle_error = err_msg
+                    self._bundle_logs.append(f"下载未完成：{err_msg}")
+                self._emit_app_log("WARN", f"[官方权重] {err_msg}")
+            finally:
+                with self._bundle_lock:
+                    self._bundle_running = False
+                    self._bundle_cancel_event = None
+                    self._bundle_finished_at = time.time()
+
+        threading.Thread(target=_worker, name="hs-official-bundle-download", daemon=True).start()
+        return {"ok": True, "status": self.official_bundle_status()}, 200
+
+    def cancel_official_bundle_download(self) -> dict[str, Any]:
+        with self._bundle_lock:
+            if self._bundle_cancel_event is not None:
+                self._bundle_cancel_event.set()
+                self._bundle_logs.append("正在取消官方模型权重下载…")
+        return {"ok": True, "status": self.official_bundle_status()}
+
     def environment_overview(self) -> dict[str, Any]:
         hw = self.hardware_info()
         paths = resolve_hearthpilot_paths()
@@ -947,6 +1122,7 @@ class HearthPilotTrainingService:
         with self._lock:
             models_map = self._sync_discovered_models_locked()
             paths = resolve_hearthpilot_paths()
+            is_ensemble_active = paths.get("model_mode") == "ensemble" and bool(paths.get("official_bundle_ready"))
             active_ckpt = (
                 Path(paths["checkpoint"]).resolve()
                 if paths.get("checkpoint") and Path(paths["checkpoint"]).exists()
@@ -976,7 +1152,7 @@ class HearthPilotTrainingService:
                         size_bytes = stat.st_size
                 except OSError:
                     continue
-                is_active = active_ckpt is not None and ckpt_path == active_ckpt
+                is_active = (not is_ensemble_active) and (active_ckpt is not None and ckpt_path == active_ckpt)
                 run_dir_str = str(rec.get("run_dir") or "").strip()
                 has_run_backup = bool(run_dir_str and Path(run_dir_str).is_dir())
                 resume_info = self._inspect_run_resume(Path(run_dir_str)) if has_run_backup else None
@@ -991,6 +1167,7 @@ class HearthPilotTrainingService:
                     "recommended": bool(rec.get("recommended")),
                     "is_active_inference": is_active,
                     "is_portable": is_portable,
+                    "is_official_ensemble": False,
                     "trainable": not is_portable,
                     "custom_layers": list(rec.get("custom_layers") or ()),
                     "checkpoint_path": str(ckpt_path),
@@ -1014,10 +1191,50 @@ class HearthPilotTrainingService:
                     "eval_report": eval_rep if isinstance(eval_rep, dict) else None,
                 })
 
-            def _sort_key(m: dict[str, Any]) -> tuple[int, int, float]:
+            bundle_info = inspect_official_bundle(self._project_root, active_pilot_root, verify_sha256=False)
+            if bundle_info["supported"] and bundle_info["ready"] and bundle_info.get("base_checkpoint_path"):
+                base_p = Path(bundle_info["base_checkpoint_path"]).resolve()
+                try:
+                    bundle_mtime = float(base_p.stat().st_mtime)
+                except OSError:
+                    bundle_mtime = time.time()
+                items.append({
+                    "id": OFFICIAL_BUNDLE_MODEL_ID,
+                    "display_name": OFFICIAL_BUNDLE_DISPLAY_NAME,
+                    "source": "official",
+                    "source_label": OFFICIAL_BUNDLE_SOURCE_LABEL,
+                    "recommended": True,
+                    "is_active_inference": is_ensemble_active,
+                    "is_portable": False,
+                    "is_official_ensemble": True,
+                    "trainable": False,
+                    "custom_layers": [],
+                    "checkpoint_path": str(base_p),
+                    "pilot_root": "",
+                    "location_display": self._display_path(Path(bundle_info["checkpoints_dir"])),
+                    "filename": OFFICIAL_BUNDLE_SENTINEL,
+                    "size_bytes": int(bundle_info["total_bytes"]),
+                    "size_mb": float(bundle_info["size_mb"]),
+                    "created_at": bundle_mtime,
+                    "primary_deck_label": "内置 52 套标准卡组 · 8 模型异构集成",
+                    "opponent_label": "官方冻结冠军集成",
+                    "rounds": 0,
+                    "planned_rounds": 0,
+                    "total_games": 0,
+                    "start_model_id": "",
+                    "has_run_backup": False,
+                    "run_id": "",
+                    "can_resume": False,
+                    "resume_status": "",
+                    "has_saved_eval": False,
+                    "eval_report": None,
+                })
+
+            def _sort_key(m: dict[str, Any]) -> tuple[int, int, int, float]:
                 is_off = 0 if m["source"] == "official" else 1
+                is_ens = 0 if m.get("is_official_ensemble") else 1
                 is_rec = 0 if m.get("recommended") else 1
-                return (is_off, is_rec, -float(m["created_at"]))
+                return (is_off, is_ens, is_rec, -float(m["created_at"]))
 
             items.sort(key=_sort_key)
             return items
@@ -1187,6 +1404,8 @@ class HearthPilotTrainingService:
         return next((m for m in self.list_models() if m["is_active_inference"]), None)
 
     def rename_model(self, model_id: str, new_name: str) -> dict[str, Any]:
+        if str(model_id or "").strip() == OFFICIAL_BUNDLE_MODEL_ID:
+            raise ValueError("官方集成模型为官方托管条目，不支持重命名。")
         trimmed = str(new_name or "").strip()
         if not trimmed:
             raise ValueError("模型名称不能为空。")
@@ -1331,6 +1550,59 @@ class HearthPilotTrainingService:
         target = self.get_model(model_id)
         if target is None:
             raise ValueError("未找到要切换的推理模型。")
+        is_ensemble = bool(target.get("is_official_ensemble")) or target["id"] == OFFICIAL_BUNDLE_MODEL_ID
+        if is_ensemble:
+            cur_pilot_root = Path(resolve_hearthpilot_paths()["pilot_root"])
+            bundle_check = inspect_official_bundle(self._project_root, cur_pilot_root, verify_sha256=True)
+            if not bundle_check["ready"]:
+                bad = ", ".join(bundle_check.get("missing_files", []) + bundle_check.get("corrupt_files", []))
+                raise ValueError(f"官方集成权重不完整或 SHA-256 校验失败：{bad or '请重新下载'}")
+            cfg_value = OFFICIAL_BUNDLE_SENTINEL
+            pinned = os.environ.get("HEARTHPILOT_CHECKPOINT", "").strip()
+            if pinned and not is_official_bundle_spec(pinned):
+                raise ValueError("当前推理模型由 HEARTHPILOT_CHECKPOINT 指定，请清除该环境变量后重启客户端。")
+
+            saved_cfg = None
+
+            def save_bundle_selection() -> None:
+                nonlocal saved_cfg
+                saved_cfg = config.save_hearthpilot_settings({"checkpoint": cfg_value})
+
+            with self._model_switch_lock:
+                FSM_action = sys.modules.get("hpc_operator.actuator.fsm_action")
+                engine = getattr(FSM_action, "_decision_engine", None) if FSM_action is not None else None
+                reloaded = None
+                if engine is not None:
+                    reloaded = engine.reload_checkpoint(OFFICIAL_BUNDLE_SENTINEL, on_ready=save_bundle_selection)
+                else:
+                    cur_paths = resolve_hearthpilot_paths()
+                    already_active = (
+                        cur_paths.get("model_mode") == "ensemble"
+                        and bool(cur_paths.get("official_bundle_ready"))
+                    )
+                    if not already_active:
+                        bundle_paths = resolve_hearthpilot_paths(checkpoint=OFFICIAL_BUNDLE_SENTINEL)
+                        if bundle_paths.get("model_mode") != "ensemble":
+                            raise ValueError("当前引擎无法解析官方集成权重，请检查安装目录。")
+                        candidate = HearthPilotPlanner.start_client(bundle_paths)
+                        candidate.stop()
+                    save_bundle_selection()
+
+                self._emit_app_log(
+                    "SYS",
+                    f"[模型管理] 已切换推理模型为「{target['display_name']}」({target['location_display']})",
+                )
+                return {
+                    "ok": True,
+                    "active_model": self.get_model(OFFICIAL_BUNDLE_MODEL_ID) or target,
+                    "config": saved_cfg,
+                    "reloaded": reloaded,
+                    "models": self.list_models(),
+                    "official_bundle": self.official_bundle_status(),
+                    "synced_strategy": None,
+                    "synced_deck_name": None,
+                }
+
         ckpt_path = Path(target["checkpoint_path"]).resolve()
         if not ckpt_path.is_file():
             raise ValueError(f"权重文件不存在：{ckpt_path}")
@@ -1369,10 +1641,14 @@ class HearthPilotTrainingService:
                     if cur_paths.get("checkpoint") and Path(cur_paths["checkpoint"]).is_file()
                     else None
                 )
-                already_active = bool(target.get("is_active_inference")) and cur_ckpt == ckpt_path
+                already_active = (
+                    cur_paths.get("model_mode") != "ensemble"
+                    and bool(target.get("is_active_inference"))
+                    and cur_ckpt == ckpt_path
+                )
                 if not already_active:
                     # Verify the same bridge and device used for inference even while the cockpit is idle.
-                    paths = {**cur_paths, "checkpoint": ckpt_path}
+                    paths = {**cur_paths, "checkpoint": ckpt_path, "model_mode": "checkpoint"}
                     candidate = HearthPilotPlanner.start_client(paths)
                     candidate.stop()
                 save_checkpoint_selection()
@@ -1406,11 +1682,32 @@ class HearthPilotTrainingService:
                 "config": saved_cfg,
                 "reloaded": reloaded,
                 "models": self.list_models(),
+                "official_bundle": self.official_bundle_status(),
                 "synced_strategy": synced_strategy,
                 "synced_deck_name": synced_deck_name,
             }
 
     def delete_model(self, model_id: str) -> dict[str, Any]:
+        if str(model_id or "").strip() == OFFICIAL_BUNDLE_MODEL_ID:
+            with self._bundle_lock:
+                if self._bundle_running:
+                    raise RuntimeError("官方权重正在下载中，请先取消下载。")
+            with self._model_switch_lock, self._lock:
+                paths = resolve_hearthpilot_paths()
+                if paths.get("model_mode") == "ensemble" and paths.get("official_bundle_ready"):
+                    raise RuntimeError("官方集成模型正在用于推理，请先切换到其他权重后再删除。")
+                removed = remove_official_bundle(self._project_root)
+                if not removed:
+                    raise ValueError("本地托管目录未发现已下载的官方权重文件。")
+            self._emit_app_log("SYS", f"[模型管理] 已清理本地官方集成权重（{OFFICIAL_BUNDLE_DISPLAY_NAME}）")
+            return {
+                "ok": True,
+                "models": self.list_models(),
+                "training": self.training_status(),
+                "official_bundle": self.official_bundle_status(),
+                "warning": None,
+            }
+
         if not self._job_start_lock.acquire(blocking=False):
             raise RuntimeError("有任务正在启动，请稍候再删除模型。")
         try:
@@ -1505,18 +1802,24 @@ class HearthPilotTrainingService:
 
     def revert_to_official_model(self) -> dict[str, Any]:
         models = self.list_models()
-        official = next(
-            (m for m in models if m["source"] == "official" and m["filename"] == OFFICIAL_RECOMMENDED_FILENAME),
-            None,
-        ) or next((m for m in models if m["source"] == "official"), None)
+        official = (
+            next((m for m in models if m.get("is_official_ensemble")), None)
+            or next(
+                (m for m in models if m["source"] == "official" and m["filename"] == OFFICIAL_RECOMMENDED_FILENAME),
+                None,
+            )
+            or next((m for m in models if m["source"] == "official"), None)
+        )
         if official is None:
-            raise ValueError("未检测到本地官方 HearthPilot 权重，请先通过运行环境准备向导下载。")
+            raise ValueError("未检测到本地官方 HearthPilot 权重，请先点击「一键下载并启用」获取官方权重包。")
         return self.activate_inference_model(official["id"])
 
     def export_weight_file(self, model_id: str) -> tuple[Path, str]:
         model = self.get_model(model_id)
         if model is None:
             raise ValueError("未找到要导出的模型。")
+        if model.get("is_official_ensemble"):
+            raise ValueError("官方集成权重为 8 份冻结权重包，可随时在界面按需下载，不支持导出为单文件权重。")
         pt_path = Path(model["checkpoint_path"]).resolve()
         if not pt_path.is_file():
             raise ValueError("模型权重文件不存在。")
@@ -2246,9 +2549,16 @@ class HearthPilotTrainingService:
             raise ValueError("所选起始权重已不存在，请重新选择。")
         if start_model is None:
             models = self.list_models()
-            start_model = next((m for m in models if m.get("recommended")), models[0] if models else None)
+            start_model = next(
+                (m for m in models if m.get("recommended") and m.get("trainable", True)),
+                next((m for m in models if m.get("trainable", True)), None),
+            )
         if start_model is None:
             raise ValueError("未找到可用的起始模型权重。")
+        if start_model.get("is_official_ensemble"):
+            raise ValueError(
+                "官方冠军集成为冻结的多模型异构集成，用于实盘与只读推理；本地自博弈微调请选择单权重 .pt 模型。"
+            )
         if start_model.get("is_portable") or is_portable_model_path(start_model.get("checkpoint_path")):
             raise ValueError(
                 "所选模型为便携推理包（.zip），仅支持实盘评测与模型推理，不支持作为续训起点；如需续训请使用原版 .pt 权重或切换到其自定义引擎目录。"
@@ -3064,6 +3374,10 @@ class HearthPilotTrainingService:
         after_m = self._evaluation_model(after_id)
         if before_m is None or after_m is None:
             raise ValueError("所选模型不存在或已被移除。")
+        if before_m.get("is_official_ensemble") or after_m.get("is_official_ensemble"):
+            raise ValueError(
+                "离线双模型成对评测用于对比单权重 AutoStoneNet（.pt / .pt2）；官方冠军集成请直接用于实盘与只读推理。"
+            )
         if Path(before_m["checkpoint_path"]).resolve() == Path(after_m["checkpoint_path"]).resolve():
             raise ValueError("请选择两份不同的模型进行评测。")
 
@@ -3905,6 +4219,7 @@ class HearthPilotTrainingService:
             "jobs": self.list_training_jobs(),
             "eval_jobs": self.list_evaluation_jobs(),
             "active_inference_model": active_model,
+            "official_bundle": self.official_bundle_status(),
             "training": self.training_status(),
             "evaluation": self.evaluation_status(),
             "default_plan": self.recommend_plan(budget_minutes=30, mode="online"),
