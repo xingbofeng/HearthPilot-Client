@@ -48,7 +48,7 @@ def smoke():
         import ApplicationServices
     probe = env_bootstrap.probe_environment()
     probe_by_key = {c["key"]: c["ready"] for c in probe["components"]}
-    for key in ("op_python", "pilot_python", "dotnet", "experiment_dll"):
+    for key in ("op_python", "pilot_python", "dotnet", "simulator"):
         assert probe_by_key.get(key), probe["components"]
     paths = resolve_hearthpilot_paths()
     dotnet = paths["dotnet_bin"]

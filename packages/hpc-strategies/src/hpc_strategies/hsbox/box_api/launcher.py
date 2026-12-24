@@ -188,7 +188,7 @@ def box_runtime_status(*, port: int = DEFAULT_PORT, exe: str = "") -> dict:
     """轻量查询炉石盒子运行状态、窗口是否无响应、CDP 端口连通性与可执行文件路径。"""
     exe_path = find_box_executable(exe)
     pids: set[int] = set()
-    if exe_path and os.name == "nt":
+    if exe_path:
         pids = {p.pid for p in BoxProcesses(exe_path).main()}
     else:
         pids = {
@@ -198,7 +198,7 @@ def box_runtime_status(*, port: int = DEFAULT_PORT, exe: str = "") -> dict:
         }
     running = bool(pids)
     hung = False
-    if running and os.name == "nt":
+    if running:
         try:
             hung = window_state(pids) == "hung"
         except Exception:
@@ -240,7 +240,7 @@ def launch_box_for_mode(
         alive = port_alive or _port_alive
         if port is not None and not force_restart and alive(port):
             is_hung_now = False
-            if restart_if_running and running_processes is None and exe_path and os.name == "nt":
+            if restart_if_running and running_processes is None and exe_path:
                 try:
                     live_pids = {p.pid for p in BoxProcesses(exe_path).main()}
                     is_hung_now = bool(live_pids) and window_state(live_pids) == "hung"
