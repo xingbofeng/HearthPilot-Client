@@ -418,6 +418,18 @@ html:not([data-overlay]) #root {
   transform: translateY(-1px);
 }
 
+.hs-mode-cta.is-draft-only {
+  background: var(--hs-accent-soft);
+  color: var(--hs-accent);
+  border-color: color-mix(in srgb, var(--hs-accent) 28%, transparent);
+}
+
+.hs-mode-cta.is-draft-only:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--hs-accent) 16%, transparent);
+  border-color: var(--hs-accent);
+  transform: translateY(-1px);
+}
+
 .hs-mode-cta.is-hint {
   background: var(--hs-emerald-soft);
   color: var(--hs-emerald);
@@ -437,6 +449,31 @@ html:not([data-overlay]) #root {
   box-shadow: 0 8px 20px -8px rgba(5, 150, 105, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
+.hs-arena-action-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hs-box-preflight-status {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--hs-card-elevated);
+  border: 1px solid var(--hs-shell-ring);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hs-box-preflight-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--hs-text-secondary);
+}
+
 .hs-mode-icon {
   width: 36px;
   height: 36px;
@@ -451,6 +488,11 @@ html:not([data-overlay]) #root {
 .hs-mode-cta.is-hint.is-active .hs-mode-icon {
   background: rgba(255, 255, 255, 0.18);
   color: #ffffff;
+}
+
+.hs-mode-cta.is-draft-only .hs-mode-icon {
+  background: color-mix(in srgb, var(--hs-accent) 15%, transparent);
+  color: var(--hs-accent);
 }
 
 .hs-mode-cta.is-hint:not(.is-active) .hs-mode-icon {
@@ -1862,6 +1904,42 @@ html:not([data-overlay]) #root {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.hs-env-status-pill {
+  max-width: none;
+  padding: 0 11px;
+  gap: 8px;
+}
+
+.hs-env-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--hs-text-primary);
+  white-space: nowrap;
+}
+
+.hs-env-chip.is-off {
+  color: var(--hs-text-muted);
+  font-weight: 500;
+}
+
+.hs-env-chip.is-warn {
+  color: var(--hs-warning);
+}
+
+.hs-env-chip.is-error {
+  color: var(--hs-danger);
+}
+
+.hs-env-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--hs-shell-ring);
+  flex-shrink: 0;
 }
 
 .hs-deck-body {

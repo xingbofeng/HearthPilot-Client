@@ -92,6 +92,6 @@ jobs:
           node-version: "22"
       - run: pnpm --dir frontend install --frozen-lockfile
       - run: pnpm --dir desktop install --frozen-lockfile
-      - run: node --experimental-strip-types --test frontend/tests/matchOverlay.test.mjs frontend/tests/arenaOverlay.test.mjs frontend/tests/windowsBootstrap.test.mjs frontend/tests/hearthstoneArt.test.mjs frontend/tests/rpcBridge.test.mjs frontend/tests/renderGuard.test.mjs frontend/tests/bundledRuntime.test.mjs frontend/tests/sampleLibrary.test.mjs frontend/tests/userAgreement.test.mjs
+      - run: node --experimental-strip-types --test frontend/tests/matchOverlay.test.mjs frontend/tests/arenaOverlay.test.mjs frontend/tests/arenaLaunch.test.mjs frontend/tests/devMode.test.mjs frontend/tests/windowsBootstrap.test.mjs frontend/tests/hearthstoneArt.test.mjs frontend/tests/rpcBridge.test.mjs frontend/tests/renderGuard.test.mjs frontend/tests/bundledRuntime.test.mjs frontend/tests/sampleLibrary.test.mjs frontend/tests/userAgreement.test.mjs
       - name: Build WebUI and run the bundled engine including PaddleOCR
         run: pnpm --dir desktop run pack:win

@@ -374,15 +374,26 @@ export const api = {
   setBoxDom: (enabled: boolean) =>
     requestJson<ApiResult>('/api/box_dom', { method: 'POST', body: JSON.stringify({ enabled }) }),
 
-  launchBox: (mode: 'dom' | 'ocr', restartIfRunning = true) =>
+  launchBox: (mode: 'dom' | 'ocr', restartIfRunning = true, forceRestart = false) =>
     requestJson<ApiResult>(
       '/api/box/launch',
-      { method: 'POST', body: JSON.stringify({ mode, restart_if_running: restartIfRunning }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          mode,
+          restart_if_running: restartIfRunning,
+          force_restart: forceRestart,
+        }),
+      },
       // 旧端口恢复、旧进程退出和新实例启动依次最多等待 6、6、25 秒。
       45000
     ),
 
   quitBox: () => requestJson<ApiResult>('/api/box/quit', { method: 'POST' }),
+
+  launchBattlenet: () => requestJson<ApiResult>('/api/battlenet/launch', { method: 'POST' }, 15000),
+
+  launchHearthstone: () => requestJson<ApiResult>('/api/hearthstone/launch', { method: 'POST' }, 15000),
 
   alignHearthstoneWindow: (width = 1920, height = 1080) =>
     requestJson<ApiResult>('/api/hs_window/align', { method: 'POST', body: JSON.stringify({ width, height }) }),

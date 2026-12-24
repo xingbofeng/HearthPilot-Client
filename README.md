@@ -93,9 +93,21 @@ make submodule-init
 # 2. 准备 Python 依赖、编译 FasterStone 离线模拟器并获取官方基线权重
 uv run --no-project --python 3.12 scripts/env_bootstrap.py --mirror official
 
-# 3. 安装前端与桌面端依赖，构建界面并启动 Electron 桌面研究工作台
+# 3. 安装前端与桌面端依赖
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir desktop install --frozen-lockfile
+
+# 4a. 本地热更新开发模式（推荐，无需每次重新打包）
+#     - 前端：Vite HMR（http://127.0.0.1:5173），保存 TSX/CSS 约 0.1s 热更新
+#     - 后端：直读仓库 Python 源码并监听 .py 变更，空闲时约 1s 热重载引擎（运行中暂缓，亦可按 Ctrl+Alt+R 或在托盘菜单手动重载）
+#     - 若未安装 desktop/node_modules，脚本会优先复用本机已安装的 HearthPilot-Client 外壳与内置 Python 运行时
+# Windows（双击或命令行运行；非管理员终端会请求 UAC 提权，预览可传 --no-elevate）：
+.\start.bat
+# macOS：
+./start.sh
+# （跨平台也可直接运行：node scripts/dev-desktop.mjs 或 pnpm --dir desktop run dev）
+
+# 4b. 或构建静态前端并以常规模式启动桌面端
 pnpm --dir desktop run build:web
 pnpm --dir desktop start
 ```
@@ -244,6 +256,10 @@ HearthPilot-Client/
 ## 常用开发与上游同步命令
 
 ```bash
+# 启动本地热更新开发模式（Vite HMR + Python 源码监听热重载，免重新打包）
+.\start.bat                           # Windows（双击或终端运行，支持 --no-elevate）
+./start.sh                            # macOS
+
 # 运行全部 Python 回归测试 + 前端/桌面端单测 + 前端构建检查
 make test
 

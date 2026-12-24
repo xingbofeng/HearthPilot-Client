@@ -185,16 +185,28 @@ def _procs_have_debug_port(procs, port: int):
 
 
 def box_runtime_status(*, port: int = DEFAULT_PORT, exe: str = "") -> dict:
-    """轻量查询炉石盒子运行状态、CDP 端口连通性与可执行文件路径。"""
+    """轻量查询炉石盒子运行状态、窗口是否无响应、CDP 端口连通性与可执行文件路径。"""
     exe_path = find_box_executable(exe)
+    pids: set[int] = set()
     if exe_path and os.name == "nt":
-        running = bool(BoxProcesses(exe_path).main())
+        pids = {p.pid for p in BoxProcesses(exe_path).main()}
     else:
-        running = any((p.info["name"] or "").lower() == PROCESS_NAME.lower()
-                      for p in psutil.process_iter(["name"]))
+        pids = {
+            p.info["pid"]
+            for p in psutil.process_iter(["pid", "name"])
+            if (p.info["name"] or "").lower() == PROCESS_NAME.lower()
+        }
+    running = bool(pids)
+    hung = False
+    if running and os.name == "nt":
+        try:
+            hung = window_state(pids) == "hung"
+        except Exception:
+            hung = False
     cdp_ready = _port_alive(port, timeout=0.25) if running else False
     return {
         "running": running,
+        "hung": hung,
         "cdp_ready": cdp_ready,
         "port": int(port),
         "exe_path": exe_path,
@@ -227,7 +239,15 @@ def launch_box_for_mode(
         port = None if str(mode).strip().lower() == "ocr" else port
         alive = port_alive or _port_alive
         if port is not None and not force_restart and alive(port):
-            return _result(True, "already", f"炉石盒子调试端口 {port} 已就绪，无需重复启动。", exe_path=exe_path)
+            is_hung_now = False
+            if restart_if_running and running_processes is None and exe_path and os.name == "nt":
+                try:
+                    live_pids = {p.pid for p in BoxProcesses(exe_path).main()}
+                    is_hung_now = bool(live_pids) and window_state(live_pids) == "hung"
+                except Exception:
+                    is_hung_now = False
+            if not is_hung_now:
+                return _result(True, "already", f"炉石盒子调试端口 {port} 已就绪，无需重复启动。", exe_path=exe_path)
         if not auto_start:
             return _result(False, "skipped", "未开启自动启动盒子。", exe_path=exe_path)
         if not exe_path:

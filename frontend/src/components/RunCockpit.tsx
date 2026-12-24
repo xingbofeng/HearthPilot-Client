@@ -37,7 +37,6 @@ import {
   MagnifyingGlass,
   Play,
   PlugsConnected,
-  Question,
   Robot,
   ShieldWarning,
   Sparkle,
@@ -55,6 +54,12 @@ import { HearthPilotEngineModal } from './HearthPilotEngineModal';
 import { ExternalStrategyModal } from './ExternalStrategyModal';
 import { OfficialWeightsCard } from './OfficialWeightsCard';
 import { parseLatestStrategy, type matchView } from '../matchView';
+import {
+  buildEnvironmentStatusChips,
+  evaluateLadderBoxPreflight,
+  readGameClientStatus,
+  type LadderDecisionMode,
+} from '../utils/arenaLaunch';
 import {
   HS_CLASSES,
   inferDeckClass,
@@ -199,7 +204,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       }
       await navigator.clipboard.writeText(res.prompt);
       message.success(
-        `已复制脱敏复盘 Prompt（自动清洗 ${res.redaction_hits ?? 0} 处），可直接粘贴给本地 AI 复盘`
+        `已复制脱敏复盘 Prompt（已清洗 ${res.redaction_hits ?? 0} 处），可直接粘贴给本地 AI 复盘`
       );
     } catch (err) {
       message.error(err instanceof Error ? err.message : '复制复盘 Prompt 异常');
@@ -270,6 +275,9 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   const [pickedModelId, setPickedModelId] = useState<string>('');
   const [switchingModelBusy, setSwitchingModelBusy] = useState<'apply' | 'revert' | null>(null);
   const [engineModalOpen, setEngineModalOpen] = useState(false);
+  const [boxModalMode, setBoxModalMode] = useState<LadderDecisionMode | null>(null);
+  const [boxModalSnapshot, setBoxModalSnapshot] = useState<StatusSnapshot | null>(null);
+  const [boxLaunchFailedOnce, setBoxLaunchFailedOnce] = useState<boolean>(false);
   const boxSelected = supportsBox && (decisionMode === 'box_ocr' || decisionMode === 'box_dom');
   const boxOcrSelected = boxSelected && decisionMode === 'box_ocr';
   const boxWindowSize = isWin && boxSelected && connected ? status.hs_window_size : null;
@@ -409,36 +417,6 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
     }
   };
 
-  const handleLaunchBox = async () => {
-    setBusyAction('launch_box');
-    const mode = decisionMode === 'box_dom' ? 'dom' : 'ocr';
-    try {
-      const res = await api.launchBox(mode, true);
-      if (!res.ok) {
-        if (res.need_elevation && window.hsDesktop?.relaunchAsAdmin) {
-          Modal.confirm({
-            title: '需要管理员权限启动炉石盒子',
-            content:
-              res.error ||
-              '网易炉石盒子（HSAng.exe）需要管理员权限启动或重启。是否现在以管理员身份重启 HPC？',
-            okText: '以管理员重启',
-            cancelText: '暂不提权',
-            onOk: () => handleRelaunchAsAdmin(),
-          });
-        } else {
-          message.error(res.error || '启动炉石盒子失败');
-        }
-      } else {
-        message.success(res.message || '炉石盒子已就绪');
-      }
-      await onRefreshStatus();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '启动炉石盒子异常');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handleQuitBox = async () => {
     setBusyAction('quit_box');
     try {
@@ -448,6 +426,40 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       await onRefreshStatus();
     } catch (error) {
       message.error(error instanceof Error ? error.message : '退出炉石盒子失败');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLaunchBattlenet = async () => {
+    setBusyAction('launch_battlenet');
+    try {
+      const res = await api.launchBattlenet();
+      if (!res.ok) {
+        message.error(res.error || '拉起战网客户端失败');
+      } else {
+        message.success(res.message || '已拉起战网客户端');
+      }
+      await onRefreshStatus();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '拉起战网客户端异常');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLaunchHearthstone = async () => {
+    setBusyAction('launch_hs');
+    try {
+      const res = await api.launchHearthstone();
+      if (!res.ok) {
+        message.error(res.error || '拉起《炉石传说》失败');
+      } else {
+        message.success(res.message || '已通过战网拉起《炉石传说》');
+      }
+      await onRefreshStatus();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '拉起《炉石传说》异常');
     } finally {
       setBusyAction(null);
     }
@@ -550,20 +562,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
     }
   };
 
-  const executeStart = async () => {
-    if (startNameHint) {
-      message.warning(startNameHint);
-      openAccountModal();
-      return;
-    }
-    if (!boxSelected && !sdkSelected && !selectedDeck.startsWith('hearthpilot:')) {
-      message.warning('请先从列表中选择一套训练卡组');
-      return;
-    }
-    if (sdkSelected && !selectedSdkKey) {
-      message.warning('请先选择一套开放 SDK / 外部策略');
-      return;
-    }
+  const runLadderStart = async () => {
     setBusyAction('start');
     try {
       const res = await api.start(startStrategy);
@@ -587,6 +586,160 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       }
     } catch (err) {
       message.error(err instanceof Error ? err.message : '启动请求异常');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const executeStart = async () => {
+    if (startNameHint) {
+      message.warning(startNameHint);
+      openAccountModal();
+      return;
+    }
+    if (!boxSelected && !sdkSelected && !selectedDeck.startsWith('hearthpilot:')) {
+      message.warning('请先从列表中选择一套训练卡组');
+      return;
+    }
+    if (sdkSelected && !selectedSdkKey) {
+      message.warning('请先选择一套开放 SDK / 外部策略');
+      return;
+    }
+    const curClients = readGameClientStatus(status);
+    let preflight = evaluateLadderBoxPreflight({
+      decisionMode,
+      isWin,
+      boxStatus: status?.box_status,
+      hsRunning: curClients.hsRunning,
+      bnetRunning: curClients.bnetRunning,
+    });
+    if (!preflight.ready) {
+      let latestSnapshot: StatusSnapshot = status;
+      try {
+        const fresh = await api.getStatus();
+        if (fresh) {
+          latestSnapshot = fresh;
+          const freshClients = readGameClientStatus(fresh);
+          preflight = evaluateLadderBoxPreflight({
+            decisionMode,
+            isWin,
+            boxStatus: fresh.box_status ?? status?.box_status,
+            hsRunning: freshClients.hsRunning,
+            bnetRunning: freshClients.bnetRunning,
+          });
+        }
+      } catch {
+        // Keep current snapshot if live status probe fails
+      }
+      if (!preflight.ready) {
+        setBoxLaunchFailedOnce(false);
+        setBoxModalSnapshot(latestSnapshot);
+        setBoxModalMode(decisionMode);
+        return;
+      }
+    }
+    await runLadderStart();
+  };
+
+  const activeLadderBoxPreflight = useMemo(() => {
+    if (!boxModalMode) return null;
+    const snap = status || boxModalSnapshot;
+    const clients = readGameClientStatus(snap);
+    return evaluateLadderBoxPreflight({
+      decisionMode: boxModalMode,
+      isWin,
+      boxStatus: snap?.box_status ?? boxModalSnapshot?.box_status ?? undefined,
+      hsRunning: clients.hsRunning,
+      bnetRunning: clients.bnetRunning,
+    });
+  }, [boxModalMode, isWin, status, boxModalSnapshot]);
+
+  const handleLadderModalLaunchBoxAndStart = async () => {
+    const targetMode = boxModalMode;
+    const preflight = activeLadderBoxPreflight;
+    if (!targetMode || !preflight) return;
+    const forceRestart = Boolean(preflight.forceRestart || boxLaunchFailedOnce);
+    setBusyAction('modal_launch_box');
+    try {
+      if (preflight.needsHearthstone && !preflight.needsBoxAction) {
+        const hsRes = await api.launchHearthstone();
+        await onRefreshStatus();
+        if (!hsRes.ok) {
+          message.error(hsRes.error || '拉起《炉石传说》失败');
+          return;
+        }
+        setBoxModalMode(null);
+        setBoxLaunchFailedOnce(false);
+        message.success(hsRes.message || '已通过战网拉起《炉石传说》，待游戏进入主界面后再点开始');
+        return;
+      }
+
+      if (preflight.needsHearthstone) {
+        const hsRes = await api.launchHearthstone();
+        if (!hsRes.ok) {
+          message.warning(hsRes.error || '拉起《炉石传说》失败，将继续处理炉石盒子');
+        }
+      }
+
+      const wantDom = preflight.launchMode === 'dom';
+      if (Boolean(status?.box_dom?.enabled) !== wantDom) {
+        await api.setBoxDom(wantDom);
+      }
+      const res = await api.launchBox(preflight.launchMode, true, forceRestart);
+      await onRefreshStatus();
+      if (!res.ok) {
+        if (res.need_elevation && window.hsDesktop?.relaunchAsAdmin) {
+          setBoxModalMode(null);
+          setBoxLaunchFailedOnce(false);
+          Modal.confirm({
+            title: '需要管理员权限启动炉石盒子',
+            content:
+              res.error ||
+              '网易炉石盒子（HSAng.exe）需要管理员权限启动或重启。是否现在以管理员身份重启 HPC？',
+            okText: '以管理员重启',
+            cancelText: '暂不提权',
+            onOk: () => handleRelaunchAsAdmin(),
+          });
+        } else {
+          setBoxLaunchFailedOnce(true);
+          message.error(res.error || '启动炉石盒子失败');
+        }
+        return;
+      }
+      let latestSnapshot: StatusSnapshot = status;
+      let latestBox = (res as { box_status?: StatusSnapshot['box_status'] }).box_status;
+      if (!latestBox?.running || latestBox?.hung || (wantDom && !latestBox?.cdp_ready)) {
+        try {
+          const fresh = await api.getStatus();
+          if (fresh) {
+            latestSnapshot = fresh;
+            latestBox = fresh.box_status ?? latestBox;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      setBoxModalSnapshot(
+        latestBox ? { ...latestSnapshot, box_status: latestBox } : latestSnapshot
+      );
+      if (preflight.needsHearthstone) {
+        setBoxModalMode(null);
+        setBoxLaunchFailedOnce(false);
+        message.success('已拉起炉石盒子并通过战网拉起《炉石传说》，待游戏进入主界面后再点开始');
+        return;
+      }
+      if (latestBox?.running && !latestBox?.hung) {
+        setBoxModalMode(null);
+        setBoxLaunchFailedOnce(false);
+        setBusyAction(null);
+        await runLadderStart();
+        return;
+      }
+      setBoxLaunchFailedOnce(true);
+      message.warning('炉石盒子状态尚未就绪，可点「强杀残留并重试」清理残留进程后重拉。');
+    } catch (err) {
+      setBoxLaunchFailedOnce(true);
+      message.error(err instanceof Error ? err.message : '拉起运行环境异常');
     } finally {
       setBusyAction(null);
     }
@@ -909,7 +1062,20 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
     ? status.liveness.process !== 'stopped'
     : Boolean(isRunning && status?.state && status.state !== 'Leave Hearth Stone');
 
-  // Real-time game & service health check: ONLY collect services that are NOT started!
+  const envStatusChips = useMemo(
+    () =>
+      buildEnvironmentStatusChips({
+        connected,
+        isWin,
+        cockpitMode,
+        decisionMode,
+        status,
+        hsProcessAlive,
+      }),
+    [connected, isWin, cockpitMode, decisionMode, status, hsProcessAlive]
+  );
+
+  // Additional non-env services (excluding Hearthstone / Battle.net / HSBox which are always expanded in the top bar)
   const unstartedServices = useMemo<LiveServiceItem[]>(() => {
     if (!connected) {
       return [
@@ -921,31 +1087,29 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
         },
       ];
     }
+    const expandedKeys = new Set(['hearthstone', 'battlenet', 'hsbox']);
     const list: LiveServiceItem[] = [];
     if (Array.isArray(status.live_services)) {
       for (const svc of status.live_services) {
+        if (expandedKeys.has(svc.key)) continue;
         if ((sdkSelected || boxSelected || cockpitMode === 'arena') && svc.key === 'hearthpilot') continue;
         if (!svc.running) {
           list.push(svc);
         }
       }
-    } else {
-      if (!hsProcessAlive) {
-        list.push({
-          key: 'hearthstone',
-          label: '《炉石传说》客户端',
-          running: false,
-          detail: '《炉石传说》未启动',
-        });
-      }
-      if (!sdkSelected && !boxSelected && cockpitMode !== 'arena' && pilotInfo && !pilotInfo.environment?.ready) {
-        list.push({
-          key: 'hearthpilot',
-          label: 'HearthPilot 推理引擎',
-          running: false,
-          detail: '推理引擎未就绪',
-        });
-      }
+    } else if (
+      !sdkSelected &&
+      !boxSelected &&
+      cockpitMode !== 'arena' &&
+      pilotInfo &&
+      !pilotInfo.environment?.ready
+    ) {
+      list.push({
+        key: 'hearthpilot',
+        label: 'HearthPilot 推理引擎',
+        running: false,
+        detail: '推理引擎未就绪',
+      });
     }
     if (hostPlatform === 'darwin' && status.permissions) {
       if (!status.permissions.accessibility) {
@@ -966,7 +1130,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       }
     }
     return list;
-  }, [connected, status, hsProcessAlive, pilotInfo, hostPlatform, sdkSelected, boxSelected, cockpitMode]);
+  }, [connected, status, pilotInfo, hostPlatform, sdkSelected, boxSelected, cockpitMode]);
 
   const arenaRunning = Boolean(status?.arena?.running || status?.arena?.starting);
   const activeUsesBox = cockpitMode === 'arena' ? arenaUsingBox : boxSelected;
@@ -1012,6 +1176,106 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
         >
           {winNeedsElevation ? '以管理员重启' : '切换管理员权限'}
         </Button>
+      </div>
+    </div>
+  );
+
+  const envStatusPopoverContent = (
+    <div style={{ width: 320, display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <Text strong style={{ fontSize: 12.5 }}>
+        实时环境状态
+      </Text>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {envStatusChips.map((chip) => (
+          <div
+            key={chip.key}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '6px 9px',
+              borderRadius: 8,
+              background: 'var(--hs-card-elevated)',
+              border: '1px solid var(--hs-shell-ring)',
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span
+                  className="hs-deck-pill-dot"
+                  style={{
+                    backgroundColor:
+                      chip.state === 'ok'
+                        ? '#10b981'
+                        : chip.state === 'error'
+                          ? '#ef4444'
+                          : chip.state === 'warn'
+                            ? '#f59e0b'
+                            : '#94a3b8',
+                  }}
+                />
+                <Text strong style={{ fontSize: 12 }}>
+                  {chip.fullLabel}
+                </Text>
+              </div>
+              <Text type="secondary" style={{ fontSize: 11.5, display: 'block', marginTop: 2 }}>
+                {chip.detail}
+              </Text>
+            </div>
+            {chip.key === 'hearthstone' && chip.state === 'off' && (
+              <Button
+                size="small"
+                type="primary"
+                loading={busyAction === 'launch_hs'}
+                disabled={!connected || Boolean(busyAction)}
+                onClick={() => void handleLaunchHearthstone()}
+              >
+                启动炉石
+              </Button>
+            )}
+            {chip.key === 'hearthstone' && isWin && chip.state === 'ok' && (
+              <Button
+                size="small"
+                loading={busyAction === 'align_window'}
+                disabled={!connected || isRunning || arenaRunning || advising || Boolean(busyAction)}
+                onClick={() => void handleAlignWindow()}
+              >
+                对齐 1080p
+              </Button>
+            )}
+            {chip.key === 'battlenet' && chip.state === 'off' && (
+              <Button
+                size="small"
+                type="primary"
+                loading={busyAction === 'launch_battlenet'}
+                disabled={!connected || Boolean(busyAction)}
+                onClick={() => void handleLaunchBattlenet()}
+              >
+                启动战网
+              </Button>
+            )}
+            {chip.key === 'hsbox' && isWin && status?.box_status?.running && (
+              <Popconfirm
+                title="完全退出炉石盒子？"
+                description="会结束炉石盒子并清理残留进程，下次启动评测时将检测引导拉起。"
+                okText="退出盒子"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                onConfirm={handleQuitBox}
+              >
+                <Button
+                  size="small"
+                  danger
+                  loading={busyAction === 'quit_box'}
+                  disabled={!connected || isRunning || arenaRunning || advising || Boolean(busyAction)}
+                >
+                  退出盒子
+                </Button>
+              </Popconfirm>
+            )}
+          </div>
+        ))}
       </div>
     </div>
   );
@@ -1112,6 +1376,42 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
         />
 
         <div className="hs-deck-header-tools">
+          <Popover placement="bottomRight" content={envStatusPopoverContent}>
+            <button type="button" className="hs-deck-pill hs-env-status-pill" aria-label="实时环境状态">
+              {envStatusChips.map((chip, idx) => (
+                <React.Fragment key={chip.key}>
+                  {idx > 0 && <span className="hs-env-sep" />}
+                  <span
+                    className={`hs-env-chip${
+                      chip.state === 'off'
+                        ? ' is-off'
+                        : chip.state === 'error'
+                          ? ' is-error'
+                          : chip.state === 'warn'
+                            ? ' is-warn'
+                            : ''
+                    }`}
+                  >
+                    <span
+                      className="hs-deck-pill-dot"
+                      style={{
+                        backgroundColor:
+                          chip.state === 'ok'
+                            ? '#10b981'
+                            : chip.state === 'error'
+                              ? '#ef4444'
+                              : chip.state === 'warn'
+                                ? '#f59e0b'
+                                : '#94a3b8',
+                      }}
+                    />
+                    <span>{chip.chipLabel}</span>
+                  </span>
+                </React.Fragment>
+              ))}
+            </button>
+          </Popover>
+
           {unstartedServices.length > 0 && (
             <Popover placement="bottomRight" content={servicePopoverContent}>
               <button
@@ -1366,7 +1666,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                   }}
                 >
                   <Eye size={14} weight="duotone" style={{ color: 'var(--hs-emerald)', flexShrink: 0 }} />
-                  <span>只读录制已就绪：对局时左上角展示推理浮窗，零交互自动保存整局盘面供复盘。</span>
+                  <span>只读录制已就绪：对局时左上角展示推理浮窗，零交互保存整局盘面供复盘。</span>
                 </div>
               ) : (
                 <div className="hs-utility-strip">
@@ -1656,119 +1956,26 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                         </Space>
                       </div>
 
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          flexWrap: 'wrap',
-                          gap: 6,
-                        }}
-                      >
-                        <Space size={5} wrap>
-                          <Tag
-                            bordered={false}
-                            color={status?.box_status?.running ? 'success' : 'warning'}
-                            style={{ margin: 0, fontSize: 11 }}
-                          >
-                            {status?.box_status?.running ? '● 炉石盒子已运行' : '● 炉石盒子未启动'}
-                          </Tag>
-                          {decisionMode === 'box_dom' && (
-                            <Tag
-                              bordered={false}
-                              color={status?.box_status?.cdp_ready ? 'success' : 'processing'}
-                              style={{ margin: 0, fontSize: 11 }}
-                            >
-                              {status?.box_status?.cdp_ready ? '● DOM 通道已就绪' : '● DOM 未监听'}
-                            </Tag>
-                          )}
-                        </Space>
-                        <Text type="secondary" style={{ fontSize: 11 }}>
-                          {boxOcrSelected
-                            ? '纯 OCR 识别'
-                            : status.box_dom?.ocr_fallback === false
-                              ? '纯 DOM 直读'
-                              : 'DOM + OCR 回退'}
-                        </Text>
-                      </div>
-
-                      <Space wrap size={6}>
-                        <Button
-                          size="small"
-                          type="primary"
-                          icon={<Play size={12.5} weight="fill" />}
-                          loading={busyAction === 'launch_box'}
-                          disabled={!connected || isRunning || advising || Boolean(busyAction)}
-                          onClick={() => void handleLaunchBox()}
-                        >
-                          启动盒子
-                        </Button>
-                        <Space size={3} align="center">
-                          <Popconfirm
-                            title="完全退出炉石盒子？"
-                            description="会结束炉石盒子并清理属于该安装的残留进程。"
-                            okText="退出盒子"
-                            cancelText="取消"
-                            okButtonProps={{ danger: true }}
-                            onConfirm={handleQuitBox}
-                          >
-                            <Button
-                              size="small"
-                              danger
-                              icon={<Stop size={12.5} />}
-                              loading={busyAction === 'quit_box'}
-                              disabled={!connected || isRunning || advising || Boolean(busyAction)}
-                            >
-                              退出盒子
-                            </Button>
-                          </Popconfirm>
-                          <Tooltip title="如果盒子一直卡死或启动不了，请先点击「退出盒子」清理残留进程，再重新启动。">
-                            <span
-                              role="img"
-                              aria-label="退出盒子说明"
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                color: 'var(--hs-text-muted)',
-                                cursor: 'help',
-                                padding: '0 2px',
-                              }}
-                            >
-                              <Question size={13.5} />
-                            </span>
-                          </Tooltip>
-                        </Space>
-                        {!boxOcrSelected && (
+                      {boxOcrSelected && (
+                        <Space wrap size={6}>
                           <Button
                             size="small"
-                            loading={busyAction === 'align_window'}
-                            disabled={!connected || isRunning || advising || Boolean(busyAction)}
-                            onClick={() => void handleAlignWindow()}
+                            disabled={isRunning || advising || Boolean(busyAction)}
+                            onClick={() => void handleCalibrateBox()}
                           >
-                            对齐 1080p
+                            校准区域
                           </Button>
-                        )}
-                        {boxOcrSelected && (
-                          <>
-                            <Button
-                              size="small"
-                              disabled={isRunning || advising || Boolean(busyAction)}
-                              onClick={() => void handleCalibrateBox()}
-                            >
-                              校准区域
-                            </Button>
-                            <Button
-                              size="small"
-                              icon={<Crosshair size={12.5} />}
-                              loading={regionLoading}
-                              disabled={Boolean(busyAction)}
-                              onClick={() => void handleCheckRegions()}
-                            >
-                              校验区域
-                            </Button>
-                          </>
-                        )}
-                      </Space>
+                          <Button
+                            size="small"
+                            icon={<Crosshair size={12.5} />}
+                            loading={regionLoading}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleCheckRegions()}
+                          >
+                            校验区域
+                          </Button>
+                        </Space>
+                      )}
 
                       {boxWindowMismatch && (
                         <Alert
@@ -1789,12 +1996,6 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                           }
                         />
                       )}
-
-                      <Text type="secondary" style={{ fontSize: 11, lineHeight: 1.45 }}>
-                        {boxOcrSelected
-                          ? '启动盒子后校准推荐区域并校验识别范围；卡死可先点「退出盒子」再重启。'
-                          : '启动盒子后直读出牌推荐；若盒子卡死或启动不了，先点「退出盒子」再重启。'}
-                      </Text>
                     </div>
                   ) : (
                     <fieldset
@@ -2307,7 +2508,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                       </div>
                       {!advising && (
                         <Space size={6} wrap>
-                          <Tooltip title="实盘评测模型决策并自动旁路流式归档每步盘面至「样本与错题库」，供赛后复盘与定向加练。">
+                          <Tooltip title="实盘评测模型决策并旁路流式归档每步盘面至「样本与错题库」，供赛后复盘与定向加练。">
                             <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 11 }}>
                               AI 实测 · 旁路采样复盘
                             </Tag>
@@ -2440,7 +2641,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                     {recentSamples.length === 0 ? (
                       <div className="hs-recent-samples-empty">
                         <FolderOpen size={22} weight="duotone" style={{ opacity: 0.6 }} />
-                        <span>尚无已归档对局轨迹：开启「只读推理与录制」或「实景评测」后，每局结束自动落盘于此。</span>
+                        <span>尚无已归档对局轨迹：开启「只读推理与录制」或「实景评测」后，每局结束同步落盘于此。</span>
                         {onOpenSampleLibrary && (
                           <Button
                             size="small"
@@ -2854,6 +3055,69 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
         }}
         onRefreshStatus={onRefreshStatus}
       />
+
+      <Modal
+        open={Boolean(boxModalMode && activeLadderBoxPreflight)}
+        centered
+        width={456}
+        maskClosable={busyAction !== 'modal_launch_box'}
+        closable={busyAction !== 'modal_launch_box'}
+        onCancel={() => {
+          if (busyAction !== 'modal_launch_box') {
+            setBoxModalMode(null);
+          }
+        }}
+        title={
+          <Space size={8} align="center">
+            <Warning size={18} weight="fill" style={{ color: 'var(--hs-warning)' }} />
+            <span>{activeLadderBoxPreflight?.title || '需要先启动网易炉石盒子'}</span>
+          </Space>
+        }
+        footer={
+          <Space size={8} wrap style={{ justifyContent: 'flex-end', width: '100%' }}>
+            <Button
+              disabled={busyAction === 'modal_launch_box' || busyAction === 'launch_battlenet'}
+              onClick={() => setBoxModalMode(null)}
+            >
+              取消
+            </Button>
+            {activeLadderBoxPreflight?.canLaunchBattlenetOnly && (
+              <Button
+                loading={busyAction === 'launch_battlenet'}
+                disabled={busyAction === 'modal_launch_box'}
+                onClick={() => void handleLaunchBattlenet()}
+              >
+                仅启动战网
+              </Button>
+            )}
+            <Button
+              type="primary"
+              icon={<Play size={13.5} weight="fill" />}
+              loading={busyAction === 'modal_launch_box'}
+              disabled={busyAction === 'launch_battlenet'}
+              onClick={() => void handleLadderModalLaunchBoxAndStart()}
+            >
+              {boxLaunchFailedOnce && activeLadderBoxPreflight?.needsBoxAction
+                ? '强杀残留并重试'
+                : activeLadderBoxPreflight?.primaryActionLabel || '一键启动盒子并开始'}
+            </Button>
+          </Space>
+        }
+      >
+        <div style={{ fontSize: 13, color: 'var(--hs-text-secondary)', lineHeight: 1.6 }}>
+          {activeLadderBoxPreflight?.description}
+        </div>
+        <div className="hs-box-preflight-status">
+          {(activeLadderBoxPreflight?.statusRows || []).map((row) => (
+            <div key={row.label} className="hs-box-preflight-row">
+              <span>{row.label}</span>
+              <Tag bordered={false} color={row.color} style={{ margin: 0, fontSize: 11.5 }}>
+                {row.text}
+              </Tag>
+            </div>
+          ))}
+        </div>
+      </Modal>
     </div>
   );
 };

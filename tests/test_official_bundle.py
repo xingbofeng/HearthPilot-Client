@@ -46,7 +46,7 @@ def _make_fake_pilot_and_zip(tmp_path: Path) -> tuple[Path, Path, dict[str, byte
     files_data = {
         "checkpoints/v7/base/best.pt": b"base-weight-payload-001",
         "checkpoints/v7/value/best.pt": b"value-weight-payload-002",
-        "checkpoints/v7/aux/best.pt": b"aux-weight-payload-003",
+        "checkpoints/v7/extra/best.pt": b"extra-weight-payload-003",
     }
     manifest = {
         "ckpt": "base",
@@ -59,9 +59,9 @@ def _make_fake_pilot_and_zip(tmp_path: Path) -> tuple[Path, Path, dict[str, byte
                 "path": "checkpoints/v7/value/best.pt",
                 "sha256": hashlib.sha256(files_data["checkpoints/v7/value/best.pt"]).hexdigest(),
             },
-            "aux": {
-                "path": "checkpoints/v7/aux/best.pt",
-                "sha256": hashlib.sha256(files_data["checkpoints/v7/aux/best.pt"]).hexdigest(),
+            "extra": {
+                "path": "checkpoints/v7/extra/best.pt",
+                "sha256": hashlib.sha256(files_data["checkpoints/v7/extra/best.pt"]).hexdigest(),
             },
         },
     }

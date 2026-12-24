@@ -92,9 +92,21 @@ make submodule-init
 # 2. Install Python dependencies, build the offline FasterStone simulator, and fetch baseline weights
 uv run --no-project --python 3.12 scripts/env_bootstrap.py --mirror official
 
-# 3. Install frontend & desktop dependencies, build the UI, and start the Electron workbench
+# 3. Install frontend & desktop dependencies
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir desktop install --frozen-lockfile
+
+# 4a. Local hot-reload development mode (recommended — no full rebuild per edit)
+#     - Frontend: Vite HMR (http://127.0.0.1:5173) for instant TSX/CSS updates
+#     - Backend: runs live repo Python source and watches .py files to reload the RPC engine (~1s when idle; deferred while a task is active; manual trigger via Ctrl+Alt+R or tray menu)
+#     - Falls back to an already-installed HearthPilot-Client binary if desktop/node_modules is absent
+# Windows (double-click or run in terminal; requests UAC elevation unless --no-elevate is passed):
+.\start.bat
+# macOS:
+./start.sh
+# (Or cross-platform: node scripts/dev-desktop.mjs / pnpm --dir desktop run dev)
+
+# 4b. Or build static frontend assets and launch normally
 pnpm --dir desktop run build:web
 pnpm --dir desktop start
 ```
@@ -243,6 +255,10 @@ HearthPilot-Client/
 ## Common Developer & Upstream Sync Commands
 
 ```bash
+# Start local hot-reload dev mode (Vite HMR + Python .py watcher reload, no rebuild needed)
+.\start.bat                           # Windows (supports --no-elevate)
+./start.sh                            # macOS
+
 # Run full Python regression suite + frontend/desktop tests + UI build check
 make test
 

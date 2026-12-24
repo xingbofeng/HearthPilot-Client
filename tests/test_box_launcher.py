@@ -250,3 +250,26 @@ def test_ocr_waits_for_visible_window(machine, monkeypatch):
     monkeypatch.setattr(launcher, "window_state", lambda pids: "starting" if machine.clock.now < 5 else "running")
     assert machine.launch("ocr")["ok"]
     assert machine.clock.now == 5
+
+
+def test_box_runtime_status_reports_hung_window(machine, monkeypatch):
+    machine.add(10, EXE)
+    monkeypatch.setattr(launcher, "find_box_executable", lambda _exe="": EXE)
+    monkeypatch.setattr(launcher, "_port_alive", lambda _port, timeout=0.25: True)
+    monkeypatch.setattr(launcher, "window_state", lambda pids: "hung" if 10 in pids else "missing")
+    st = launcher.box_runtime_status(port=9222, exe=EXE)
+    assert st["running"] is True
+    assert st["hung"] is True
+    assert st["cdp_ready"] is True
+
+
+def test_dom_launch_kills_hung_box_even_when_cdp_port_answers(machine, monkeypatch):
+    machine.add(10, EXE)
+    machine.add(11, BROWSER, parent=10, args=CEF_ARGS)
+    monkeypatch.setattr(launcher, "window_state", lambda pids: "hung" if 10 in pids else "running")
+    result = machine.launch("dom", port_alive=lambda _: True, restart_if_running=True)
+    assert result["ok"] is True
+    assert result["action"] == "restarted"
+    assert ("stop", 10) in machine.events
+    assert ("stop", 11) in machine.events
+    assert ("spawn", 9222) in machine.events

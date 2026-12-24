@@ -7,6 +7,7 @@
   "private": true,
   "scripts": {
     "build:web": "pnpm --dir ../frontend run build && node -e \"const fs=require('fs');fs.rmSync('web-dist',{recursive:true,force:true});fs.cpSync('../frontend/dist','web-dist',{recursive:true});\"",
+    "dev": "node ../scripts/dev-desktop.mjs",
     "start": "electron .",
     "pack:mac": "pnpm run build:web && electron-builder --mac dir --arm64",
     "pack:win": "pnpm run build:web && electron-builder --win dir --x64",
@@ -34,6 +35,7 @@
     "files": [
       "main.cjs",
       "bundled-runtime.cjs",
+      "dev-mode.cjs",
       "rpc-bridge.cjs",
       "render-guard.cjs",
       "match-overlay.cjs",

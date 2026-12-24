@@ -1753,8 +1753,8 @@ class HearthPilotTrainingService:
                     else:
                         targets = [checkpoint]
 
-                active = Path(paths["checkpoint"]).resolve()
-                if any(active.is_relative_to(target) for target in targets):
+                active = Path(paths["checkpoint"]).resolve() if paths.get("checkpoint") else None
+                if active is not None and any(active.is_relative_to(target) for target in targets):
                     raise RuntimeError("这份模型正在用于推理，请先切换到另一份权重。")
                 if self._train_proc is not None and model_id in (
                     self._train_state["model_id"], self._train_state["start_model_id"],

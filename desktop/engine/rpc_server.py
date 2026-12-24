@@ -254,6 +254,10 @@ def dispatch_request(
                 return settings.api_launch_box(payload), 200
             if path == "/api/box/quit":
                 return settings.api_quit_box(), 200
+            if path == "/api/battlenet/launch":
+                return settings.api_launch_battlenet(), 200
+            if path == "/api/hearthstone/launch":
+                return settings.api_launch_hearthstone(), 200
             if path == "/api/hs_window/align":
                 return settings.api_align_hs_window(payload), 200
             if path == "/api/selfcheck":

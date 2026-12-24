@@ -17,6 +17,14 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
 const { bundledRuntime, startupView } = require('./bundled-runtime.cjs');
+const {
+  resolveDevServerUrl,
+  resolveDevSourceRoot,
+  isDevPythonWatchEnabled,
+  collectDevForwardArgs,
+  applyDevPythonEnv,
+  createPythonReloader,
+} = require('./dev-mode.cjs');
 const { RpcBridge } = require('./rpc-bridge.cjs');
 const {
   shouldDisableHardwareAcceleration,
@@ -84,11 +92,17 @@ function relaunchElevatedWindows() {
   const passArgs = [];
   if (!app.isPackaged && !portableExe) {
     for (const a of process.argv.slice(1)) {
-      if (a && a !== '--elevated-retry') passArgs.push(a);
+      if (a && a !== '--elevated-retry' && a !== '--no-elevate') passArgs.push(a);
     }
+  } else {
+    passArgs.push(...collectDevForwardArgs(process.env, process.argv));
   }
   passArgs.push('--elevated-retry');
-  const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+  const psQuote = (s) => {
+    const str = String(s);
+    const wrapped = /\s/.test(str) ? `"${str.replace(/"/g, '\\"')}"` : str;
+    return `'${wrapped.replace(/'/g, "''")}'`;
+  };
   const argListExpr = `@(${passArgs.map(psQuote).join(', ')})`;
   const psCmd = `Start-Process -FilePath ${psQuote(targetExe)} -ArgumentList ${argListExpr} -Verb RunAs`;
   try {
@@ -128,6 +142,10 @@ let lastEnvProbeResult = null;
 let forceResetPromise = null;
 let softwareRenderActive = false;
 let gpuFallbackRelaunching = false;
+const DEV_SERVER_URL = resolveDevServerUrl(process.env, process.argv);
+const DEV_SOURCE_ROOT = resolveDevSourceRoot(process.env, process.argv);
+const DEV_WATCH_PY = Boolean(DEV_SOURCE_ROOT && isDevPythonWatchEnabled(process.env, process.argv));
+let pythonDevReloader = null;
 
 function readJsonSafe(filePath) {
   try {
@@ -354,6 +372,11 @@ function resolveBundledReactIndex(projectRoot) {
 
 async function loadCockpitView(projectRoot, hash = '') {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (DEV_SERVER_URL) {
+    const targetUrl = hash ? `${DEV_SERVER_URL}/#${hash}` : DEV_SERVER_URL;
+    await mainWindow.loadURL(targetUrl);
+    return;
+  }
   const indexHtml = resolveBundledReactIndex(projectRoot);
   await mainWindow.loadFile(indexHtml, hash ? { hash } : undefined);
 }
@@ -756,11 +779,14 @@ function buildBackendEnv(projectRoot = '') {
     PYTHONIOENCODING: 'utf-8',
     PYTHONUTF8: '1',
   };
-  return app.isPackaged ? bundledRuntime(process.resourcesPath, projectRoot, env).env : env;
+  const baseEnv = app.isPackaged ? bundledRuntime(process.resourcesPath, projectRoot, env).env : env;
+  return DEV_SOURCE_ROOT ? applyDevPythonEnv(baseEnv, DEV_SOURCE_ROOT) : baseEnv;
 }
 
 function resolvePythonCommand(projectRoot) {
-  const rpcRel = resolveRpcScriptRel(projectRoot);
+  const rpcRel = DEV_SOURCE_ROOT
+    ? path.join(DEV_SOURCE_ROOT, 'desktop', 'engine', 'rpc_server.py')
+    : resolveRpcScriptRel(projectRoot);
   if (app.isPackaged) {
     const { cmd } = bundledRuntime(process.resourcesPath, projectRoot, process.env);
     return { cmd, args: [rpcRel] };
@@ -1041,6 +1067,41 @@ async function stopManagedBackend(keepIntent = false) {
   });
 }
 
+async function isManagedBackendBusy() {
+  if (!rpcBridge.isRunning()) return false;
+  try {
+    const resp = await rpcBridge.request({ method: 'GET', path: '/api/status', timeoutMs: 800 });
+    const st = resp && resp.data;
+    const arenaBusy = Boolean(st && st.arena && (st.arena.running || st.arena.starting));
+    return Boolean(
+      st &&
+        (st.running || st.starting || st.advising || arenaBusy || st.training_running)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function reloadDevPythonBackend() {
+  const root = activeProjectRoot || (await resolveProjectRoot(false));
+  if (!root) return;
+  await stopManagedBackend(false);
+  await ensureBackendRunning(root);
+}
+
+function startDevPythonWatcherIfEnabled() {
+  if (!DEV_SOURCE_ROOT || !DEV_WATCH_PY || pythonDevReloader) return;
+  pythonDevReloader = createPythonReloader({
+    devRoot: DEV_SOURCE_ROOT,
+    isBackendBusy: isManagedBackendBusy,
+    reloadBackend: reloadDevPythonBackend,
+    onLog: (line) => console.log(line),
+  });
+  console.log(
+    `[DEV] Python 热重载监听已开启（${pythonDevReloader.watchDirs.length} 个源码目录，保存 .py 即重载引擎）`
+  );
+}
+
 function getWinTitleBarOverlay(isDark) {
   return {
     color: '#00000000',
@@ -1190,6 +1251,19 @@ function buildAppMenu() {
           },
         },
         { type: 'separator' },
+        ...(DEV_SOURCE_ROOT
+          ? [
+              {
+                label: '重载 Python 引擎 (Dev)',
+                accelerator: 'Ctrl+Alt+R',
+                click: () => {
+                  if (pythonDevReloader) void pythonDevReloader.triggerManualReload();
+                  else void reloadDevPythonBackend();
+                },
+              },
+              { type: 'separator' },
+            ]
+          : []),
         { role: 'reload', label: '刷新界面' },
         { role: 'forceReload', label: '强制刷新界面' },
         { role: 'resetZoom', label: '实际大小' },
@@ -1455,6 +1529,7 @@ async function createMainWindow() {
   await mainWindow.loadFile(path.join(__dirname, 'splash.html'));
   try {
     await ensureBackendRunning(projectRoot);
+    startDevPythonWatcherIfEnabled();
     await loadCockpitView(projectRoot, view);
   } catch (err) {
     showFallbackDiagnostic(
@@ -1938,6 +2013,17 @@ function refreshWindowsTrayMenu() {
     { label: '隐藏到托盘', click: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide(); } },
     { type: 'separator' },
     { label: '急停当前任务', click: () => triggerTrayEmergencyStop() },
+    ...(DEV_SOURCE_ROOT
+      ? [
+          {
+            label: '🔄 重载 Python 引擎 (Dev)',
+            click: () => {
+              if (pythonDevReloader) void pythonDevReloader.triggerManualReload();
+              else void reloadDevPythonBackend();
+            },
+          },
+        ]
+      : []),
     { label: 'AI 实测台', click: () => navigateToMainTab('cockpit') },
     { label: '模型训练中心', click: () => navigateToMainTab('training') },
     { label: '关于 HearthPilot-Client', click: () => navigateToMainTab('about') },
@@ -2057,6 +2143,10 @@ if (startupDecision.action === 'quit-elevating') {
 
   app.on('before-quit', (e) => {
     isQuitting = true;
+    if (pythonDevReloader) {
+      pythonDevReloader.close();
+      pythonDevReloader = null;
+    }
     if (appTray && !appTray.isDestroyed()) {
       try {
         appTray.destroy();

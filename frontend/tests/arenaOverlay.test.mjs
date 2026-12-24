@@ -340,4 +340,43 @@ test('Windows Arena overlay places sidebar outside Hearthstone frame matching la
   );
 });
 
+test('arena reward parcel sweep and post-game dismissal rows never falsely show 未确认 / 重试', () => {
+  const logs = [
+    { level: 'SYS', t: '16:01:15', msg: '[竞技场] 启动选牌与对局实测（模式：普通竞技场）' },
+    { level: 'INFO', t: '16:28:03', msg: '[执行][竞技场] 本轮竞技场结束，点击中央宝箱开启奖励 (960, 540)' },
+    { level: 'INFO', t: '16:28:06', msg: '[执行][竞技场] 点击开启未翻开的奖励包 (960, 315)' },
+    { level: 'INFO', t: '16:28:09', msg: '[执行][竞技场] 点击开启未翻开的奖励包 (640, 710)' },
+    { level: 'INFO', t: '16:28:12', msg: '[执行][竞技场] 点击开启左下奖励包 (640, 710)' },
+    { level: 'INFO', t: '16:28:15', msg: '[执行][竞技场] 本轮竞技场结束，点击「完成/领取」结束领奖 (933, 495)' },
+    { level: 'INFO', t: '16:28:17', msg: '[操作确认][竞技场] 奖励已结算，本轮竞技场已结束' },
+  ];
+  const view = views.overlayView({
+    arena: {
+      ...arena,
+      running: true,
+      stage: 'rewards',
+      advising_only: false,
+      draft_overlay: { phase: 'REWARDS', window, cards: [] },
+    },
+  }, logs);
+  assert.equal(view?.kind, 'arena');
+  assert.ok(view.operations.every((op) => !op.action.startsWith('重试 · ')), `unexpected retry badge: ${JSON.stringify(view.operations)}`);
+  assert.ok(view.operations.every((op) => op.result === '成功'), `expected all confirmed: ${JSON.stringify(view.operations)}`);
+
+  // Real duplicate click on a card pick STILL marks 未确认 + 重试 ·
+  const retryLogs = [
+    { level: 'SYS', t: '16:01:15', msg: '[竞技场] 启动选牌实测（模式：普通竞技场）' },
+    { level: 'INFO', t: '16:02:01', msg: '[执行][竞技场] 点击第 2 号位「火球术」(845, 460)' },
+    { level: 'INFO', t: '16:02:05', msg: '[执行][竞技场] 点击第 2 号位「火球术」(845, 460)' },
+  ];
+  const retryView = views.overlayView({
+    arena: { ...arena, running: true, advising_only: false },
+  }, retryLogs);
+  assert.deepEqual(retryView.operations, [
+    { time: '16:02:01', action: '选择 #2「火球术」', result: '未确认' },
+    { time: '16:02:05', action: '重试 · 选择 #2「火球术」', result: '执行中' },
+  ]);
+});
+
+
 

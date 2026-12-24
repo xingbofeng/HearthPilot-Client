@@ -3,10 +3,8 @@ import {
   Alert,
   App as AntdApp,
   Button,
-  Collapse,
   Input,
   Modal,
-  Popconfirm,
   Segmented,
   Space,
   Switch,
@@ -26,7 +24,6 @@ import {
   Eye,
   MagnifyingGlass,
   Play,
-  Question,
   Robot,
   Sparkle,
   Stack,
@@ -36,6 +33,7 @@ import {
   Ticket,
   Timer,
   Trophy,
+  Warning,
 } from '@phosphor-icons/react';
 import { api, detectHostPlatform, forceStopAutomation } from '../api';
 import {
@@ -47,6 +45,12 @@ import {
   type LogEntry,
   type StatusSnapshot,
 } from '../types';
+import {
+  arenaDraftSourceShortLabel,
+  evaluateArenaBoxPreflight,
+  readGameClientStatus,
+  type ArenaLaunchIntent,
+} from '../utils/arenaLaunch';
 
 const { Text } = Typography;
 
@@ -122,6 +126,9 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
   const [arenaData, setArenaData] = useState<ArenaStatusResponse | null>(() => _cachedArenaStatus);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [boardTab, setBoardTab] = useState<'draft' | 'tiers'>('draft');
+  const [boxModalIntent, setBoxModalIntent] = useState<ArenaLaunchIntent | null>(null);
+  const [boxModalSnapshot, setBoxModalSnapshot] = useState<StatusSnapshot | null>(null);
+  const [boxLaunchFailedOnce, setBoxLaunchFailedOnce] = useState<boolean>(false);
 
   const savedPlayerName = savedPlayerNameProp ?? (status.config?.name?.trim() || '');
   const playerName = playerNameProp ?? savedPlayerName;
@@ -192,34 +199,36 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
     return 'fusion';
   })();
   const canAutoBattle = Boolean(autoBattleEnabled);
-  const effectiveAutoBattle = canAutoBattle ? Boolean(cfg.auto_battle) : false;
 
   const runner = arenaData?.runner || null;
   const pubStats = arenaData?.public_stats || null;
   const isRunning = Boolean(arenaData?.running || arenaData?.starting || status.arena?.running);
   const isAdvising = Boolean(isRunning && (arenaData?.advising_only || runner?.advising_only));
   const isActiveAuto = Boolean(isRunning && !isAdvising);
+  const runningAutoBattle = Boolean(
+    isActiveAuto && (runner?.auto_battle ?? status.arena?.auto_battle ?? false)
+  );
   const stopAfterGame = Boolean(runner?.stop_after_game ?? status.arena?.stop_after_game);
   const ladderBusy = Boolean(status.running || status.starting || status.advising);
   const hsWindowSize = isWin && connected ? status.hs_window_size : null;
   const hsWindowMismatch = Boolean(
     hsWindowSize && (hsWindowSize.width !== 1920 || hsWindowSize.height !== 1080)
   );
-  const usingBoxSource = Boolean(isWin && (effectiveDraftSource === 'hsbox' || effectiveAutoBattle));
+  const usingBoxSource = Boolean(
+    isWin && (effectiveDraftSource === 'hsbox' || runningAutoBattle)
+  );
 
   useEffect(() => {
     onUsingBoxChange?.(usingBoxSource);
   }, [usingBoxSource, onUsingBoxChange]);
 
-  const needsBattleTag = effectiveAutoBattle;
-  const startNameHint =
-    !needsBattleTag
-      ? ''
-      : !playerName.trim()
-        ? '开启「选牌 + 对局实测」需先填写并保存战网昵称'
-        : playerName.trim() !== savedPlayerName
-          ? '请先保存战网昵称'
-          : '';
+  const battleNameHint = !canAutoBattle
+    ? ''
+    : !playerName.trim()
+      ? '使用「选牌 + 对战」前需填写并保存战网昵称'
+      : playerName.trim() !== savedPlayerName
+        ? '请先保存战网昵称'
+        : '';
 
   const handleUpdateConfig = async (patch: Partial<ArenaConfig>) => {
     const optimistic: ArenaConfig = { ...cfg, ...patch };
@@ -291,62 +300,18 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
     }
   };
 
-  const handleLaunchBox = async () => {
-    setBusyAction('launch_box');
-    try {
-      if (status.box_dom?.enabled === false) {
-        await api.setBoxDom(true);
-      }
-      const res = await api.launchBox('dom', true);
-      if (!res.ok) {
-        if (res.need_elevation && window.hsDesktop?.relaunchAsAdmin) {
-          Modal.confirm({
-            title: '需要管理员权限重启炉石盒子',
-            content:
-              res.error ||
-              '网易炉石盒子当前以管理员权限运行，需要以管理员身份重启 HPC 才能开启 DOM 通道。是否立即以管理员重启？',
-            okText: '以管理员重启',
-            cancelText: '取消',
-            onOk: () => void handleRelaunchAsAdmin(),
-          });
-        } else {
-          message.error(res.error || '启动炉石盒子失败');
-        }
-      } else {
-        message.success(res.message || '炉石盒子已启动（DOM 通道就绪）');
-      }
-      await onRefreshStatus();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '启动炉石盒子异常');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleQuitBox = async () => {
-    setBusyAction('close_box');
-    try {
-      const res = await api.quitBox();
-      if (!res.ok) {
-        message.error(res.error || '退出炉石盒子失败');
-      } else {
-        message.success(res.message || '炉石盒子已退出');
-      }
-      await onRefreshStatus();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '退出炉石盒子异常');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleStartArena = async (advisingOnly: boolean) => {
-    if (!advisingOnly && startNameHint) {
-      message.warning(startNameHint);
+  const executeStartArena = async (intent: ArenaLaunchIntent) => {
+    const advisingOnly = intent === 'advisor';
+    const autoBattle = intent === 'battle';
+    if (autoBattle && !canAutoBattle) return;
+    if (autoBattle && battleNameHint) {
+      message.warning(battleNameHint);
       onOpenAccountModal?.();
       return;
     }
-    setBusyAction(advisingOnly ? 'advisor' : 'start');
+    setBusyAction(
+      intent === 'advisor' ? 'advisor' : intent === 'battle' ? 'start_battle' : 'start_draft'
+    );
     try {
       if (inflightConfigSaveRef.current) {
         await inflightConfigSaveRef.current;
@@ -354,7 +319,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
       const res = await api.startArena({
         arena_mode: effectiveArenaMode,
         draft_source: effectiveDraftSource,
-        auto_battle: effectiveAutoBattle,
+        auto_battle: autoBattle,
         auto_new_ticket: cfg.auto_new_ticket,
         auto_buy_ticket_gold: Boolean(cfg.auto_new_ticket && cfg.auto_buy_ticket_gold),
         combat_strategy: 'hsbox',
@@ -379,14 +344,168 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
       message.success(
         res.message ||
           (advisingOnly
-            ? '已开启竞技场只读选牌助手'
-            : effectiveAutoBattle
-              ? '已启动竞技场选牌与对局实测'
-              : '已启动竞技场选牌实测')
+            ? '已开启竞技场只读选牌参考'
+            : autoBattle
+              ? '已启动竞技场选牌与对战'
+              : '已启动竞技场仅选牌实测')
       );
       await Promise.all([fetchArenaStatus(), onRefreshStatus()]);
     } catch (err) {
       message.error(err instanceof Error ? err.message : '启动竞技场任务异常');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRequestStartArena = async (intent: ArenaLaunchIntent) => {
+    if (intent === 'battle') {
+      if (!canAutoBattle) return;
+      if (battleNameHint) {
+        message.warning(battleNameHint);
+        onOpenAccountModal?.();
+        return;
+      }
+    }
+    const curClients = readGameClientStatus(status);
+    let preflight = evaluateArenaBoxPreflight({
+      intent,
+      draftSource: effectiveDraftSource,
+      isWin,
+      boxStatus: status.box_status,
+      hsRunning: curClients.hsRunning,
+      bnetRunning: curClients.bnetRunning,
+    });
+    if (!preflight.ready) {
+      let latestSnapshot: StatusSnapshot = status;
+      try {
+        const fresh = await api.getStatus();
+        if (fresh) {
+          latestSnapshot = fresh;
+          const freshClients = readGameClientStatus(fresh);
+          preflight = evaluateArenaBoxPreflight({
+            intent,
+            draftSource: effectiveDraftSource,
+            isWin,
+            boxStatus: fresh.box_status ?? status.box_status,
+            hsRunning: freshClients.hsRunning,
+            bnetRunning: freshClients.bnetRunning,
+          });
+        }
+      } catch {
+        // Keep current snapshot if live status probe fails
+      }
+      if (!preflight.ready) {
+        setBoxLaunchFailedOnce(false);
+        setBoxModalSnapshot(latestSnapshot);
+        setBoxModalIntent(intent);
+        return;
+      }
+    }
+    await executeStartArena(intent);
+  };
+
+  const handleModalLaunchBattlenetOnly = async () => {
+    setBusyAction('modal_launch_bnet');
+    try {
+      const res = await api.launchBattlenet();
+      await onRefreshStatus();
+      if (!res.ok) {
+        message.error(res.error || '拉起战网客户端失败');
+      } else {
+        message.success(res.message || '已拉起战网客户端');
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '拉起战网客户端异常');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleModalLaunchBoxAndStart = async () => {
+    const targetIntent = boxModalIntent;
+    const preflight = activeBoxPreflight;
+    if (!targetIntent || !preflight) return;
+    const forceRestart = Boolean(preflight.forceRestart || boxLaunchFailedOnce);
+    setBusyAction('modal_launch_box');
+    try {
+      if (preflight.needsHearthstone && !preflight.needsBoxAction) {
+        const hsRes = await api.launchHearthstone();
+        await onRefreshStatus();
+        if (!hsRes.ok) {
+          message.error(hsRes.error || '拉起《炉石传说》失败');
+          return;
+        }
+        setBoxModalIntent(null);
+        setBoxLaunchFailedOnce(false);
+        message.success(hsRes.message || '已通过战网拉起《炉石传说》，待游戏进入主界面后再点开始');
+        return;
+      }
+
+      if (preflight.needsHearthstone) {
+        const hsRes = await api.launchHearthstone();
+        if (!hsRes.ok) {
+          message.warning(hsRes.error || '拉起《炉石传说》失败，将继续处理炉石盒子');
+        }
+      }
+
+      if (status.box_dom?.enabled === false) {
+        await api.setBoxDom(true);
+      }
+      const res = await api.launchBox('dom', true, forceRestart);
+      await onRefreshStatus();
+      if (!res.ok) {
+        if (res.need_elevation && window.hsDesktop?.relaunchAsAdmin) {
+          setBoxModalIntent(null);
+          setBoxLaunchFailedOnce(false);
+          Modal.confirm({
+            title: '需要管理员权限重启炉石盒子',
+            content:
+              res.error ||
+              '网易炉石盒子当前以管理员权限运行，需要以管理员身份重启 HPC 才能开启 DOM 通道。是否立即以管理员重启？',
+            okText: '以管理员重启',
+            cancelText: '取消',
+            onOk: () => void handleRelaunchAsAdmin(),
+          });
+        } else {
+          setBoxLaunchFailedOnce(true);
+          message.error(res.error || '启动炉石盒子失败');
+        }
+        return;
+      }
+      let latestSnapshot: StatusSnapshot = status;
+      let latestBox = (res as { box_status?: StatusSnapshot['box_status'] }).box_status;
+      if (!latestBox?.running || latestBox?.hung || !latestBox?.cdp_ready) {
+        try {
+          const fresh = await api.getStatus();
+          if (fresh) {
+            latestSnapshot = fresh;
+            latestBox = fresh.box_status ?? latestBox;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      setBoxModalSnapshot(
+        latestBox ? { ...latestSnapshot, box_status: latestBox } : latestSnapshot
+      );
+      if (preflight.needsHearthstone) {
+        setBoxModalIntent(null);
+        setBoxLaunchFailedOnce(false);
+        message.success('已拉起炉石盒子并通过战网拉起《炉石传说》，待游戏进入主界面后再点开始');
+        return;
+      }
+      if (latestBox?.running && !latestBox?.hung) {
+        setBoxModalIntent(null);
+        setBoxLaunchFailedOnce(false);
+        setBusyAction(null);
+        await executeStartArena(targetIntent);
+        return;
+      }
+      setBoxLaunchFailedOnce(true);
+      message.warning('炉石盒子状态尚未就绪，可点「强杀残留并重试」清理残留进程后重拉。');
+    } catch (err) {
+      setBoxLaunchFailedOnce(true);
+      message.error(err instanceof Error ? err.message : '拉起运行环境异常');
     } finally {
       setBusyAction(null);
     }
@@ -492,6 +611,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
     : '就绪待机';
 
   const goldEntryActive = Boolean(cfg.auto_new_ticket && cfg.auto_buy_ticket_gold);
+  const draftSourceShortLabel = arenaDraftSourceShortLabel(effectiveDraftSource);
   const arenaSummaryText = useMemo(() => {
     const srcLabelMap: Record<ArenaDraftSource, string> = {
       fusion: '多源加权（火石+HSR）',
@@ -500,28 +620,38 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
       hsbox: '网易盒子',
     };
     const srcLabel = srcLabelMap[effectiveDraftSource] || '多源加权';
-    const scopeLabel = effectiveAutoBattle ? '选牌 + 对局' : '仅选牌 (30张)';
-    const modeLabel = effectiveArenaMode === 'underground' ? '地下竞技场' : '普通竞技场';
     const entryLabel = goldEntryActive
       ? '通票 / 金币入场'
       : cfg.auto_new_ticket
         ? '旅店通票入场'
         : '手动入场';
-    return `${srcLabel} → ${scopeLabel} → ${modeLabel} → ${entryLabel}`;
-  }, [effectiveDraftSource, effectiveAutoBattle, effectiveArenaMode, cfg.auto_new_ticket, goldEntryActive]);
+    const parts = [srcLabel];
+    if (undergroundEnabled) {
+      parts.push(effectiveArenaMode === 'underground' ? '地下竞技场' : '普通竞技场');
+    }
+    parts.push(entryLabel);
+    return parts.join(' · ');
+  }, [effectiveDraftSource, undergroundEnabled, effectiveArenaMode, cfg.auto_new_ticket, goldEntryActive]);
+
+  const activeBoxPreflight = useMemo(() => {
+    if (!boxModalIntent) return null;
+    const snap = status || boxModalSnapshot;
+    const clients = readGameClientStatus(snap);
+    return evaluateArenaBoxPreflight({
+      intent: boxModalIntent,
+      draftSource: effectiveDraftSource,
+      isWin,
+      boxStatus: snap?.box_status ?? boxModalSnapshot?.box_status ?? undefined,
+      hsRunning: clients.hsRunning,
+      bnetRunning: clients.bnetRunning,
+    });
+  }, [boxModalIntent, effectiveDraftSource, isWin, status, boxModalSnapshot]);
 
   const selectDraftSource = (nextSource: ArenaDraftSource) => {
     if (isRunning) return;
     if (nextSource === 'hsbox' && !hsboxDraftEnabled) return;
     if (nextSource === effectiveDraftSource) return;
     void handleUpdateConfig({ draft_source: nextSource, combat_strategy: 'hsbox' });
-  };
-
-  const selectScope = (fullAutoBattle: boolean) => {
-    if (isRunning) return;
-    if (fullAutoBattle && !canAutoBattle) return;
-    if (fullAutoBattle === effectiveAutoBattle) return;
-    void handleUpdateConfig({ auto_battle: fullAutoBattle, combat_strategy: 'hsbox' });
   };
 
   const selectArenaMode = (nextMode: ArenaMode) => {
@@ -549,80 +679,110 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                 {isAdvising ? (
                   <>
                     <Eye size={14} weight="fill" style={{ color: 'var(--hs-emerald)' }} />
-                    <span style={{ color: 'var(--hs-emerald)' }}>竞技场只读选牌助手运行中</span>
+                    <span style={{ color: 'var(--hs-emerald)' }}>竞技场只读选牌参考运行中</span>
                   </>
                 ) : isActiveAuto ? (
                   <>
                     <Robot size={14} weight="fill" style={{ color: 'var(--hs-accent)' }} />
                     <span style={{ color: 'var(--hs-accent)' }}>
-                      {effectiveAutoBattle ? '竞技场全流程实测中' : '竞技场选牌实测中'}
+                      {runningAutoBattle ? '竞技场选牌与对战运行中' : '竞技场仅选牌实测中'}
                     </span>
                   </>
                 ) : (
-                  <span>
-                    {autoBattleEnabled
-                      ? '竞技场评分对比（只读评分 / 实景评测）'
-                      : '竞技场选牌研究（只读评分 / 选牌评测）'}
-                  </span>
+                  <span>竞技场启动入口</span>
                 )}
               </span>
             </div>
 
             {!isActiveAuto ? (
-              <div className="hs-mode-btn-row">
-                <button
-                  type="button"
-                  className={`hs-mode-cta is-hint ${isAdvising ? 'is-active' : ''}`}
-                  disabled={ladderBusy || busyAction === 'start' || !connected}
-                  onClick={() =>
-                    isAdvising ? void handleStopArena('now') : void handleStartArena(true)
-                  }
-                >
-                  <span className="hs-mode-icon">
-                    {isAdvising ? <Stop size={16} weight="fill" /> : <Sparkle size={16} weight="fill" />}
-                  </span>
-                  <span style={{ minWidth: 0 }}>
-                    <span className="hs-mode-title">
-                      {busyAction === 'advisor' || busyAction === 'stop_now'
-                        ? '切换中…'
-                        : isAdvising
-                          ? '关闭评分助手'
-                          : '只读选牌评分'}
-                    </span>
-                    <span className="hs-mode-sub">
-                      {isAdvising ? '多源评分中 · 点击关闭' : '多源加权对比 · 零交互'}
-                    </span>
-                  </span>
-                </button>
-
+              <div className="hs-arena-action-stack">
                 <button
                   type="button"
                   className="hs-mode-cta is-auto"
                   disabled={
-                    Boolean(startNameHint) ||
+                    !canAutoBattle ||
                     isAdvising ||
                     ladderBusy ||
                     Boolean(busyAction) ||
                     !connected
                   }
-                  onClick={() => void handleStartArena(false)}
+                  onClick={() => void handleRequestStartArena('battle')}
                 >
                   <span className="hs-mode-icon">
-                    <Play size={16} weight="fill" />
+                    <Sword size={16} weight="fill" />
                   </span>
                   <span style={{ minWidth: 0 }}>
                     <span className="hs-mode-title">
-                      {busyAction === 'start'
-                        ? '启动中…'
-                        : effectiveAutoBattle
-                          ? '开始竞技场评测'
-                          : '开始选牌实测'}
+                      {busyAction === 'start_battle' ? '启动中…' : '开始选牌 + 对战'}
                     </span>
                     <span className="hs-mode-sub">
-                      {effectiveAutoBattle ? '选牌 + 对局采样衔接' : '选满 30 张停备战页'}
+                      {canAutoBattle
+                        ? `${draftSourceShortLabel} 选牌 · 盒子 DOM 协同对局`
+                        : '仅支持 Windows 炉石盒子'}
                     </span>
                   </span>
                 </button>
+
+                <div className="hs-mode-btn-row">
+                  <button
+                    type="button"
+                    className="hs-mode-cta is-draft-only"
+                    disabled={
+                      isAdvising ||
+                      ladderBusy ||
+                      Boolean(busyAction) ||
+                      !connected
+                    }
+                    onClick={() => void handleRequestStartArena('draft')}
+                  >
+                    <span className="hs-mode-icon">
+                      <Play size={15} weight="fill" />
+                    </span>
+                    <span style={{ minWidth: 0 }}>
+                      <span className="hs-mode-title">
+                        {busyAction === 'start_draft' ? '启动中…' : '仅选牌'}
+                      </span>
+                      <span className="hs-mode-sub">30张停在备战页</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`hs-mode-cta is-hint ${isAdvising ? 'is-active' : ''}`}
+                    disabled={
+                      ladderBusy ||
+                      busyAction === 'start_battle' ||
+                      busyAction === 'start_draft' ||
+                      busyAction === 'modal_launch_box' ||
+                      !connected
+                    }
+                    onClick={() =>
+                      isAdvising
+                        ? void handleStopArena('now')
+                        : void handleRequestStartArena('advisor')
+                    }
+                  >
+                    <span className="hs-mode-icon">
+                      {isAdvising ? (
+                        <Stop size={15} weight="fill" />
+                      ) : (
+                        <Sparkle size={15} weight="fill" />
+                      )}
+                    </span>
+                    <span style={{ minWidth: 0 }}>
+                      <span className="hs-mode-title">
+                        {busyAction === 'advisor' || busyAction === 'stop_now'
+                          ? '切换中…'
+                          : isAdvising
+                            ? '关闭参考'
+                            : '仅参考'}
+                      </span>
+                      <span className="hs-mode-sub">
+                        {isAdvising ? '评分中 · 点击关闭' : '浮窗评分 · 零操作'}
+                      </span>
+                    </span>
+                  </button>
+                </div>
               </div>
             ) : (
               <div style={{ display: 'flex', gap: 8 }}>
@@ -634,9 +794,9 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                   onClick={() => void handleStopArena('now')}
                   style={{ flex: 1, height: 42, fontWeight: 700, borderRadius: 10 }}
                 >
-                  {effectiveAutoBattle ? '停止竞技场实测' : '停止选牌实测'}
+                  {runningAutoBattle ? '停止选牌 + 对战' : '停止仅选牌'}
                 </Button>
-                {effectiveAutoBattle && (
+                {runningAutoBattle && (
                   <Button
                     type={stopAfterGame ? 'primary' : 'default'}
                     ghost={stopAfterGame}
@@ -657,20 +817,20 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
               </div>
             )}
 
-            {!isActiveAuto && startNameHint && (
+            {!isActiveAuto && battleNameHint && (
               <Button
                 className="hs-start-name-hint"
                 type="link"
                 size="small"
                 onClick={onOpenAccountModal}
               >
-                {startNameHint} →
+                {battleNameHint} →
               </Button>
             )}
 
-            <Tooltip title={`当前生效：${arenaSummaryText}`}>
+            <Tooltip title={`当前配置：${arenaSummaryText}`}>
               <div className="hs-deck-summary-bar" style={{ marginTop: 8 }}>
-                <span className="hs-deck-summary-label">当前生效：</span>
+                <span className="hs-deck-summary-label">当前配置：</span>
                 <span className="hs-deck-summary-text">{arenaSummaryText}</span>
               </div>
             </Tooltip>
@@ -810,297 +970,131 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                 </button>
               </div>
 
-              {usingBoxSource ? (
-                <div className="hs-radio-subpanel">
-                  <Space size={5} wrap>
-                    <Tag
-                      bordered={false}
-                      color={status.box_status?.running ? 'success' : 'warning'}
-                      style={{ margin: 0, fontSize: 11 }}
-                    >
-                      {status.box_status?.running ? '● 炉石盒子已运行' : '● 炉石盒子未启动'}
-                    </Tag>
-                    <Tag
-                      bordered={false}
-                      color={status.box_status?.cdp_ready ? 'success' : 'processing'}
-                      style={{ margin: 0, fontSize: 11 }}
-                    >
-                      {status.box_status?.cdp_ready ? '● DOM 通道已就绪' : '● DOM 未监听'}
-                    </Tag>
-                    {status.box_dom?.enabled === false && (
-                      <Tag bordered={false} color="warning" style={{ margin: 0, fontSize: 11 }}>
-                        当前 OCR
-                      </Tag>
-                    )}
-                  </Space>
-
-                  <Space size={6} wrap>
-                    <Button
-                      type="primary"
-                      size="small"
-                      icon={<Play size={12.5} weight="fill" />}
-                      loading={busyAction === 'launch_box'}
-                      disabled={!connected || isRunning || Boolean(busyAction)}
-                      onClick={() => void handleLaunchBox()}
-                    >
-                      启动盒子
-                    </Button>
-                    <Space size={3} align="center">
-                      <Popconfirm
-                        title="完全退出炉石盒子？"
-                        description="会结束炉石盒子并清理属于该安装的残留进程。"
-                        okText="退出盒子"
-                        cancelText="取消"
-                        okButtonProps={{ danger: true }}
-                        onConfirm={handleQuitBox}
-                      >
-                        <Button
-                          size="small"
-                          danger
-                          icon={<Stop size={12.5} />}
-                          loading={busyAction === 'close_box'}
-                          disabled={!connected || isRunning || Boolean(busyAction)}
-                        >
-                          退出盒子
-                        </Button>
-                      </Popconfirm>
-                      <Tooltip title="如果盒子一直卡死或启动不了，请先点击「退出盒子」清理残留进程，再重新启动。">
-                        <span
-                          role="img"
-                          aria-label="退出盒子说明"
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            color: 'var(--hs-text-muted)',
-                            cursor: 'help',
-                            padding: '0 2px',
-                          }}
-                        >
-                          <Question size={13.5} />
-                        </span>
-                      </Tooltip>
-                    </Space>
+              {hsWindowMismatch && hsWindowSize && (
+                <Alert
+                  showIcon
+                  type="warning"
+                  style={{ marginTop: 7, borderRadius: 8, padding: '5px 9px' }}
+                  message={`炉石窗口 ${hsWindowSize.width}×${hsWindowSize.height}，建议 1920×1080`}
+                  action={
                     <Button
                       size="small"
                       loading={busyAction === 'align_window'}
-                      disabled={!connected || isRunning || Boolean(busyAction)}
+                      disabled={isRunning || Boolean(busyAction)}
                       onClick={() => void handleAlignWindow()}
                     >
-                      对齐 1080p
+                      调整
                     </Button>
-                  </Space>
-
-                  {hsWindowMismatch && hsWindowSize && (
-                    <Alert
-                      showIcon
-                      type="warning"
-                      style={{ borderRadius: 8, padding: '5px 9px' }}
-                      message={`炉石窗口 ${hsWindowSize.width}×${hsWindowSize.height}，建议 1920×1080`}
-                      action={
-                        <Button
-                          size="small"
-                          loading={busyAction === 'align_window'}
-                          disabled={isRunning || Boolean(busyAction)}
-                          onClick={() => void handleAlignWindow()}
-                        >
-                          调整
-                        </Button>
-                      }
-                    />
-                  )}
-                </div>
-              ) : (
-                hsWindowMismatch &&
-                hsWindowSize && (
-                  <Alert
-                    showIcon
-                    type="warning"
-                    style={{ marginTop: 7, borderRadius: 8, padding: '5px 9px' }}
-                    message={`炉石窗口 ${hsWindowSize.width}×${hsWindowSize.height}，建议 1920×1080`}
-                    action={
-                      <Button
-                        size="small"
-                        loading={busyAction === 'align_window'}
-                        disabled={isRunning || Boolean(busyAction)}
-                        onClick={() => void handleAlignWindow()}
-                      >
-                        调整
-                      </Button>
-                    }
-                  />
-                )
+                  }
+                />
               )}
             </div>
 
-            {/* 2. 实测执行范围（高亮单选卡片） */}
+            {/* 竞技场模式（仅在开放地下竞技场时显示） */}
+            {undergroundEnabled && (
+              <div className="hs-inline-mode-row" role="radiogroup" aria-label="目标竞技场模式">
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--hs-text-secondary)' }}>
+                  2. 竞技场模式
+                </span>
+                <Space size={6} wrap>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={effectiveArenaMode === 'normal'}
+                    disabled={isRunning}
+                    className={`hs-mode-chip${effectiveArenaMode === 'normal' ? ' is-selected' : ''}`}
+                    onClick={() => selectArenaMode('normal')}
+                  >
+                    {effectiveArenaMode === 'normal' && <Check size={12} weight="bold" />}
+                    <span>普通竞技场</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={effectiveArenaMode === 'underground'}
+                    disabled={isRunning}
+                    className={`hs-mode-chip${effectiveArenaMode === 'underground' ? ' is-selected' : ''}`}
+                    onClick={() => selectArenaMode('underground')}
+                  >
+                    {effectiveArenaMode === 'underground' && <Check size={12} weight="bold" />}
+                    <span>地下竞技场</span>
+                  </button>
+                </Space>
+              </div>
+            )}
+
+            {/* 入场衔接与防误触安全开关（直接展开显示） */}
             <div>
               <div className="hs-config-step-label">
-                <span>2. 实测执行范围</span>
+                <span>{undergroundEnabled ? '3.' : '2.'} 入场衔接与安全开关</span>
               </div>
-              <div className="hs-radio-card-grid" role="radiogroup" aria-label="实测执行范围">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={!effectiveAutoBattle}
-                  disabled={isRunning}
-                  className={`hs-radio-card${!effectiveAutoBattle ? ' is-selected' : ''}`}
-                  onClick={() => selectScope(false)}
-                >
-                  <div className="hs-radio-card-top">
-                    <span className="hs-radio-card-title">仅选牌实测 (30张)</span>
-                    <span className="hs-radio-card-check">
-                      {!effectiveAutoBattle ? (
-                        <CheckCircle size={16} weight="fill" />
-                      ) : (
-                        <Circle size={16} />
-                      )}
-                    </span>
-                  </div>
-                  <span className="hs-radio-card-sub">选满停在备战页</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={effectiveAutoBattle}
-                  disabled={isRunning || !canAutoBattle}
-                  className={`hs-radio-card${effectiveAutoBattle ? ' is-selected' : ''}`}
-                  onClick={() => selectScope(true)}
-                >
-                  <div className="hs-radio-card-top">
-                    <span className="hs-radio-card-title">选牌 + 对局实测</span>
-                    <span className="hs-radio-card-check">
-                      {effectiveAutoBattle ? (
-                        <CheckCircle size={16} weight="fill" />
-                      ) : (
-                        <Circle size={16} />
-                      )}
-                    </span>
-                  </div>
-                  <span className="hs-radio-card-sub">
-                    {canAutoBattle
-                      ? '选牌后由盒子 DOM 接管对局'
-                      : '仅支持 Win 盒子'}
-                  </span>
-                </button>
-              </div>
-            </div>
-
-            {/* 3. 竞技场模式（紧凑单行胶囊） */}
-            <div className="hs-inline-mode-row" role="radiogroup" aria-label="目标竞技场模式">
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--hs-text-secondary)' }}>
-                3. 竞技场模式
-              </span>
-              <Space size={6} wrap>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={effectiveArenaMode === 'normal'}
-                  disabled={isRunning}
-                  className={`hs-mode-chip${effectiveArenaMode === 'normal' ? ' is-selected' : ''}`}
-                  onClick={() => selectArenaMode('normal')}
-                >
-                  {effectiveArenaMode === 'normal' && <Check size={12} weight="bold" />}
-                  <span>普通竞技场</span>
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={effectiveArenaMode === 'underground'}
-                  disabled={isRunning || !undergroundEnabled}
-                  className={`hs-mode-chip${effectiveArenaMode === 'underground' ? ' is-selected' : ''}`}
-                  onClick={() => selectArenaMode('underground')}
-                >
-                  {effectiveArenaMode === 'underground' && <Check size={12} weight="bold" />}
-                  <span>{undergroundEnabled ? '地下竞技场' : '地下 · 暂未开放'}</span>
-                </button>
-              </Space>
-            </div>
-
-            {/* 4. 入场衔接与防误触安全开关（折叠收纳） */}
-            <Collapse
-              ghost
-              size="small"
-              defaultActiveKey={cfg.auto_new_ticket || goldEntryActive ? ['entry_safety'] : []}
-              items={[
-                {
-                  key: 'entry_safety',
-                  label: (
-                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--hs-text-secondary)' }}>
-                      4. 入场衔接与防误触安全开关（实验选项）
-                    </span>
-                  ),
-                  children: (
-                    <div className="hs-safety-switch-box">
-                      <div className={`hs-safety-switch-row${cfg.auto_new_ticket ? ' is-enabled' : ''}`}>
-                        <Space size={7} style={{ minWidth: 0 }}>
-                          <Ticket size={15} weight="duotone" style={{ color: '#f59e0b', flexShrink: 0 }} />
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              <span style={{ fontSize: 12, fontWeight: 600 }}>使用旅店通票入场</span>
-                              <span className={`hs-state-pill${cfg.auto_new_ticket ? ' is-on' : ''}`}>
-                                {cfg.auto_new_ticket ? '已开启' : '已关闭'}
-                              </span>
-                            </div>
-                            <div style={{ fontSize: 11, color: 'var(--hs-text-muted)', marginTop: 1 }}>
-                              {cfg.auto_new_ticket
-                                ? '有通票时消耗入场；0 票安全暂停'
-                                : '遇到入场页暂停，防止误扣通票'}
-                            </div>
-                          </div>
-                        </Space>
-                        <Switch
-                          size="small"
-                          disabled={isRunning}
-                          checked={cfg.auto_new_ticket}
-                          checkedChildren="开"
-                          unCheckedChildren="关"
-                          onChange={(checked) =>
-                            void handleUpdateConfig({
-                              auto_new_ticket: checked,
-                              ...(checked ? {} : { auto_buy_ticket_gold: false }),
-                            })
-                          }
-                        />
+              <div className="hs-safety-switch-box">
+                <div className={`hs-safety-switch-row${cfg.auto_new_ticket ? ' is-enabled' : ''}`}>
+                  <Space size={7} style={{ minWidth: 0 }}>
+                    <Ticket size={15} weight="duotone" style={{ color: '#f59e0b', flexShrink: 0 }} />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>使用旅店通票入场</span>
+                        <span className={`hs-state-pill${cfg.auto_new_ticket ? ' is-on' : ''}`}>
+                          {cfg.auto_new_ticket ? '已开启' : '已关闭'}
+                        </span>
                       </div>
-
-                      <div className={`hs-safety-switch-row${goldEntryActive ? ' is-enabled' : ''}`}>
-                        <Space size={7} style={{ minWidth: 0 }}>
-                          <Ticket size={15} weight="duotone" style={{ color: '#eab308', flexShrink: 0 }} />
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              <span style={{ fontSize: 12, fontWeight: 600 }}>使用金币兑换通票</span>
-                              <span className={`hs-state-pill${goldEntryActive ? ' is-on' : ''}`}>
-                                {goldEntryActive ? '已开启' : '已关闭'}
-                              </span>
-                            </div>
-                            <div style={{ fontSize: 11, color: 'var(--hs-text-muted)', marginTop: 1 }}>
-                              {goldEntryActive
-                                ? `0 票用 ${effectiveArenaMode === 'underground' ? '300/150' : '150'} 金币购票 · 严禁符文石`
-                                : `${effectiveArenaMode === 'underground' ? '300/150' : '150'} 金币购票 · 严禁触碰符文石`}
-                            </div>
-                          </div>
-                        </Space>
-                        <Switch
-                          size="small"
-                          disabled={isRunning}
-                          checked={goldEntryActive}
-                          checkedChildren="开"
-                          unCheckedChildren="关"
-                          onChange={(checked) =>
-                            void handleUpdateConfig(
-                              checked
-                                ? { auto_new_ticket: true, auto_buy_ticket_gold: true }
-                                : { auto_buy_ticket_gold: false }
-                            )
-                          }
-                        />
+                      <div style={{ fontSize: 11, color: 'var(--hs-text-muted)', marginTop: 1 }}>
+                        {cfg.auto_new_ticket
+                          ? '有通票时消耗入场；0 票安全暂停'
+                          : '遇到入场页暂停，防止误扣通票'}
                       </div>
                     </div>
-                  ),
-                },
-              ]}
-            />
+                  </Space>
+                  <Switch
+                    size="small"
+                    disabled={isRunning}
+                    checked={cfg.auto_new_ticket}
+                    checkedChildren="开"
+                    unCheckedChildren="关"
+                    onChange={(checked) =>
+                      void handleUpdateConfig({
+                        auto_new_ticket: checked,
+                        ...(checked ? {} : { auto_buy_ticket_gold: false }),
+                      })
+                    }
+                  />
+                </div>
+
+                <div className={`hs-safety-switch-row${goldEntryActive ? ' is-enabled' : ''}`}>
+                  <Space size={7} style={{ minWidth: 0 }}>
+                    <Ticket size={15} weight="duotone" style={{ color: '#eab308', flexShrink: 0 }} />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>使用金币兑换通票</span>
+                        <span className={`hs-state-pill${goldEntryActive ? ' is-on' : ''}`}>
+                          {goldEntryActive ? '已开启' : '已关闭'}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--hs-text-muted)', marginTop: 1 }}>
+                        {goldEntryActive
+                          ? `0 票用 ${effectiveArenaMode === 'underground' ? '300/150' : '150'} 金币购票 · 严禁符文石`
+                          : `${effectiveArenaMode === 'underground' ? '300/150' : '150'} 金币购票 · 严禁触碰符文石`}
+                      </div>
+                    </div>
+                  </Space>
+                  <Switch
+                    size="small"
+                    disabled={isRunning}
+                    checked={goldEntryActive}
+                    checkedChildren="开"
+                    unCheckedChildren="关"
+                    onChange={(checked) =>
+                      void handleUpdateConfig(
+                        checked
+                          ? { auto_new_ticket: true, auto_buy_ticket_gold: true }
+                          : { auto_buy_ticket_gold: false }
+                      )
+                    }
+                  />
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1161,7 +1155,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                     >
                       {runner.hero_class_zh}
                     </Tag>
-                  ) : (
+                  ) : undergroundEnabled ? (
                     <Tag
                       bordered={false}
                       color={effectiveArenaMode === 'underground' ? 'purple' : 'processing'}
@@ -1169,7 +1163,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                     >
                       {effectiveArenaMode === 'underground' ? '地下' : '普通'}
                     </Tag>
-                  )}
+                  ) : null}
                   {isActiveAuto && stopAfterGame && (
                     <Tag bordered={false} color="warning" style={{ margin: 0, fontSize: 10.5, flexShrink: 0 }}>
                       本局后停
@@ -1178,9 +1172,13 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                 </div>
                 <div className="hs-telemetry-sub">
                   {runner?.stage_note ||
-                    (effectiveAutoBattle
-                      ? '选牌 → 备战 → 对局 → 结算'
-                      : '选英雄 → 选满 30 张停备战页')}
+                    (isActiveAuto
+                      ? runningAutoBattle
+                        ? '选牌 → 备战 → 对局 → 结算'
+                        : '选英雄 → 选满 30 张停备战页'
+                      : canAutoBattle
+                        ? '选牌 + 对战 / 仅选牌 / 仅参考 按需启动'
+                        : '仅选牌 / 仅参考 按需启动')}
                 </div>
               </div>
             </div>
@@ -1604,7 +1602,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                         )}
                         {(!runner?.deck_rows || runner.deck_rows.length === 0) && (
                           <Text type="secondary" style={{ fontSize: 11 }}>
-                            进入竞技模式后自动从日志同步
+                            进入竞技模式后从日志同步
                           </Text>
                         )}
                       </Space>
@@ -1800,6 +1798,80 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
           </div>
         </div>
       </div>
+
+      <Modal
+        open={Boolean(boxModalIntent && activeBoxPreflight)}
+        centered
+        width={456}
+        maskClosable={busyAction !== 'modal_launch_box'}
+        closable={busyAction !== 'modal_launch_box'}
+        onCancel={() => {
+          if (busyAction !== 'modal_launch_box') {
+            setBoxModalIntent(null);
+          }
+        }}
+        title={
+          <Space size={8} align="center">
+            <Warning size={18} weight="fill" style={{ color: 'var(--hs-warning)' }} />
+            <span>{activeBoxPreflight?.title || '需要先启动网易炉石盒子'}</span>
+          </Space>
+        }
+        footer={
+          <Space size={8} wrap style={{ justifyContent: 'flex-end', width: '100%' }}>
+            <Button
+              disabled={busyAction === 'modal_launch_box' || busyAction === 'modal_launch_bnet'}
+              onClick={() => setBoxModalIntent(null)}
+            >
+              取消
+            </Button>
+            {activeBoxPreflight?.canLaunchBattlenetOnly && (
+              <Button
+                loading={busyAction === 'modal_launch_bnet'}
+                disabled={busyAction === 'modal_launch_box'}
+                onClick={() => void handleModalLaunchBattlenetOnly()}
+              >
+                仅启动战网
+              </Button>
+            )}
+            {activeBoxPreflight?.canFallbackDraftOnly && (
+              <Button
+                disabled={busyAction === 'modal_launch_box' || busyAction === 'modal_launch_bnet'}
+                onClick={() => {
+                  setBoxModalIntent(null);
+                  void executeStartArena('draft');
+                }}
+              >
+                改用「仅选牌」
+              </Button>
+            )}
+            <Button
+              type="primary"
+              icon={<Play size={13.5} weight="fill" />}
+              loading={busyAction === 'modal_launch_box'}
+              disabled={busyAction === 'modal_launch_bnet'}
+              onClick={() => void handleModalLaunchBoxAndStart()}
+            >
+              {boxLaunchFailedOnce && activeBoxPreflight?.needsBoxAction
+                ? '强杀残留并重试'
+                : activeBoxPreflight?.primaryActionLabel || '一键启动盒子并开始'}
+            </Button>
+          </Space>
+        }
+      >
+        <div style={{ fontSize: 13, color: 'var(--hs-text-secondary)', lineHeight: 1.6 }}>
+          {activeBoxPreflight?.description}
+        </div>
+        <div className="hs-box-preflight-status">
+          {(activeBoxPreflight?.statusRows || []).map((row) => (
+            <div key={row.label} className="hs-box-preflight-row">
+              <span>{row.label}</span>
+              <Tag bordered={false} color={row.color} style={{ margin: 0, fontSize: 11.5 }}>
+                {row.text}
+              </Tag>
+            </div>
+          ))}
+        </div>
+      </Modal>
     </div>
   );
 };

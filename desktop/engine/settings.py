@@ -969,7 +969,7 @@ def cached_box_status(force: bool = False) -> dict[str, Any]:
 
         info = box_runtime_status(port=port, exe=exe)
     except Exception:
-        info = {"running": False, "cdp_ready": False, "port": port, "exe_path": exe}
+        info = {"running": False, "hung": False, "cdp_ready": False, "port": port, "exe_path": exe}
     _BOX_STATUS_CACHE["ts"] = now
     _BOX_STATUS_CACHE["value"] = dict(info)
     return info
@@ -1034,6 +1034,42 @@ def api_quit_box() -> dict[str, Any]:
     message = str(result["message"])
     state.log("SYS" if result["ok"] else "WARN", message)
     return {"ok": True, "message": message} if result["ok"] else {"ok": False, "error": message}
+
+
+def api_launch_battlenet() -> dict[str, Any]:
+    from hpc_operator.guardian import hs_restart
+
+    cfg = state.load_config()
+    log_root = str(cfg.get("log_root") or "").strip()
+    result = hs_restart.launch_battlenet(log_root=log_root)
+    state.LIVE_SERVICES_CACHE["ts"] = 0.0
+    if result.get("ok"):
+        msg = str(result.get("message") or "已拉起战网客户端。")
+        state.log("SYS", msg)
+        return {"ok": True, "message": msg, "exe_path": result.get("exe_path") or ""}
+    err = str(result.get("error") or "启动战网客户端失败")
+    state.log("WARN", err)
+    return {"ok": False, "error": err}
+
+
+def api_launch_hearthstone() -> dict[str, Any]:
+    from hpc_operator.guardian import hs_restart
+    from . import automation
+
+    if automation.hearthstone_window_ready():
+        automation.focus_hearthstone_if_present()
+        return {"ok": True, "message": "《炉石传说》已在运行，已切回前台。"}
+    cfg = state.load_config()
+    log_root = str(cfg.get("log_root") or "").strip()
+    result = hs_restart.launch_hearthstone_direct(log_root=log_root)
+    state.LIVE_SERVICES_CACHE["ts"] = 0.0
+    if result.get("ok"):
+        msg = str(result.get("message") or "已通过战网拉起《炉石传说》。")
+        state.log("SYS", msg)
+        return {"ok": True, "message": msg, "exe_path": result.get("exe_path") or ""}
+    err = str(result.get("error") or "拉起《炉石传说》失败")
+    state.log("WARN", err)
+    return {"ok": False, "error": err}
 
 
 def api_align_hs_window(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:

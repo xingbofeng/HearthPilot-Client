@@ -95,7 +95,7 @@ test-py:
 
 test-fe:
 	@echo "🧪 Running Frontend & Desktop unit tests..."
-	node --experimental-strip-types --test $(FRONTEND_DIR)/tests/matchOverlay.test.mjs $(FRONTEND_DIR)/tests/arenaOverlay.test.mjs $(FRONTEND_DIR)/tests/windowsBootstrap.test.mjs $(FRONTEND_DIR)/tests/hearthstoneArt.test.mjs $(FRONTEND_DIR)/tests/rpcBridge.test.mjs $(FRONTEND_DIR)/tests/renderGuard.test.mjs $(FRONTEND_DIR)/tests/bundledRuntime.test.mjs $(FRONTEND_DIR)/tests/sampleLibrary.test.mjs $(FRONTEND_DIR)/tests/userAgreement.test.mjs
+	node --experimental-strip-types --test $(FRONTEND_DIR)/tests/matchOverlay.test.mjs $(FRONTEND_DIR)/tests/arenaOverlay.test.mjs $(FRONTEND_DIR)/tests/arenaLaunch.test.mjs $(FRONTEND_DIR)/tests/devMode.test.mjs $(FRONTEND_DIR)/tests/windowsBootstrap.test.mjs $(FRONTEND_DIR)/tests/hearthstoneArt.test.mjs $(FRONTEND_DIR)/tests/rpcBridge.test.mjs $(FRONTEND_DIR)/tests/renderGuard.test.mjs $(FRONTEND_DIR)/tests/bundledRuntime.test.mjs $(FRONTEND_DIR)/tests/sampleLibrary.test.mjs $(FRONTEND_DIR)/tests/userAgreement.test.mjs
 
 web:
 	@echo "🎨 Building React WebUI & syncing to $(DESKTOP_DIR)/web-dist..."

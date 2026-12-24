@@ -27,7 +27,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 _IS_MACOS = sys.platform == "darwin"
 
@@ -93,6 +93,166 @@ def _battlenet_candidates(log_root: Path) -> list[Path]:
         if base:
             candidates.append(Path(base) / "Battle.net" / BATTLENET_EXE_NAME)
     return candidates
+
+
+def _registry_battlenet_candidates() -> list[Path]:
+    """从 Windows 卸载注册表查找战网安装目录。"""
+    if _IS_MACOS or os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    found: list[Path] = []
+    subkeys = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    for root, sub in subkeys:
+        try:
+            with winreg.OpenKey(root, sub) as parent:
+                count = winreg.QueryInfoKey(parent)[0]
+                for idx in range(count):
+                    try:
+                        name = winreg.EnumKey(parent, idx)
+                        with winreg.OpenKey(parent, name) as entry:
+                            display = str(winreg.QueryValueEx(entry, "DisplayName")[0] or "")
+                            if "battle.net" not in display.lower() and "战网" not in display:
+                                continue
+                            install = str(winreg.QueryValueEx(entry, "InstallLocation")[0] or "").strip()
+                            if install:
+                                base = Path(install)
+                                found.append(base / BATTLENET_EXE_NAME)
+                                found.append(base / "Battle.net.exe")
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def find_battlenet_executable(log_root: str = "") -> Optional[Path]:
+    """查找战网启动器（Battle.net Launcher.exe / Battle.net.app），不依赖 log_root 必填。"""
+    candidates: list[Path] = []
+    raw_log = str(log_root or "").strip()
+    if raw_log:
+        try:
+            candidates.extend(_battlenet_candidates(Path(raw_log).resolve()))
+        except Exception:
+            pass
+    if _IS_MACOS:
+        candidates.extend([
+            Path("/Applications/Battle.net.app"),
+            Path.home() / "Applications" / "Battle.net.app",
+        ])
+    else:
+        for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
+            base = os.environ.get(env_name)
+            if base:
+                candidates.append(Path(base) / "Battle.net" / BATTLENET_EXE_NAME)
+                candidates.append(Path(base) / "Battle.net" / "Battle.net.exe")
+        candidates.extend([
+            Path(r"C:\Battle.net") / BATTLENET_EXE_NAME,
+            Path(r"D:\Battle.net") / BATTLENET_EXE_NAME,
+        ])
+        candidates.extend(_registry_battlenet_candidates())
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if _bundle_or_file_exists(cand):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def launch_battlenet(
+    log_root: str = "",
+    *,
+    find_exe: Optional[Callable[[str], Optional[Path]]] = None,
+    opener: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """拉起战网客户端（Battle.net Launcher.exe / Battle.net.app）。"""
+    exe = (find_exe or find_battlenet_executable)(log_root)
+    if exe is None:
+        return {
+            "ok": False,
+            "exe_path": "",
+            "error": f"未找到战网客户端（{BATTLENET_EXE_NAME}），请确认已安装暴雪战网。",
+        }
+    try:
+        (opener or _default_opener)(str(exe))
+    except Exception as exc:
+        return {"ok": False, "exe_path": str(exe), "error": f"启动战网客户端失败：{exc}"}
+    return {"ok": True, "exe_path": str(exe), "message": "已拉起战网客户端。"}
+
+
+def launch_hearthstone_direct(
+    log_root: str = "",
+    *,
+    find_exe: Optional[Callable[[str], Optional[Path]]] = None,
+    opener: Optional[Callable[[str], None]] = None,
+    spawner: Optional[Callable[[list[str]], Any]] = None,
+) -> dict:
+    """通过战网直接拉起《炉石传说》（若战网未开则由战网同步启动）。"""
+    if _IS_MACOS:
+        try:
+            if spawner is not None:
+                spawner(["open", "battlenet://WTCG"])
+            else:
+                subprocess.Popen(
+                    ["open", "battlenet://WTCG"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception as exc:
+            return {"ok": False, "exe_path": "", "error": f"通过战网拉起炉石失败：{exc}"}
+        return {"ok": True, "exe_path": "battlenet://WTCG", "message": "已通过战网拉起《炉石传说》，请稍候游戏窗口启动。"}
+
+    exe = (find_exe or find_battlenet_executable)(log_root)
+    if exe is not None:
+        cmd = [str(exe), "--exec=launch WTCG"]
+        try:
+            if spawner is not None:
+                spawner(cmd)
+            else:
+                flags = int(getattr(subprocess, "DETACHED_PROCESS", 0)) | int(
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+                subprocess.Popen(
+                    cmd,
+                    cwd=str(exe.parent),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=flags,
+                )
+            return {
+                "ok": True,
+                "exe_path": str(exe),
+                "message": "已通过战网拉起《炉石传说》，请稍候游戏窗口启动。",
+            }
+        except Exception as exc:
+            return {"ok": False, "exe_path": str(exe), "error": f"通过战网拉起炉石失败：{exc}"}
+    try:
+        (opener or _default_opener)("battlenet://WTCG")
+        return {
+            "ok": True,
+            "exe_path": "battlenet://WTCG",
+            "message": "已调用战网协议拉起《炉石传说》，请稍候游戏窗口启动。",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "exe_path": "",
+            "error": f"未找到战网启动器且协议拉起失败：{exc}",
+        }
 
 
 def _bundle_or_file_exists(path: Path) -> bool:

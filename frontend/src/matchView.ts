@@ -310,11 +310,15 @@ function arenaOperationRows(arenaLogs: LogEntry[]): Operation[] {
     const pending = last && (last.result === '执行中' || last.result === '待确认');
     if (start) {
       const clean = cleanArenaActionText(start[1]);
+      const isSequentialSweep = /点击开启.*奖励包|对局结算点击继续/.test(clean);
       if (pending) {
         const prevClean = last.action.replace(/^重试 · /, '');
-        last.result = prevClean === clean ? '未确认' : '成功';
+        last.result = !isSequentialSweep && prevClean === clean ? '未确认' : '成功';
       }
-      const retry = last?.result === '未确认' && last.action.replace(/^重试 · /, '') === clean;
+      const retry =
+        !isSequentialSweep &&
+        last?.result === '未确认' &&
+        last.action.replace(/^重试 · /, '') === clean;
       rows.push({
         time: timeOf(entry),
         action: (retry ? '重试 · ' : '') + clean,

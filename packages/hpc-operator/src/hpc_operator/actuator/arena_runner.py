@@ -65,16 +65,17 @@ from ..perception.card_catalog import CardCatalog, class_label, default_catalog
 DRAFT_OVERLAY_PHASES = frozenset({"HERO_PICK", "LEGENDARY_PACKAGE_PICK", "CARD_PICK", "REDRAFT_PICK"})
 DRAFT_OVERLAY_TTL = 8.0 if sys.platform == "win32" else 4.5
 _REWARD_CHEST_POINT: tuple[int, int] = (960, 540)
-_REWARD_PARCEL_POINTS: tuple[tuple[int, int], ...] = (
-    (960, 540),   # 中央宝箱 / 钥匙主体
-    (960, 315),   # 正上蓝色发光宝箱（3包/5包布局，实测 y≈300..330）
-    (640, 710),   # 左下奖励包（3包布局卡包位）
-    (1290, 710),  # 右下奖励包（3包布局旅店通票/金币位）
-    (680, 400),   # 左上奖励包（4/5包布局）
-    (1240, 400),  # 右上奖励包（4/5包布局）
-    (960, 730),   # 正下奖励包（5包布局）
-    (960, 820),   # 底部完成按钮兜底
+_REWARD_PARCEL_SLOTS: tuple[tuple[str, tuple[int, int]], ...] = (
+    ("上方", (960, 315)),   # 正上蓝色发光宝箱（3包/5包布局，实测 y≈300..330）
+    ("左下", (640, 710)),   # 左下奖励包（3包布局卡包位）
+    ("右下", (1290, 710)),  # 右下奖励包（3包布局旅店通票/金币位）
+    ("左上", (680, 400)),   # 左上奖励包（4/5包布局）
+    ("右上", (1240, 400)),  # 右上奖励包（4/5包布局）
+    ("下方", (960, 730)),   # 正下奖励包（5包布局）
+    ("底部", (960, 820)),   # 底部完成按钮兜底
+    ("中央", (960, 540)),   # 中央宝箱 / 钥匙主体兜底（放最后，避免刚点完中央宝箱立刻重复点）
 )
+_REWARD_PARCEL_POINTS: tuple[tuple[int, int], ...] = tuple(pt for _, pt in _REWARD_PARCEL_SLOTS)
 _REWARD_PAYMENT_VETO_KWS: tuple[str, ...] = (
     "符文石",
     "宝珠",
@@ -995,6 +996,12 @@ class ArenaAutomationRunner:
             self.log_tracker.sync()
             log_snap = self.log_tracker.snapshot()
 
+            # Once 「完成/领取」 has been clicked and Hearthstone's Arena.log confirms NO_ACTIVE_DRAFT,
+            # reward claiming is already complete — exit immediately without firing any stray parcel click.
+            if done_clicks > 0 and log_snap["draft_mode"] == "NO_ACTIVE_DRAFT":
+                self._log("INFO", "[操作确认][竞技场] 奖励已结算，本轮竞技场已结束")
+                return True
+
             if step == 0:
                 perc = first_perc
             else:
@@ -1011,7 +1018,7 @@ class ArenaAutomationRunner:
                     draft_mode_log=log_snap["draft_mode"],
                     pool_ids=pool_ids,
                     package_lookup=self._lookup_package_ids,
-                    in_rewards_flow=True,
+                    in_rewards_flow=(done_clicks == 0),
                 )
 
             # Exited rewards cleanly back to Arena lobby / mode select / main menu / next draft.
@@ -1057,7 +1064,7 @@ class ArenaAutomationRunner:
                     continue
 
                 # Sweep reward parcels (or re-click done after full sweep if a parcel blocked Done)
-                if reward_act == "click_done" and perc.action_point and parcel_idx > 0 and parcel_idx % len(_REWARD_PARCEL_POINTS) == 0:
+                if reward_act == "click_done" and perc.action_point and parcel_idx > 0 and parcel_idx % len(_REWARD_PARCEL_SLOTS) == 0:
                     pt = perc.action_point
                     self._log("INFO", f"[执行][竞技场] 再次点击「完成/领取」结束领奖 ({pt[0]}, {pt[1]})")
                     if self._click(pt[0], pt[1]):
@@ -1066,9 +1073,9 @@ class ArenaAutomationRunner:
                         return False
                     continue
 
-                pt = _REWARD_PARCEL_POINTS[parcel_idx % len(_REWARD_PARCEL_POINTS)]
+                slot_label, pt = _REWARD_PARCEL_SLOTS[parcel_idx % len(_REWARD_PARCEL_SLOTS)]
                 parcel_idx += 1
-                self._log("INFO", f"[执行][竞技场] 点击开启竞技场奖励包 ({pt[0]}, {pt[1]})")
+                self._log("INFO", f"[执行][竞技场] 点击开启{slot_label}奖励包 ({pt[0]}, {pt[1]})")
                 self._click(pt[0], pt[1])
                 if not self._sleep(0.75):
                     return False
@@ -1087,10 +1094,10 @@ class ArenaAutomationRunner:
 
             # 2) After clicking Chest open: unopened glowing reward boxes have no text yet,
             #    so sweep the safe center parcel positions until reward text /「完成」appears.
-            if chest_opened and parcel_idx < len(_REWARD_PARCEL_POINTS):
-                pt = _REWARD_PARCEL_POINTS[parcel_idx]
+            if chest_opened and parcel_idx < len(_REWARD_PARCEL_SLOTS):
+                slot_label, pt = _REWARD_PARCEL_SLOTS[parcel_idx]
                 parcel_idx += 1
-                self._log("INFO", f"[执行][竞技场] 点击开启未翻开的奖励包 ({pt[0]}, {pt[1]})")
+                self._log("INFO", f"[执行][竞技场] 点击开启{slot_label}奖励包 ({pt[0]}, {pt[1]})")
                 self._click(pt[0], pt[1])
                 if not self._sleep(0.75):
                     return False

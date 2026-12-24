@@ -67,9 +67,28 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(exp_dir))
 
     install_mps_safe_to_patch()
+    import inspect
     import autostone_advisor_bridge  # type: ignore[import-not-found]
 
-    return int(autostone_advisor_bridge.main(forwarded) or 0)
+    sig = inspect.signature(autostone_advisor_bridge.main)
+    accepts_argv = any(
+        p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for p in sig.parameters.values()
+    )
+    if accepts_argv:
+        return int(autostone_advisor_bridge.main(forwarded) or 0)
+
+    prev_argv = sys.argv
+    try:
+        sys.argv = [str(exp_dir / "autostone_advisor_bridge.py"), *forwarded]
+        return int(autostone_advisor_bridge.main() or 0)
+    finally:
+        sys.argv = prev_argv
 
 
 if __name__ == "__main__":

@@ -240,6 +240,7 @@ export interface StatusSnapshot {
   };
   box_status?: {
     running: boolean;
+    hung?: boolean;
     cdp_ready: boolean;
     port: number;
     exe_path: string;

@@ -2333,7 +2333,7 @@ def test_arena_rewards_multi_step_chest_open_then_auto_gold_buy_next_run(tmp_pat
     assert snap["stopped_reason"] == "next_run_started"
     # Verify exact sequence:
     # 0: chest center (960, 540)
-    # 1: first parcel sweep (960, 540)
+    # 1: first parcel sweep (960, 315) — skips redundant (960, 540) right after chest open
     # 2: Done button (960, 860)
     # 3: 获取更多 (1500, 720)
     # 4: 150金币 (800, 760) — never clicked 12符文石 (1180, 760)!
@@ -2343,7 +2343,7 @@ def test_arena_rewards_multi_step_chest_open_then_auto_gold_buy_next_run(tmp_pat
     # 8: 入场 (1485, 865)
     # 9: Hero pick slot in next run!
     assert clicks[0] == (960, 540)
-    assert clicks[1] == (960, 540)
+    assert clicks[1] == (960, 315)
     assert clicks[2] == (960, 860)
     assert clicks[3] == (1500, 720)
     assert clicks[4] == (800, 760)
@@ -4236,4 +4236,78 @@ def test_active_draft_resume_hub_clicks_continue_and_never_buys_ticket(tmp_path:
     )
     runner.run()
     assert clicks == [(1482, 828)]
+
+
+def test_arena_rewards_no_duplicate_center_click_and_exits_immediately_on_no_active_draft(tmp_path: Path) -> None:
+    """Regression (2026-12-24 16:28 live log):
+    1) After clicking central chest (960, 540), parcel sweep must jump straight to (960, 315)
+       with positional labels instead of clicking (960, 540) twice in a row.
+    2) After clicking 「完成/领取」 and Arena.log records SetDraftMode - NO_ACTIVE_DRAFT,
+       exit immediately with ZERO stray post-Done parcel clicks even if a fading OCR frame still has reward text.
+    """
+    blank_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    ocr = _ScriptedOcrBackend()
+    perceiver = ArenaVisionPerceiver(ocr_backend=ocr)
+    feed = HsReplayArenaStatsFeed(cache_path=tmp_path / "reward_exit_cache.json")
+    feed.load_from_payload(_sample_hsreplay_payload())
+
+    session_dir = tmp_path / "Hearthstone_2026_12_24_16_00_00"
+    session_dir.mkdir(parents=True)
+    arena_log = session_dir / "Arena.log"
+    arena_log.write_text("D 16:27:53.0000000 SetDraftMode - IN_REWARDS\n", encoding="utf-8")
+
+    # Sequence reproducing live 16:28 run:
+    # Step 0: chest prompt -> click (960, 540)
+    # Step 1: unlabeled parcels -> click top (960, 315), NOT duplicate (960, 540)!
+    # Step 2: unlabeled parcels -> click bottom-left (640, 710)
+    # Step 3: revealed rewards + 「完成」(933, 495) -> click Done, Arena.log writes NO_ACTIVE_DRAFT
+    # Step 4: lingering transition OCR frame still showing "卡牌包" — MUST NOT trigger a stray parcel click!
+    screens = [
+        [("最终奖励", 960, 180), ("打开宝箱", 960, 560)],
+        [],
+        [],
+        [("1个卡牌包", 720, 440), ("完成", 933, 495)],
+        [("1个卡牌包", 720, 440)],
+    ]
+    step = {"i": 0}
+    clicks: list[tuple[int, int]] = []
+    logs: list[tuple[str, str]] = []
+
+    def _capture():
+        ocr.current_lines = screens[min(step["i"], len(screens) - 1)]
+        return blank_frame, None
+
+    def _click(x: int, y: int) -> bool:
+        clicks.append((x, y))
+        step["i"] += 1
+        if (x, y) == (933, 495):
+            with arena_log.open("a", encoding="utf-8") as fh:
+                fh.write("D 16:28:25.8810000 SetDraftMode - NO_ACTIVE_DRAFT\n")
+        return True
+
+    runner = ArenaAutomationRunner(
+        ArenaRunConfig(
+            arena_mode="normal",
+            draft_source="hsreplay",
+            auto_battle=False,
+            auto_new_ticket=False,
+            advising_only=False,
+            log_root=str(tmp_path),
+            poll_interval_sec=0.0,
+        ),
+        feed=feed,
+        perceiver=perceiver,
+        capture_fn=_capture,
+        click_fn=_click,
+        sleep_fn=lambda _s: None,
+        logger=lambda lvl, msg: logs.append((lvl, msg)),
+    )
+    snap = runner.run()
+    assert clicks == [(960, 540), (960, 315), (640, 710), (933, 495)], f"Unexpected clicks: {clicks}"
+    assert snap["stopped_reason"] == "run_rewards_claimed"
+    exec_msgs = [m for _lvl, m in logs if "[执行][竞技场]" in m]
+    assert any("点击开启上方奖励包" in m for m in exec_msgs)
+    assert any("点击开启左下奖励包" in m for m in exec_msgs)
+    assert any("[操作确认][竞技场] 奖励已结算" in m for _lvl, m in logs)
+
 

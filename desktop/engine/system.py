@@ -208,12 +208,12 @@ def live_services_snapshot(cfg: dict[str, Any], hotkey_ok: bool) -> list[dict[st
                 detail = (
                     "炉石盒子运行中（DOM 通道已就绪）"
                     if box_st.get("cdp_ready")
-                    else "炉石盒子运行中，但 DOM 通道未就绪（点「启动盒子」重启开启）"
+                    else "炉石盒子运行中，但 DOM 通道未就绪（点击启动时将检测并引导开启）"
                 )
             else:
                 detail = "炉石盒子运行中（OCR 模式）"
         else:
-            detail = box_health_error(st) or "炉石盒子未启动（请点「启动盒子」）"
+            detail = box_health_error(st) or "炉石盒子未启动（点击启动时将检测并引导拉起）"
         items.append(
             {
                 "key": "hsbox",
