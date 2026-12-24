@@ -36,10 +36,12 @@ IS_MAC = sys.platform == "darwin"
 
 MIN_DOTNET_SDK_VERSION = (10, 0, 402)
 
+DEFAULT_CHECKPOINT_RELEASE_TAG = "V6"
 DEFAULT_CHECKPOINT_FILENAME = "hearthpilot-r12a-eotv3-mild-18k.pt"
 DEFAULT_CHECKPOINT_SHA256 = "8409979e1b591e2bf92ecdcc135c8001a41d40419eb18275805179e3caa4022a"
 OFFICIAL_CHECKPOINT_URL = (
-    f"https://github.com/AmazingAmbudance/HearthPilot/releases/latest/download/{DEFAULT_CHECKPOINT_FILENAME}"
+    f"https://github.com/AmazingAmbudance/HearthPilot/releases/download/"
+    f"{DEFAULT_CHECKPOINT_RELEASE_TAG}/{DEFAULT_CHECKPOINT_FILENAME}"
 )
 
 MIRROR_SOURCES: dict[str, dict[str, Any]] = {
