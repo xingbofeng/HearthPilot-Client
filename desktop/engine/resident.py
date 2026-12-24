@@ -185,7 +185,7 @@ def mark_running(reason: str = "console_boot") -> None:
 
 def after_manual_start() -> None:
     set_start_cause("manual")
-    if not clear_manual_stop("手动开始对战"):
+    if not clear_manual_stop("手动开始实测"):
         return
     if RESIDENT is not None:
         try:
@@ -555,7 +555,7 @@ def bind_resident():
         reason = str(intent.get("reason") or "手动停止")
         at = str(intent.get("at") or "")
         when = f"，{at}" if at else ""
-        state.log("SYS", f"常驻：上次为手动停止（{reason}{when}），本次保持暂停；点「开始对战」或「开启守护」后继续监督。")
+        state.log("SYS", f"常驻：上次为手动停止（{reason}{when}），本次保持暂停；点「启动实测」或「开启守护」后继续监督。")
         return sup
     try:
         sup.start()

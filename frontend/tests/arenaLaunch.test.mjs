@@ -173,7 +173,7 @@ test('Arena and Ladder panels remove standalone 启动盒子 buttons and use pre
   );
 
   // Arena checks
-  assert.match(arenaSrc, /开始选牌 \+ 对战/);
+  assert.match(arenaSrc, /开始选牌 \+ 实测/);
   assert.match(arenaSrc, /仅选牌/);
   assert.match(arenaSrc, /仅参考/);
   assert.doesNotMatch(arenaSrc, /实测执行范围/);
@@ -197,7 +197,7 @@ test('Arena and Ladder panels remove standalone 启动盒子 buttons and use pre
   assert.doesNotMatch(ladderSrc, /● 炉石盒子已运行/);
   assert.doesNotMatch(ladderSrc, /启动盒子后直读出牌推荐/);
 
-  // Strict compliance wording guard: zero "自动" or "挂机" in cockpit UI & preflight copy
+  // Strict compliance wording guard: zero "自动", "挂机", or "对战" action phrasing in cockpit UI & preflight copy
   const launchSrc = fs.readFileSync(
     path.resolve(baseDir, '../src/utils/arenaLaunch.ts'),
     'utf8'
@@ -207,7 +207,7 @@ test('Arena and Ladder panels remove standalone 启动盒子 buttons and use pre
     ['RunCockpit.tsx', ladderSrc],
     ['arenaLaunch.ts', launchSrc],
   ]) {
-    assert.doesNotMatch(src, /自动|挂机/, `${label} must not contain prohibited wording (自动/挂机)`);
+    assert.doesNotMatch(src, /自动|挂机|选牌\s*\+\s*对战|选牌与对战|开始对战/, `${label} must not contain prohibited wording (自动/挂机/对战)`);
   }
 });
 

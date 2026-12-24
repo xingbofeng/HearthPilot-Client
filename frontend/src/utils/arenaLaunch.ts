@@ -213,7 +213,7 @@ export function evaluateArenaBoxPreflight({
   } else if (intent === 'battle') {
     description =
       draftSource === 'hsbox'
-        ? '当前使用网易炉石盒子进行选牌与对局，需要先启动盒子并连接 DOM 通道。'
+        ? '当前使用网易炉石盒子进行选牌与对局实测，需要先启动盒子并连接 DOM 通道。'
         : `当前选牌源为「${sourceLabel}」，选满 30 张后将由网易炉石盒子 DOM 衔接对局评测。`;
   } else if (intent === 'advisor') {
     description = '当前参考源为「网易炉石盒子」，需要先启动盒子并连接 DOM 通道以读取选牌推荐。';

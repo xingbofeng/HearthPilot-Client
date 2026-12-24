@@ -115,7 +115,7 @@ def api_save_delays(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     if effects:
         result["effects"] = effects
         if any(scope != "live" for scope in effects.values()):
-            result["note"] = "标 next_start 的字段要等下一次「开始对战」才生效；标 restart 的字段需重启生效。"
+            result["note"] = "标 next_start 的字段要等下一次「启动实测」才生效；标 restart 的字段需重启生效。"
     return result
 
 

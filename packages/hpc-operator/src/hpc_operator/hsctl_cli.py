@@ -612,7 +612,7 @@ DELAY_EFFECT = {
 }
 EFFECT_LABEL = {
     "live": "立即生效",
-    "next_start": "下次「开始对战」生效",
+    "next_start": "下次「启动实测」生效",
     "restart": "需重启脚本进程",
 }
 # 抓图类型：与 web_ui.py 的 SCREENSHOT_KINDS 一一对应（有测试盯着别漂移）。
@@ -3152,7 +3152,7 @@ def _serve_start(args, ctx: Ctx) -> int:
         reason = intent.get("reason") or "手动退出"
         at = intent.get("at") or "时间未知"
         print(f"上次为手动退出控制台（{reason}，{at}），看门狗本次不自动启动。")
-        print("  在页面里手动点「开始对战」/「开启常驻」后，自动拉起恢复正常。")
+        print("  在页面里手动点「启动实测」/「开启守护」后，自动拉起恢复正常。")
         return EXIT_OK
     # 端口被「卡死的旧控制台」占着时，新控制台只能顺延端口，用户按老地址会打不开。
     # 先查清楚并提示（--reclaim 时尝试结束它）；否则用户只看到 8765 连不上。
@@ -3646,7 +3646,7 @@ def cmd_serve_watchdog_status(args, ctx: Ctx) -> int:
         at = state.get("at") or "时间未知"
         if state.get("autostart_blocked"):
             print(f"  上次为手动退出控制台（{reason}，{at}）→ 看门狗不会自动拉起控制台")
-            print("  在页面里手动点「开始对战」/「开启常驻」后恢复正常。")
+            print("  在页面里手动点「启动实测」/「开启守护」后恢复正常。")
         else:
             print(
                 f"  上次为手动停止实盘评测（{reason}，{at}）→ 守护保持暂停；"
@@ -3995,7 +3995,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh", action="store_true", help="强制重新检测")
     p.set_defaults(handler=cmd_selfcheck)
 
-    p = sub.add_parser("start", parents=[common], help="开始对战")
+    p = sub.add_parser("start", parents=[common], help="开始实测")
     p.add_argument(
         "--keep-score", action="store_true", help="保留已有战绩（等同 resume）"
     )

@@ -225,7 +225,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
   const battleNameHint = !canAutoBattle
     ? ''
     : !playerName.trim()
-      ? '使用「选牌 + 对战」前需填写并保存战网昵称'
+      ? '使用「选牌 + 实测」前需填写并保存战网昵称'
       : playerName.trim() !== savedPlayerName
         ? '请先保存战网昵称'
         : '';
@@ -346,7 +346,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
           (advisingOnly
             ? '已开启竞技场只读选牌参考'
             : autoBattle
-              ? '已启动竞技场选牌与对战'
+              ? '已启动竞技场选牌与对局实测'
               : '已启动竞技场仅选牌实测')
       );
       await Promise.all([fetchArenaStatus(), onRefreshStatus()]);
@@ -685,7 +685,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                   <>
                     <Robot size={14} weight="fill" style={{ color: 'var(--hs-accent)' }} />
                     <span style={{ color: 'var(--hs-accent)' }}>
-                      {runningAutoBattle ? '竞技场选牌与对战运行中' : '竞技场仅选牌实测中'}
+                      {runningAutoBattle ? '竞技场选牌与对局实测中' : '竞技场仅选牌实测中'}
                     </span>
                   </>
                 ) : (
@@ -713,11 +713,11 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                   </span>
                   <span style={{ minWidth: 0 }}>
                     <span className="hs-mode-title">
-                      {busyAction === 'start_battle' ? '启动中…' : '开始选牌 + 对战'}
+                      {busyAction === 'start_battle' ? '启动中…' : '开始选牌 + 实测'}
                     </span>
                     <span className="hs-mode-sub">
                       {canAutoBattle
-                        ? `${draftSourceShortLabel} 选牌 · 盒子 DOM 协同对局`
+                        ? `${draftSourceShortLabel} 选牌 · 盒子 DOM 对局实测`
                         : '仅支持 Windows 炉石盒子'}
                     </span>
                   </span>
@@ -794,7 +794,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                   onClick={() => void handleStopArena('now')}
                   style={{ flex: 1, height: 42, fontWeight: 700, borderRadius: 10 }}
                 >
-                  {runningAutoBattle ? '停止选牌 + 对战' : '停止仅选牌'}
+                  {runningAutoBattle ? '停止选牌 + 实测' : '停止仅选牌'}
                 </Button>
                 {runningAutoBattle && (
                   <Button
@@ -870,10 +870,10 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
               <div className="hs-eyebrow" style={{ marginBottom: 0 }}>
                 <Sword size={14} weight="bold" style={{ color: 'var(--hs-accent)' }} />
-                <span>{canAutoBattle ? '竞技场选牌与对战配置' : '竞技场选牌配置'}</span>
+                <span>{canAutoBattle ? '竞技场选牌与实测配置' : '竞技场选牌配置'}</span>
               </div>
               <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 11 }}>
-                {isWin ? 'Win · 多源选牌 + 盒子对局' : 'macOS · 火石 / HSReplay'}
+                {isWin ? 'Win · 多源选牌 + 盒子实测' : 'macOS · 火石 / HSReplay'}
               </Tag>
             </div>
 
@@ -1177,7 +1177,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                         ? '选牌 → 备战 → 对局 → 结算'
                         : '选英雄 → 选满 30 张停备战页'
                       : canAutoBattle
-                        ? '选牌 + 对战 / 仅选牌 / 仅参考 按需启动'
+                        ? '选牌 + 实测 / 仅选牌 / 仅参考 按需启动'
                         : '仅选牌 / 仅参考 按需启动')}
                 </div>
               </div>
@@ -1216,7 +1216,7 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                 </div>
                 <div className="hs-telemetry-sub">
                   {autoBattleEnabled
-                    ? `已选 ${runner?.picks_made ?? 0} 次 · 对战 ${runner?.matches_played ?? 0} 场`
+                    ? `已选 ${runner?.picks_made ?? 0} 次 · 实测 ${runner?.matches_played ?? 0} 场`
                     : `已选 ${runner?.picks_made ?? 0} 次 · 满 30 张停备战页`}
                 </div>
               </div>
