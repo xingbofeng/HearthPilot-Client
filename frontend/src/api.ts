@@ -834,7 +834,7 @@ export const api = {
       synced_strategy?: string | null;
       synced_deck_name?: string | null;
       error?: string;
-    }>('/api/models/activate', { method: 'POST', body: JSON.stringify({ model_id: modelId }) }, 120000),
+    }>('/api/models/activate', { method: 'POST', body: JSON.stringify({ model_id: modelId }) }, 240000),
 
   revertToOfficialModel: () =>
     requestJson<{

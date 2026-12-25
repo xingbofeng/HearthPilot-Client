@@ -968,10 +968,14 @@ class ArenaAutomationRunner:
                     return
                 joined_raw = "".join(str(t or "").strip() for t in perc.raw_lines)
                 joined_lower = joined_raw.lower()
-                if any(k in joined_raw for k in payment_guard_kws):
+                if perc.screen == "post_game":
+                    pt = perc.action_point or (960, 650)
+                    self._log("INFO", f"[执行][竞技场] 对局结算点击继续返回竞技场 ({pt[0]}, {pt[1]})")
+                    self._click(pt[0], pt[1])
+                elif any(k in joined_raw for k in payment_guard_kws):
                     # 安全红线：结算推进期间绝不点击任何疑似消费/通票弹窗
                     return
-                if perc.screen == "post_game" or any(k in joined_lower for k in dismiss_kws):
+                elif any(k in joined_lower for k in dismiss_kws):
                     pt = perc.action_point or (960, 650)
                     self._log("INFO", f"[执行][竞技场] 对局结算点击继续返回竞技场 ({pt[0]}, {pt[1]})")
                     self._click(pt[0], pt[1])

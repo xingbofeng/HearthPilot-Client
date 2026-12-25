@@ -521,7 +521,7 @@ class ClickExecutor:
                 )
                 if not ready:
                     raise RuntimeError("choose_one_options_pending")
-            self.sleep(self._popup_unfold_delay())
+            self.sleep(max(0.55, self._popup_unfold_delay()))
             self.click.choose_discover_card(choice.choice_index, choice.choice_count)
 
     def _click_hero_power(self, slot):

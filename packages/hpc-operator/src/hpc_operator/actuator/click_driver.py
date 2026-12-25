@@ -903,7 +903,9 @@ def choose_card(card_index, card_num):
 
 DISCOVER_CARD_X = {
     1: (960,),
-    2: (760, 1160),
+    # Two-option Choose One / Discover layouts in 1920x1080 sit wider apart (~685 / ~1235)
+    # with an empty cancel gap around 805..1115; older (760, 1160) could clip the inner gap.
+    2: (685, 1235),
     3: (560, 960, 1360),
     # Four-option menus (e.g. BG31_BOB and CATA_190h), at 1920x1080.
     4: (400, 775, 1150, 1525),
@@ -966,7 +968,8 @@ def choose_discover_card(choice_index, choice_count):
     assert 0 <= choice_index < len(positions)
     y = 540 if choice_count == 1 else 500
     cx = positions[choice_index]
-    _click_battle_box(Rect(cx - 55, y - 65, cx + 55, y + 65), (cx, y))
+    half_w = 45 if choice_count == 2 else 55
+    _click_battle_box(Rect(cx - half_w, y - 65, cx + half_w, y + 65), (cx, y))
 
 
 STARTING_CARD_X = {

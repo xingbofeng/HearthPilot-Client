@@ -1575,17 +1575,14 @@ class HearthPilotTrainingService:
                 if engine is not None:
                     reloaded = engine.reload_checkpoint(OFFICIAL_BUNDLE_SENTINEL, on_ready=save_bundle_selection)
                 else:
-                    cur_paths = resolve_hearthpilot_paths()
-                    already_active = (
-                        cur_paths.get("model_mode") == "ensemble"
-                        and bool(cur_paths.get("official_bundle_ready"))
-                    )
-                    if not already_active:
-                        bundle_paths = resolve_hearthpilot_paths(checkpoint=OFFICIAL_BUNDLE_SENTINEL)
-                        if bundle_paths.get("model_mode") != "ensemble":
-                            raise ValueError("当前引擎无法解析官方集成权重，请检查安装目录。")
-                        candidate = HearthPilotPlanner.start_client(bundle_paths)
-                        candidate.stop()
+                    bundle_paths = resolve_hearthpilot_paths(checkpoint=OFFICIAL_BUNDLE_SENTINEL)
+                    if bundle_paths.get("model_mode") != "ensemble":
+                        raise ValueError("当前引擎无法解析官方集成权重，请检查安装目录。")
+                    if not Path(bundle_paths["worker_dll"]).is_file():
+                        raise ValueError(f"FasterStone 模拟引擎缺失：{bundle_paths['worker_dll']}")
+                    # All 8 ensemble weights are already SHA-256 verified above; skip spinning up
+                    # all 8 models synchronously while idle (on Windows CPU card-cache build takes
+                    # several minutes and would time out the UI RPC).
                     save_bundle_selection()
 
                 self._emit_app_log(

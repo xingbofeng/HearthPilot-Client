@@ -259,13 +259,12 @@ def test_training_service_official_bundle_lifecycle_and_guards(
     assert official_item["trainable"] is False
     assert official_item["is_active_inference"] is False
 
-    fake_client = MagicMock()
-    with patch.object(HearthPilotPlanner, "start_client", return_value=fake_client) as mock_start:
+    # Idle activation verifies SHA-256 and saves immediately without blocking on 8-model CPU spin-up
+    with patch.object(HearthPilotPlanner, "start_client") as mock_start:
         act = svc.activate_inference_model(OFFICIAL_BUNDLE_MODEL_ID)
     assert act["ok"] is True
     assert saved_hp["checkpoint"] == OFFICIAL_BUNDLE_SENTINEL
-    assert mock_start.called
-    assert fake_client.stop.called
+    assert not mock_start.called
     assert act["official_bundle"]["is_active"] is True
     assert [m["id"] for m in act["models"] if m["is_active_inference"]] == [OFFICIAL_BUNDLE_MODEL_ID]
 

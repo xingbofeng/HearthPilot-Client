@@ -1489,12 +1489,32 @@ class SampleLibraryStore:
             text = "\n".join(lines).strip()
 
         entries: list[dict[str, Any]] = []
+
+        def _collect_entries(obj: Any) -> None:
+            if isinstance(obj, list):
+                for x in obj:
+                    if isinstance(x, dict):
+                        entries.append(x)
+            elif isinstance(obj, dict):
+                if str(obj.get("match_id") or "").strip():
+                    entries.append(obj)
+                    return
+                # Compatibility: unwrap nested arrays of match dicts (e.g. {"matches": [...]} or {"败局归因": [...]})
+                found_nested = False
+                for val in obj.values():
+                    if isinstance(val, list) and any(
+                        isinstance(it, dict) and str(it.get("match_id") or "").strip() for it in val
+                    ):
+                        for it in val:
+                            if isinstance(it, dict) and str(it.get("match_id") or "").strip():
+                                entries.append(it)
+                                found_nested = True
+                if not found_nested:
+                    entries.append(obj)
+
         try:
             whole = json.loads(text)
-            if isinstance(whole, dict):
-                entries.append(whole)
-            elif isinstance(whole, list):
-                entries.extend(x for x in whole if isinstance(x, dict))
+            _collect_entries(whole)
         except Exception:
             for ln in text.splitlines():
                 s = ln.strip()
@@ -1502,8 +1522,7 @@ class SampleLibraryStore:
                     continue
                 try:
                     item = json.loads(s)
-                    if isinstance(item, dict):
-                        entries.append(item)
+                    _collect_entries(item)
                 except Exception:
                     continue
 
@@ -1511,17 +1530,24 @@ class SampleLibraryStore:
             return {"ok": False, "error": "未能解析有效的 JSON / JSONL 复盘结论，请检查格式。"}
 
         updated = 0
+        parsed_with_mid = 0
+        invalid_attributions: list[str] = []
         with self._lock, closing(self._connect()) as conn, conn:
             for item in entries:
                 mid = str(item.get("match_id") or default_match_id or "").strip()
                 if not mid:
                     continue
+                parsed_with_mid += 1
                 row = conn.execute("SELECT * FROM matches WHERE match_id = ?", (mid,)).fetchone()
                 if row is None:
                     continue
-                att = str(item.get("attribution") or row["attribution"] or "").strip()
-                if att not in ATTRIBUTION_LABELS:
+                raw_att = str(item.get("attribution") or "").strip()
+                if raw_att and raw_att not in ATTRIBUTION_LABELS:
+                    if raw_att not in invalid_attributions:
+                        invalid_attributions.append(raw_att)
                     att = str(row["attribution"] or "")
+                else:
+                    att = raw_att or str(row["attribution"] or "")
                 add_bench = bool(item.get("add_to_benchmark")) or bool(row["in_benchmark"])
                 summary_note = str(item.get("summary") or item.get("root_cause") or "").strip()
                 new_notes = str(row["notes"] or "").strip()
@@ -1545,9 +1571,30 @@ class SampleLibraryStore:
                 )
                 updated += 1
 
+        if parsed_with_mid == 0:
+            return {
+                "ok": False,
+                "error": (
+                    "已解析到 JSON 内容，但未找到包含顶层 match_id 的记录。"
+                    "请输出扁平 JSONL（每行一个含 match_id 的对象，可参考导出包中的 AI_REVIEW_PROMPT.md 与 analysis.example.jsonl）。"
+                ),
+            }
         if updated == 0:
-            return {"ok": False, "error": "未找到匹配的 match_id 样本记录。"}
-        return {"ok": True, "updated": updated, "message": f"已导入并关联 {updated} 条 AI 复盘归因结论。"}
+            return {
+                "ok": False,
+                "error": f"未在本地样本库中找到匹配的 match_id 记录（共解析 {parsed_with_mid} 条）。",
+            }
+        warnings: list[str] = []
+        if invalid_attributions:
+            valid_list = " / ".join(ATTRIBUTION_LABELS.keys())
+            warnings.append(
+                f"检测到 {len(invalid_attributions)} 个非标准 attribution 值（{', '.join(invalid_attributions[:3])}），"
+                f"已保留原分类；合法值仅为：{valid_list}"
+            )
+        msg = f"已导入并关联 {updated} 条 AI 复盘归因结论。"
+        if warnings:
+            msg = f"{msg} 注意：{warnings[0]}"
+        return {"ok": True, "updated": updated, "warnings": warnings, "message": msg}
 
     # ------------------------------------------------------------------ AI Agent Prompt & Redacted Batch Export
     def build_ai_review_prompt(
@@ -1779,13 +1826,57 @@ class SampleLibraryStore:
                     "matches": exported_summaries,
                 }
                 zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+
+                example_mid = str(exported_summaries[0].get("match_id") or "m_example_0001")
+                example_line = json.dumps(
+                    {
+                        "match_id": example_mid,
+                        "attribution": "strategy_value",
+                        "key_turn": 6,
+                        "add_to_benchmark": True,
+                        "root_cause": "T6 场攻足够斩杀但选择随从交换，错失斩杀窗口。",
+                        "recommended_play": "优先法术直伤加全员打脸直接终结对局。",
+                    },
+                    ensure_ascii=False,
+                )
+                zf.writestr("analysis.example.jsonl", example_line + "\n")
+                zf.writestr(
+                    "AI_REVIEW_PROMPT.md",
+                    (
+                        "# HearthPilot-Client 多局脱敏样本批量 AI 复盘提示词\n\n"
+                        "请将下方提示词与本压缩包目录一起交给 Claude Code / Codex / 豆包等本地 AI 工具：\n\n"
+                        "---\n\n"
+                        "你是一名《炉石传说》AI 策略与工程复盘分析师。请阅读本目录下的 `manifest.json`，"
+                        "以及每局位于 `matches/<match_id>/summary.json` 和 `matches/<match_id>/steps.jsonl` 的脱敏轨迹，逐局完成败因/失误复盘，并**将最终结论输出为扁平 JSONL 文件 `analysis.jsonl`**。\n\n"
+                        "## 严格输出格式要求（可直接导回客户端）\n\n"
+                        "1. **每行一条扁平 JSON 对象**（JSONL 格式，禁止包在 `{\"总体结论\": ..., \"败局归因\": [...]}` 等嵌套结构中），顶层必须包含以下字段：\n"
+                        "   - `match_id`（string）：与 `manifest.json` 中完全一致的对局 ID。\n"
+                        "   - `attribution`（string，**严格四选一，禁止填写中文自由文本**）：\n"
+                        "     - `strategy_value`：策略 / 估值网络决策失误（错失斩杀、出牌顺序、资源规划）\n"
+                        "     - `simulator_rule`：模拟器 / 规则建模偏差（卡牌结算或机制理解偏差）\n"
+                        "     - `log_parser`：日志状态机 / 盘面同步解析异常\n"
+                        "     - `box_ocr_dom`：外部盒子 DOM / OCR 识别或操作确认异常\n"
+                        "   - `key_turn`（integer）：最关键的转折回合号（无明显失误填 `0`）。\n"
+                        "   - `add_to_benchmark`（boolean）：仅当该局存在**可复现、有回归验证价值的明确失误**时设为 `true`，否则为 `false`。\n"
+                        "   - `root_cause`（string）：简明中文根因总结（建议 1-2 句）。\n"
+                        "   - `recommended_play`（string）：该关键回合更优打法或修复建议。\n"
+                        "2. **事实约束**：若某局 `channel` 为 `offline_import`，`steps.jsonl` 中可能缺少 `winrate` 或 `candidates` 字段，请仅基于真实盘面与出牌序列分析，**严禁编造胜率数值**。\n"
+                        "3. 合法单行示例见同目录 `analysis.example.jsonl`。\n"
+                    ),
+                )
                 zf.writestr(
                     "README_AI_REVIEW.md",
                     (
                         "# HearthPilot-Client 脱敏对局样本包\n\n"
-                        "- 本压缩包由 `HearthPilot-Client · 样本与错题库` 导出，已自动脱敏战网昵称（BattleTag）、玩家名、本机路径、私密自定义套牌标题与凭证信息。\n"
-                        "- 每局位于 `matches/<match_id>/summary.json` 与 `matches/<match_id>/steps.jsonl`。\n"
-                        "- 可直接让本地 Claude Code / Codex 阅读本目录并输出 `analysis.jsonl`（每行包含 `match_id`, `attribution`, `key_turn`, `add_to_benchmark`, `root_cause`, `recommended_play`），随后在客户端点击「导入 AI 复盘结论」即可完成闭环归因。\n"
+                        "本压缩包由 `HearthPilot-Client · 样本与复盘库` 导出，已自动脱敏战网昵称（BattleTag）、玩家名、本机路径、私密自定义套牌标题与凭证信息。\n\n"
+                        "## 目录结构\n"
+                        "- `manifest.json`：本次导出的全部对局索引摘要。\n"
+                        "- `AI_REVIEW_PROMPT.md`：**开箱即用的多局批量 AI 复盘提示词**（含字段规范与四分类枚举）。\n"
+                        "- `analysis.example.jsonl`：合法的扁平 JSONL 导入示例。\n"
+                        "- `matches/<match_id>/summary.json` & `steps.jsonl`：每局脱敏摘要与逐回合盘面步骤。\n\n"
+                        "## 闭环复盘步骤\n"
+                        "1. 解压后将目录连同 `AI_REVIEW_PROMPT.md` 交给本地 Claude Code / Codex / 豆包，生成 `analysis.jsonl`。\n"
+                        "2. 打开客户端「样本与复盘库」→ 点击 **「导入 AI 复盘结论」**，粘贴 `analysis.jsonl` 内容即可自动关联归因并沉淀错题基准集。\n"
                     ),
                 )
             os.replace(tmp_zip, dst)

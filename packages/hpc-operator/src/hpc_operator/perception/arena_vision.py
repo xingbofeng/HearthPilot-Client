@@ -141,6 +141,72 @@ _REWARD_SHOP_VETO_KWS: tuple[str, ...] = (
     "使用2张",
 )
 _REWARD_DONE_LABELS: tuple[str, ...] = ("完成", "领取", "点击领取", "领取奖励", "确定", "继续")
+_TICKET_COUNT_RE = re.compile(r"(?<!\d)(\d+)\s*张(?:旅店)?通票")
+_PASS_LEVEL_REWARD_RE = re.compile(r"等级\s*\d+\s*奖励")
+_PASS_REWARD_DISMISS_KWS: tuple[str, ...] = (
+    "传统对战奖励",
+    "獎勵路線",
+    "奖励路线",
+    "通行证奖励",
+    "战令奖励",
+    "等级提升",
+)
+_PASS_REWARD_SHOP_VETO_KWS: tuple[str, ...] = (
+    "符文石",
+    "宝珠",
+    "购买",
+    "支付",
+    "充值",
+    "礼包",
+    "合集",
+    "获取更多",
+    "獲取更多",
+    "旅店通票",
+    "通票",
+    "150金币",
+    "300金币",
+    "扣费",
+    "￥",
+    "¥",
+    "$",
+)
+
+
+def parse_ticket_inventory_count(text: str) -> Optional[int]:
+    """Extract exact integer Tavern Ticket count (e.g. '50张通票' -> 50, '0张通票' -> 0).
+
+    Returns None when no numeric ticket count is present, avoiding substring bugs
+    such as `'0张通票' in '50张通票'`.
+    """
+    counts = [int(m.group(1)) for m in _TICKET_COUNT_RE.finditer(text or "")]
+    if not counts:
+        return None
+    # If multiple counts appear (e.g. shop modal), caller checks shop flags; for lobby inventory take first.
+    return counts[0]
+
+
+def is_pass_level_reward_popup(text: str) -> bool:
+    """Return True for Tavern Pass / Reward Track level-up popups (e.g. '等级121奖励！ 传统对战奖励！ 50金币')."""
+    compact = _compact(text)
+    if not compact:
+        return False
+    if any(k in compact.lower() for k in _PASS_REWARD_SHOP_VETO_KWS):
+        return False
+    return bool(
+        _PASS_LEVEL_REWARD_RE.search(compact)
+        or any(k in compact for k in _PASS_REWARD_DISMISS_KWS)
+    )
+
+
+def _is_ticket_shop_modal(pay_text: str) -> bool:
+    counts = {int(m.group(1)) for m in _TICKET_COUNT_RE.finditer(pay_text or "")}
+    return (
+        "炉石传说：旅店通票" in pay_text
+        or "炉石传说:旅店通票" in pay_text
+        or 11 in counts
+        or 25 in counts
+        or ({1, 2}.issubset(counts))
+    )
 _REWARD_CHEST_OPEN_KWS: tuple[str, ...] = ("打开宝箱", "开启宝箱", "点击打开", "点击开启")
 
 
@@ -449,13 +515,7 @@ class ArenaVisionPerceiver:
         def _is_safe_pt(pt: tuple[int, int]) -> bool:
             return all(math.hypot(pt[0] - hx, pt[1] - hy) >= 48.0 for hx, hy in hazard_points)
 
-        is_ticket_shop_modal = (
-            "炉石传说：旅店通票" in pay_text
-            or "炉石传说:旅店通票" in pay_text
-            or "11张通票" in pay_text
-            or "25张通票" in pay_text
-            or ("1张通票" in pay_text and "2张通票" in pay_text)
-        )
+        is_ticket_shop_modal = _is_ticket_shop_modal(pay_text)
         is_arena_lobby_inventory = (
             "获取更多" in pay_text
             or "獲取更多" in pay_text
@@ -465,16 +525,22 @@ class ArenaVisionPerceiver:
         )
         has_ug = "地下竞技场" in pay_text or "地下" in pay_text
         has_nm = any(k in pay_text for k in ("普通竞技场", "普通竞技模式", "普通模式", "普通"))
+        ticket_counts_in_text = [int(m.group(1)) for m in _TICKET_COUNT_RE.finditer(pay_text)]
         has_2_cost = (
             any(k in pay_text for k in ("使用2张", "消耗2张", "2入场", "入场2", "300金币"))
             or (
                 (not is_ticket_shop_modal)
                 and (not is_arena_lobby_inventory)
-                and any(k in pay_text for k in ("2张旅店通票", "2张通票"))
+                and (2 in ticket_counts_in_text)
             )
         )
-        has_1_cost = any(
-            k in pay_text for k in ("1张旅店通票", "1张通票", "使用1张", "消耗1张", "1入场", "入场1", "150金币")
+        has_1_cost = (
+            any(k in pay_text for k in ("使用1张", "消耗1张", "1入场", "入场1", "150金币"))
+            or (
+                (not is_ticket_shop_modal)
+                and (not is_arena_lobby_inventory)
+                and (1 in ticket_counts_in_text)
+            )
         )
         has_hero_pick_heading = any(
             _strip_edge_symbols(t) in ("选择英雄", "选择你的英雄", "选择一个英雄", "选择一位英雄")
@@ -631,12 +697,14 @@ class ArenaVisionPerceiver:
                 )
 
         # 1b) Zero-ticket Arena entry screen ("0张通票" + "获取更多") -> open Gold purchase modal.
-        # Note: Do NOT gate on `not has_money_or_shop`, because lines on the Arena lobby (e.g.
-        # reward/currency text containing "金币"/"购买") routinely set `has_money_or_shop=True`,
-        # while clicking "获取更多" never spends currency directly and still enforces `_is_safe_pt`.
-        # Also use `has_hero_pick_heading` instead of `"选择英雄" not in pay_text`, because the
-        # Arena lobby welcome banner reads "选择英雄，从我们提供的卡牌中选牌构筑套牌！".
-        zero_tickets = any(k in pay_text for k in ("0张通票", "0张旅店通票", "没有旅店通票", "通票不足"))
+        # Parse integer ticket count with digit boundaries so "50张通票" / "10张通票" / "20张通票"
+        # are NEVER misclassified as 0 tickets via substring match.
+        ticket_count = parse_ticket_inventory_count(pay_text)
+        zero_tickets = (
+            (ticket_count == 0)
+            if ticket_count is not None
+            else any(k in pay_text for k in ("没有旅店通票", "通票不足"))
+        )
         if zero_tickets and not has_hero_pick_heading:
             get_more_matches = _dedupe_points([
                 pt
@@ -814,6 +882,18 @@ class ArenaVisionPerceiver:
         lines = _strip_own_overlay_lines(lines)
         raw_texts = tuple(txt for txt, _, _ in lines)
         joined = " ".join(_compact(t) for t in raw_texts)
+
+        # Tavern Pass / Reward Track level-up reward popup (e.g. "等级121奖励！ 50 传统对战奖励！ 50金币"):
+        # Check BEFORE ticket_entry so a free gold reward popup is dismissed cleanly instead of
+        # tripping payment/active_run_guard protection.
+        if is_pass_level_reward_popup(joined):
+            return ArenaScreenPerception(
+                screen="post_game",
+                draft_phase="POST_GAME",
+                action_point=(960, 540),
+                raw_lines=raw_texts,
+                note="识别到通行证/奖励路线升级奖励弹窗，点击继续关闭",
+            )
 
         # Ready-Up Screen (already drafted 30-card deck ready to queue!):
         # Check BEFORE ticket_entry so a Ready-Up screen whose reward preview / HSBox panel
