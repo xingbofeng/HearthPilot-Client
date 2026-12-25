@@ -23,7 +23,7 @@ def _load_script(name: str):
 # ---------------------------------------------------------------------------
 # Issue #14: Small windowed mode template match & unselected deck guard
 # ---------------------------------------------------------------------------
-def test_issue14_small_window_downscale_upscale_template_match(tmp_path, monkeypatch):
+def test_small_window_downscale_upscale_template_match(tmp_path, monkeypatch):
     from hpc_operator.actuator import battle_entry
 
     # Create a crisp synthetic high-frequency button template at reference 1920x1080 scale
@@ -62,7 +62,7 @@ def test_issue14_small_window_downscale_upscale_template_match(tmp_path, monkeyp
     battle_entry.clear_template_cache()
 
 
-def test_issue14_user_template_dir_takes_precedence_over_bundled(tmp_path, monkeypatch):
+def test_user_template_dir_takes_precedence_over_bundled(tmp_path, monkeypatch):
     from hpc_operator.actuator import battle_entry
 
     custom = np.tile(np.linspace(20, 230, 80, dtype=np.uint8), (32, 1))
@@ -81,7 +81,7 @@ def test_issue14_user_template_dir_takes_precedence_over_bundled(tmp_path, monke
     battle_entry.clear_template_cache()
 
 
-def test_issue14_unselected_deck_grey_start_button_blocks_click(monkeypatch):
+def test_unselected_deck_grey_start_button_blocks_click(monkeypatch):
     from hpc_operator.actuator import battle_entry, fsm_action
 
     # Simulate deck_select screen where start button is greyed out (visible=False, low score ~0.20)
@@ -209,7 +209,7 @@ def test_desktop_start_button_borderline_score_and_color_glow_guard(monkeypatch)
 # ---------------------------------------------------------------------------
 # Issue #15: Smart CUDA plan selection, Blackwell check, preflight & overlay
 # ---------------------------------------------------------------------------
-def test_issue15_select_cuda_plan_by_driver_and_gpu():
+def test_select_cuda_plan_by_driver_and_gpu():
     cuda_rt = _load_script("cuda_runtime")
 
     plan_1660 = cuda_rt.select_cuda_plan(
@@ -236,7 +236,7 @@ def test_issue15_select_cuda_plan_by_driver_and_gpu():
         )
 
 
-def test_issue15_preflight_check_cuda_friendly_errors(monkeypatch):
+def test_preflight_check_cuda_friendly_errors(monkeypatch):
     cuda_rt = _load_script("cuda_runtime")
 
     monkeypatch.setattr(cuda_rt, "_run_cuda_smoke", lambda *a, **kw: (False, "AssertionError: CPU_ONLY_TORCH"))
@@ -254,7 +254,7 @@ def test_issue15_preflight_check_cuda_friendly_errors(monkeypatch):
     assert ok
 
 
-def test_issue15_activate_preserves_verified_cu124_overlay_across_upgrades(tmp_path, monkeypatch):
+def test_activate_preserves_verified_cu124_overlay_across_upgrades(tmp_path, monkeypatch):
     cuda_rt = _load_script("cuda_runtime")
     overlay = tmp_path / "data" / "cuda" / "torch-cu124-cp312" / "torch"
     overlay.mkdir(parents=True)

@@ -17,14 +17,14 @@ from hpc_sim_pilot import hardware, training_service
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_issue_16_engine_modal_hides_horizontal_overflow() -> None:
+def test_engine_modal_hides_horizontal_overflow() -> None:
     modal_tsx = (
         REPO_ROOT / "frontend" / "src" / "components" / "HearthPilotEngineModal.tsx"
     ).read_text(encoding="utf-8")
     assert "overflowX: 'hidden'" in modal_tsx
 
 
-def test_issue_19_importing_training_service_does_not_import_torch() -> None:
+def test_importing_training_service_does_not_import_torch() -> None:
     pkg_srcs = [str(p) for p in sorted((REPO_ROOT / "packages").glob("*/src")) if p.is_dir()]
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
@@ -49,7 +49,7 @@ def test_issue_19_importing_training_service_does_not_import_torch() -> None:
     assert payload["torch_loaded"] is False
 
 
-def test_issue_21_torch_subprocess_probe_singleflight_and_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_torch_subprocess_probe_singleflight_and_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
     hardware.invalidate_torch_probe_cache()
     entered = threading.Event()
     release = threading.Event()
@@ -108,7 +108,7 @@ def test_issue_21_torch_subprocess_probe_singleflight_and_invalidation(monkeypat
         hardware.invalidate_torch_probe_cache()
 
 
-def test_issue_21_training_service_hardware_singleflight_does_not_block_job_lists(
+def test_training_service_hardware_singleflight_does_not_block_job_lists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -172,7 +172,7 @@ def test_issue_21_training_service_hardware_singleflight_does_not_block_job_list
     assert detect_calls == 2
 
 
-def test_issue_21_frontend_decouples_job_loading_and_deduplicates_plan() -> None:
+def test_frontend_decouples_job_loading_and_deduplicates_plan() -> None:
     panel_tsx = (
         REPO_ROOT / "frontend" / "src" / "components" / "ModelTrainingPanel.tsx"
     ).read_text(encoding="utf-8")
@@ -181,7 +181,7 @@ def test_issue_21_frontend_decouples_job_loading_and_deduplicates_plan() -> None
     assert "lastResolvedPlanKeyRef" in panel_tsx
 
 
-def test_issue_18_windows_startup_elevation_coordinator_and_core_stamp() -> None:
+def test_windows_startup_elevation_coordinator_and_core_stamp() -> None:
     main_cjs = (REPO_ROOT / "desktop" / "main.cjs").read_text(encoding="utf-8")
     assert "_training_metadata.py" in main_cjs
     assert "hardware.py" in main_cjs

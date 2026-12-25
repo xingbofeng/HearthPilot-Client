@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Regression tests for GitHub Issues #41, #42, #43, #44, #45 and Windows CI Path(None) fix."""
+"""Regression tests for Arena ticket parsing, pass reward dismissal, Choose One click layout, sample export/import, and model deletion."""
 
 from __future__ import annotations
 
@@ -79,11 +79,11 @@ def _fake_state():
         ("没有通票数字", None),
     ],
 )
-def test_issue41_parse_ticket_inventory_count(text: str, expected: int | None):
+def test_parse_ticket_inventory_count(text: str, expected: int | None):
     assert parse_ticket_inventory_count(text) == expected
 
 
-def test_issue41_fifty_tickets_not_treated_as_zero_tickets():
+def test_fifty_tickets_not_treated_as_zero_tickets():
     perceiver = ArenaVisionPerceiver(ocr_backend=SimpleNamespace(name="vision"))
     work_lines = [
         ("最佳奖励", 0.99, (300, 200)),
@@ -104,7 +104,7 @@ def test_issue41_fifty_tickets_not_treated_as_zero_tickets():
     assert kind != "open_gold_shop"
 
 
-def test_issue41_zero_tickets_still_opens_gold_shop():
+def test_zero_tickets_still_opens_gold_shop():
     perceiver = ArenaVisionPerceiver(ocr_backend=SimpleNamespace(name="vision"))
     work_lines = [
         ("最佳奖励", 0.99, (300, 200)),
@@ -140,11 +140,11 @@ def test_issue41_zero_tickets_still_opens_gold_shop():
         ("50张通票 获取更多", False),
     ],
 )
-def test_issue43_is_pass_level_reward_popup(text: str, expected: bool):
+def test_is_pass_level_reward_popup(text: str, expected: bool):
     assert is_pass_level_reward_popup(text) is expected
 
 
-def test_issue43_pass_reward_popup_classified_as_post_game_not_ticket_entry():
+def test_pass_reward_popup_classified_as_post_game_not_ticket_entry():
     perceiver = ArenaVisionPerceiver(ocr_backend=SimpleNamespace(name="vision", _use_apple_vision=True))
     fake_lines = [
         ("等级121奖励！", 0.99, (960, 280)),
@@ -172,7 +172,7 @@ def test_issue43_pass_reward_popup_classified_as_post_game_not_ticket_entry():
 # ---------------------------------------------------------------------------
 
 
-def test_issue42_two_option_choose_one_coordinates_avoid_center_gap():
+def test_two_option_choose_one_coordinates_avoid_center_gap():
     assert DISCOVER_CARD_X[2] == (685, 1235)
     boxes: list[tuple[object, tuple[int, int]]] = []
 
@@ -193,7 +193,7 @@ def test_issue42_two_option_choose_one_coordinates_avoid_center_gap():
     assert (right_rect.left, right_rect.right) == (1190, 1280)
 
 
-def test_issue42_choose_one_unfold_delay_at_least_550ms():
+def test_choose_one_unfold_delay_at_least_550ms():
     sleeps: list[float] = []
     chosen: list[tuple[int, int]] = []
 
@@ -222,7 +222,7 @@ def test_issue42_choose_one_unfold_delay_at_least_550ms():
 # ---------------------------------------------------------------------------
 
 
-def test_issue45_redacted_zip_includes_prompt_example_and_nested_import_compat(tmp_path: Path):
+def test_redacted_zip_includes_prompt_example_and_nested_import_compat(tmp_path: Path):
     store = SampleLibraryStore(root_dir=tmp_path / "sample_library")
     match_id = record_pilot_step(
         state=_fake_state(),
@@ -309,7 +309,7 @@ def test_issue45_redacted_zip_includes_prompt_example_and_nested_import_compat(t
 # ---------------------------------------------------------------------------
 
 
-def test_ci_delete_model_handles_none_active_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_delete_model_handles_none_active_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     svc = HearthPilotTrainingService(project_root=tmp_path)
     run = svc._runs_dir / "demo-none-ckpt"
     run.mkdir(parents=True)
