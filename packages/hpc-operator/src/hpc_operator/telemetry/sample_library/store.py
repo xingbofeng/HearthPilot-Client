@@ -1476,6 +1476,35 @@ class SampleLibraryStore:
             self._remove_match_dir(rel)
         return {"ok": True, "deleted": deleted, "skipped_protected": skipped, "stats": self.storage_stats()}
 
+    def clear_all_matches(self, *, include_protected: bool = False) -> dict[str, Any]:
+        """Delete all archived match recordings (optionally preserving starred/benchmark samples)."""
+        self._ensure_initialized()
+        deleted = 0
+        skipped = 0
+        rel_dirs: list[str] = []
+        with self._lock, closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT match_id, rel_dir, starred, in_benchmark FROM matches"
+            ).fetchall()
+            for row in rows:
+                if not include_protected and (
+                    int(row["starred"] or 0) or int(row["in_benchmark"] or 0)
+                ):
+                    skipped += 1
+                    continue
+                conn.execute("DELETE FROM matches WHERE match_id = ?", (row["match_id"],))
+                rel_dirs.append(str(row["rel_dir"] or ""))
+                deleted += 1
+
+        for rel in rel_dirs:
+            self._remove_match_dir(rel)
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "skipped_protected": skipped,
+            "stats": self.storage_stats(),
+        }
+
     def import_analysis_jsonl(self, raw_text: str, *, default_match_id: str = "") -> dict[str, Any]:
         """Import AI Agent review conclusions (`analysis.jsonl` or single JSON object) into samples."""
         self._ensure_initialized()

@@ -255,8 +255,13 @@ class RecommendationFlow:
         # Tuple: (turn_number, normalized_instruction, entity_id, locked_at, raw_text)
         self._locked_box_slot: tuple[int, str, str | None, float, str] | None = None
         self._locked_box_slot_hit_at: float | None = None
-        self._box_slot_lock_grace_seconds = 3.5
-        self._box_slot_lock_settle_seconds = 1.5
+        self._box_slot_lock_grace_seconds = 1.8
+        self._box_slot_lock_settle_seconds = 0.8
+        # Safety valve for persistent `card_not_playable:*` stalemates (e.g. Box state
+        # desync after an in-game reconnect): avoid burning the entire turn rope.
+        self._unplayable_stall_key: tuple[int, int, str] | None = None
+        self._unplayable_stall_since: float | None = None
+        self._unplayable_stall_timeout_seconds = 15.0
         # ------------------------------------------------------------ 决策源
         # box_ai=True：现有 OCR 路径；False：本地卡组策略（planner）。
         # planner 缺失时强制回退盒子，避免“选了本地却没有搜索器”把流程带崩。
@@ -435,6 +440,8 @@ class RecommendationFlow:
         self._repeat_counts.clear()
         self._locked_box_slot = None
         self._locked_box_slot_hit_at = None
+        self._unplayable_stall_key = None
+        self._unplayable_stall_since = None
         self._local_retry_key = None
         self._local_retry_count = 0
         self._local_retry_not_before = 0.0
@@ -825,6 +832,8 @@ class RecommendationFlow:
                 return FlowStepResult(
                     FlowStepStatus.OBSERVE, "awaiting_action_confirmation")
             self._print_execution_result(result)
+            self._unplayable_stall_key = None
+            self._unplayable_stall_since = None
             # 本回合已经动过手：之后再出现的手牌增加都是“操作触发的抽牌”，
             # 不能再当成回合开始那张免费的。
             self._acted_this_turn = True
@@ -841,6 +850,56 @@ class RecommendationFlow:
             )
         except Exception as exc:
             code = f"{type(exc).__name__}:{exc}"
+            if "card_not_playable:" in code and self.box_ai:
+                cur_state = self._latest_state
+                cur_turn = int(getattr(cur_state, "game_num_turns_in_play", 0) or 0)
+                cur_rev = int(getattr(cur_state, "log_revision", 0) or 0)
+                stall_key = (cur_turn, cur_rev, code)
+                now = self.clock()
+                if self._unplayable_stall_key != stall_key:
+                    self._unplayable_stall_key = stall_key
+                    self._unplayable_stall_since = now
+                elif (
+                    self._unplayable_stall_timeout_seconds > 0
+                    and self._unplayable_stall_since is not None
+                    and (now - self._unplayable_stall_since) >= self._unplayable_stall_timeout_seconds
+                    and cur_state is not None
+                    and getattr(cur_state, "is_my_turn", False)
+                    and getattr(cur_state, "discover_choice_count", None) not in (1, 2, 3, 4)
+                    and (allowed_action_kinds is None or ActionKind.END_TURN in allowed_action_kinds)
+                ):
+                    self._unplayable_stall_key = None
+                    self._unplayable_stall_since = None
+                    self._announce(
+                        f"[兜底] 盒子连续 {self._unplayable_stall_timeout_seconds:.0f}s 推荐不可打出的手牌"
+                        f"（{exc}），疑似状态不同步，主动结束回合避免烧绳惩罚。"
+                    )
+                    end_proposed = ProposedAction(
+                        action_id=f"box-unplayable-endturn-{cur_rev}",
+                        frame_id=f"box-unplayable-endturn-{cur_rev}",
+                        created_at=time.time(),
+                        turn_number=cur_turn,
+                        log_revision=cur_rev,
+                        raw_instruction="结束回合",
+                        normalized_instruction="结束回合",
+                        action=ActionKind.END_TURN,
+                        semantic_confidence=1.0,
+                    )
+                    try:
+                        end_adapted = self.adapter(end_proposed, cur_state)
+                        print(f"[执行] {self._execution_text(end_adapted, end_proposed)}")
+                        end_res = self.controller.execute(end_adapted.manual_action, cur_state)
+                        if getattr(end_res, "cancelled", False):
+                            return FlowStepResult(FlowStepStatus.OBSERVE, "stopped")
+                        if end_res.executed:
+                            self._print_execution_result(end_res)
+                            self._acted_this_turn = True
+                            return FlowStepResult(FlowStepStatus.EXECUTED, "card_not_playable_end_turn_fallback")
+                    except Exception:
+                        pass
+            else:
+                self._unplayable_stall_key = None
+                self._unplayable_stall_since = None
             if "ability_auto_resolved:" in code:
                 auto_key = code.split("ability_auto_resolved:", 1)[1].split()[0]
                 now = self.clock()

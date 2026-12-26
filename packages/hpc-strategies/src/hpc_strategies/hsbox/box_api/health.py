@@ -13,6 +13,10 @@ DEFAULT_MID_HUNG_GRACE_SEC = 30.0
 DEFAULT_QUEUE_MISSING_GRACE_SEC = 10.0
 DEFAULT_QUEUE_HUNG_GRACE_SEC = 30.0
 DEFAULT_QUEUE_CDP_GRACE_SEC = 45.0
+DEFAULT_AUTO_RECOVERY_WINDOW_SEC = 600.0
+DEFAULT_AUTO_RECOVERY_MAX_ATTEMPTS = 3
+
+_auto_recovery_times: list[float] = []
 
 
 def reset_box_fault_tracker() -> None:
@@ -20,6 +24,11 @@ def reset_box_fault_tracker() -> None:
     global _fault_state, _fault_since
     _fault_state = ""
     _fault_since = None
+
+
+def reset_box_recovery_budget() -> None:
+    """Clear rate-limit history for automatic HSBox crash recovery (tests / new runs)."""
+    _auto_recovery_times.clear()
 
 
 def box_health(*, force=False):
@@ -190,3 +199,90 @@ def box_queue_gate_error(
                     "已禁止开启下一局，请先点击「退出盒子 → 启动盒子」恢复后再继续。"
                 )
     return ""
+
+
+def try_recover_box_runtime(
+    err: str,
+    *,
+    stop_event=None,
+    log_warn=None,
+    log_info=None,
+    max_attempts: int = DEFAULT_AUTO_RECOVERY_MAX_ATTEMPTS,
+    window_sec: float = DEFAULT_AUTO_RECOVERY_WINDOW_SEC,
+    clock=time.monotonic,
+    launch_fn=None,
+) -> tuple[bool, str]:
+    """Attempt rate-limited self-healing restart of HSBox on Windows before tripping circuit breaker.
+
+    Returns ``(recovered: bool, detail: str)``.
+    """
+    import sys
+
+    if sys.platform != "win32":
+        return False, "not_windows"
+    if stop_event is not None and stop_event.is_set():
+        return False, "stopped"
+
+    now = float(clock())
+    cutoff = now - max(1.0, float(window_sec))
+    _auto_recovery_times[:] = [t for t in _auto_recovery_times if t >= cutoff]
+    limit = max(0, int(max_attempts))
+    if len(_auto_recovery_times) >= limit:
+        return False, f"10分钟内已尝试恢复 {len(_auto_recovery_times)}/{limit} 次，达到熔断上限"
+
+    _auto_recovery_times.append(now)
+    attempt_no = len(_auto_recovery_times)
+
+    try:
+        from hpc_operator.perception import config as cfg_mod
+
+        dom_cfg = cfg_mod.box_dom_settings()
+    except Exception:
+        dom_cfg = {}
+
+    mode = "dom" if dom_cfg.get("enabled", True) else "ocr"
+    port = int(dom_cfg.get("port") or 9222)
+    exe = str(dom_cfg.get("exe_path") or "")
+
+    if callable(log_warn):
+        log_warn(
+            f"[盒子自愈] 检测到炉石盒子异常（{err}），正在尝试重启盒子恢复（10分钟内第 {attempt_no}/{limit} 次）……"
+        )
+
+    try:
+        if launch_fn is None:
+            from . import launcher as _launcher
+
+            launch_fn = _launcher.launch_box_for_mode
+        res = launch_fn(
+            mode,
+            port=port,
+            exe=exe,
+            auto_start=True,
+            restart_if_running=True,
+            force_restart=True,
+            startup_timeout=25.0,
+        )
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        if callable(log_warn):
+            log_warn(f"[盒子自愈] 重启炉石盒子异常：{detail}")
+        return False, detail
+
+    if isinstance(res, dict) and res.get("ok"):
+        reset_box_fault_tracker()
+        global _sample
+        _sample = (float("-inf"), "running")
+        detail = str(res.get("message") or "炉石盒子已重启就绪").rstrip("。")
+        if callable(log_info):
+            log_info(f"[盒子自愈] {detail}，继续当前实测。")
+        return True, detail
+
+    detail = str(
+        (res.get("message") or res.get("action") or "重启失败")
+        if isinstance(res, dict)
+        else "重启失败"
+    )
+    if callable(log_warn):
+        log_warn(f"[盒子自愈] 重启炉石盒子失败：{detail}")
+    return False, detail

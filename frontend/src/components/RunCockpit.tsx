@@ -44,6 +44,7 @@ import {
   Sword,
   TerminalWindow,
   Timer,
+  Trash,
   Trophy,
   Warning,
 } from '@phosphor-icons/react';
@@ -168,6 +169,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   const [recentSamples, setRecentSamples] = useState<SampleMatchSummary[]>([]);
   const [sampleStats, setSampleStats] = useState<SampleStorageStats | null>(null);
   const [loadingRecentSamples, setLoadingRecentSamples] = useState<boolean>(false);
+  const [clearingRecentSamples, setClearingRecentSamples] = useState<boolean>(false);
   const [copyingPromptId, setCopyingPromptId] = useState<string | null>(null);
   const [handoffLoadingId, setHandoffLoadingId] = useState<string | null>(null);
 
@@ -190,6 +192,25 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   useEffect(() => {
     void fetchRecentSamples();
   }, [fetchRecentSamples, status?.total_games, status?.games]);
+
+  const handleClearAllRecentSamples = async () => {
+    setClearingRecentSamples(true);
+    try {
+      const res = await api.clearAllSamples(true);
+      if (!res.ok) {
+        message.error(res.error || '清理全部录制记录失败');
+        return;
+      }
+      message.success(`已清理全部 ${res.deleted || 0} 局录制记录`);
+      setRecentSamples([]);
+      if (res.stats) setSampleStats(res.stats);
+      await fetchRecentSamples();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '清理录制记录异常');
+    } finally {
+      setClearingRecentSamples(false);
+    }
+  };
 
   const handleQuickCopySamplePrompt = async (matchId: string) => {
     setCopyingPromptId(matchId);
@@ -2621,6 +2642,25 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                         >
                           刷新
                         </Button>
+                        <Popconfirm
+                          title={`确认清理全部 ${sampleStats?.total_matches ?? recentSamples.length} 局录制记录？`}
+                          description="会同步删除本地已归档的对局轨迹文件，不可恢复。"
+                          okText="确认清理"
+                          cancelText="取消"
+                          okButtonProps={{ danger: true }}
+                          disabled={(sampleStats?.total_matches ?? recentSamples.length) === 0}
+                          onConfirm={() => void handleClearAllRecentSamples()}
+                        >
+                          <Button
+                            size="small"
+                            danger
+                            icon={<Trash size={13} />}
+                            disabled={(sampleStats?.total_matches ?? recentSamples.length) === 0}
+                            loading={clearingRecentSamples}
+                          >
+                            清理全部记录
+                          </Button>
+                        </Popconfirm>
                         {onOpenSampleLibrary && (
                           <Button
                             size="small"

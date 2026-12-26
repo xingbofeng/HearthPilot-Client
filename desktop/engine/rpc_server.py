@@ -337,6 +337,8 @@ def dispatch_request(
                 return samples.api_sample_annotate(payload)
             if path == "/api/samples/delete":
                 return samples.api_samples_delete(payload, q)
+            if path == "/api/samples/clear":
+                return samples.api_samples_clear_all(payload)
             if path == "/api/samples/quota":
                 return samples.api_samples_quota(payload)
             if path == "/api/samples/ai_prompt":

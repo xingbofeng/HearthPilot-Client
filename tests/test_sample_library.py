@@ -691,3 +691,60 @@ def test_compliance_log_classifier_handles_new_pacing_and_early_stop_terms() -> 
     assert _is_exec_line("交互节拍 延时 1.2s 后（步间缓冲与盘面采样）") is True
     entry = classify_log_entry("SYS", "[SYS] 交互节拍 延时 1.2s 后（回合初盘面稳定）")
     assert entry["is_noise"] is True and entry["fold_key"] == "HUMAN_DELAY"
+
+
+def test_clear_all_matches_protects_starred_by_default_and_clears_all_when_requested(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify clear_all_matches and POST /api/samples/clear remove disk files and respect include_protected."""
+    from engine import rpc_server, samples as samples_api
+
+    store = SampleLibraryStore(root_dir=tmp_path / "sample_lib")
+    monkeypatch.setattr(samples_api, "get_sample_library", lambda: store)
+
+    # Archive 3 matches: 1 plain, 1 starred, 1 benchmark
+    def _add_match(gen: int, won: bool) -> str:
+        st = _make_fake_strategy_state(gen=gen, turn=4, rev=gen * 10)
+        mid = record_pilot_step(
+            state=st,
+            source_mode="auto",
+            strategy_key="hearthpilot:打脸法",
+            deck_name="打脸法",
+            action_text="结束回合",
+            winrate=52.0,
+            store=store,
+        )
+        assert mid is not None
+        finalize_live_match(won=won, source_mode="auto", store=store)
+        return mid
+
+    m_plain = _add_match(1, False)
+    m_star = _add_match(2, True)
+    m_bench = _add_match(3, False)
+    store.update_match_annotations(m_star, starred=True)
+    store.update_match_annotations(m_bench, in_benchmark=True)
+
+    assert store.storage_stats()["total_matches"] == 3
+
+    # 1) Default clear_all via RPC preserves starred & benchmark
+    body1, code1 = rpc_server.dispatch_request(
+        "POST", "/api/samples/clear", body={"include_protected": False}
+    )
+    assert code1 == 200 and body1["ok"] is True
+    assert body1["deleted"] == 1
+    assert body1["skipped_protected"] == 2
+    assert body1["stats"]["total_matches"] == 2
+    assert store.get_match_detail(m_plain) is None
+    assert store.get_match_detail(m_star) is not None
+    assert store.get_match_detail(m_bench) is not None
+
+    # 2) Clear with include_protected=True wipes all remaining matches
+    body2, code2 = rpc_server.dispatch_request(
+        "POST", "/api/samples/clear", body={"include_protected": True}
+    )
+    assert code2 == 200 and body2["ok"] is True
+    assert body2["deleted"] == 2
+    assert body2["skipped_protected"] == 0
+    assert body2["stats"]["total_matches"] == 0
+    assert store.get_match_detail(m_star) is None
+    assert store.get_match_detail(m_bench) is None

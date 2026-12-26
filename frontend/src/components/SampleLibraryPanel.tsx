@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   App as AntdApp,
   Button,
   Checkbox,
@@ -206,6 +207,9 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [exportingZip, setExportingZip] = useState<boolean>(false);
   const [deletingBatch, setDeletingBatch] = useState<boolean>(false);
+  const [clearAllModalOpen, setClearAllModalOpen] = useState<boolean>(false);
+  const [clearIncludeProtected, setClearIncludeProtected] = useState<boolean>(false);
+  const [clearingAll, setClearingAll] = useState<boolean>(false);
 
   // Detail inspector state
   const [activeDetail, setActiveDetail] = useState<SampleMatchDetail | null>(null);
@@ -453,6 +457,40 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
       message.error(err instanceof Error ? err.message : '删除异常');
     } finally {
       setDeletingBatch(false);
+    }
+  };
+
+  const handleClearAllSamples = async () => {
+    setClearingAll(true);
+    try {
+      const res = await api.clearAllSamples(clearIncludeProtected);
+      if (!res.ok) {
+        message.error(res.error || '清理全部录制记录失败');
+        return;
+      }
+      const deleted = res.deleted || 0;
+      const skipped = res.skipped_protected || 0;
+      message.success(
+        `已清理 ${deleted} 局录制记录` +
+          (skipped > 0 ? `（保留 ${skipped} 局已收藏/错题基准样本）` : '')
+      );
+      setClearAllModalOpen(false);
+      setClearIncludeProtected(false);
+      setSelectedIds([]);
+      if (activeDetail) {
+        if (clearIncludeProtected || (!activeDetail.starred && !activeDetail.in_benchmark)) {
+          setActiveDetail(null);
+        }
+      }
+      if (page === 1) {
+        await fetchList(1);
+      } else {
+        setPage(1);
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '清理全部录制记录异常');
+    } finally {
+      setClearingAll(false);
     }
   };
 
@@ -1540,6 +1578,21 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                 批量清理
               </Button>
             </Popconfirm>
+            <Button
+              size="small"
+              danger
+              type="primary"
+              ghost
+              icon={<Trash size={13} />}
+              disabled={(stats?.total_matches ?? items.length) === 0}
+              loading={clearingAll}
+              onClick={() => {
+                setClearIncludeProtected(false);
+                setClearAllModalOpen(true);
+              }}
+            >
+              清理全部记录
+            </Button>
           </Space>
         </div>
       </div>
@@ -1917,6 +1970,33 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
               </div>
             </div>
           )}
+        </Space>
+      </Modal>
+
+      {/* Clear All Recorded Matches Modal */}
+      <Modal
+        title="清理全部录制记录"
+        open={clearAllModalOpen}
+        onCancel={() => !clearingAll && setClearAllModalOpen(false)}
+        okText={clearIncludeProtected ? '彻底清空全部' : '确认清理普通记录'}
+        okButtonProps={{ danger: true, loading: clearingAll }}
+        cancelText="取消"
+        onOk={() => void handleClearAllSamples()}
+        destroyOnClose
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%', paddingTop: 4 }}>
+          <Alert
+            type="warning"
+            showIcon
+            message={`当前共归档 ${stats?.total_matches ?? 0} 局录制样本（占用 ${stats?.total_mb?.toFixed(1) ?? '0.0'} MB）`}
+            description="清理操作会同步删除本地磁盘上的对局轨迹包（.jsonl.zst）与索引记录，删除后无法恢复。"
+          />
+          <Checkbox
+            checked={clearIncludeProtected}
+            onChange={(e) => setClearIncludeProtected(e.target.checked)}
+          >
+            同时清理已收藏（★ {stats?.starred_matches ?? 0} 局）与错题基准集（{stats?.benchmark_matches ?? 0} 局）样本
+          </Checkbox>
         </Space>
       </Modal>
     </div>

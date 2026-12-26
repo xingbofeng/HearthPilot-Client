@@ -1737,7 +1737,27 @@ def enter_HS():
 
     if test_hs_available():
         move_window_foreground(get_HS_hwnd(), "炉石传说")
-        return
+        return True
+
+    if not _IS_MACOS:
+        try:
+            from hpc_operator.guardian.hs_restart import launch_hearthstone_direct
+            from hpc_operator.perception import config as _cfg
+
+            log_root = ""
+            try:
+                log_root = str(_cfg.log_root() or "")
+            except Exception:
+                log_root = ""
+            res = launch_hearthstone_direct(log_root)
+            if res.get("ok"):
+                info_print(
+                    f"已通过战网直接拉起《炉石传说》（{res.get('exe_path') or 'battlenet://WTCG'}），等待游戏窗口启动……"
+                )
+                return True
+            warn_print(f"战网直接拉起炉石失败，回退窗口点击：{res.get('error') or 'unknown'}")
+        except Exception as exc:
+            warn_print(f"战网直接拉起炉石异常，回退窗口点击：{exc}")
 
     battlenet_hwnd = get_battlenet_hwnd()
 
@@ -1769,6 +1789,12 @@ def enter_HS():
 
             subprocess.Popen(["open", "battlenet://WTCG/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             rand_sleep(0.6)
+        except Exception:
+            pass
+    else:
+        try:
+            if win32gui.IsIconic(battlenet_hwnd):
+                win32gui.ShowWindow(battlenet_hwnd, win32con.SW_RESTORE)
         except Exception:
             pass
     move_window_foreground(battlenet_hwnd, "战网")

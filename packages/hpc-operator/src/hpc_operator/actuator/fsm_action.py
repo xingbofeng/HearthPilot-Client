@@ -1653,7 +1653,7 @@ def _warn_if_box_cdp_degraded() -> bool:
 
 
 def _abort_if_box_crashed(*, before_queue: bool = False) -> bool:
-    """Windows 盒子熔断守卫：检测到炉石盒子持续闪退/卡死/DOM 断连时置位停机并禁止开下一把。"""
+    """Windows 盒子熔断守卫：检测到炉石盒子持续闪退/卡死/DOM 断连时先尝试限流自愈重启，失败再熔断停机。"""
     global quitting_flag, stop_after_current_game, box_stop_reason
     if sys.platform != "win32":
         return False
@@ -1664,6 +1664,7 @@ def _abort_if_box_crashed(*, before_queue: bool = False) -> bool:
         from hpc_strategies.hsbox.box_api.health import (
             box_queue_gate_error,
             box_runtime_fault_error,
+            try_recover_box_runtime,
         )
 
         err = (
@@ -1675,6 +1676,21 @@ def _abort_if_box_crashed(*, before_queue: bool = False) -> bool:
         return False
     if not err:
         return False
+    if not quitting_flag and not shutdown_event.is_set():
+        recovered, _detail = try_recover_box_runtime(
+            err,
+            stop_event=shutdown_event,
+            log_warn=warn_print,
+            log_info=info_print,
+        )
+        if recovered:
+            try:
+                from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
+
+                focus_hearthstone_if_present()
+            except Exception:
+                pass
+            return False
     box_stop_reason = err
     error_print(f"[盒子熔断] {err} 已禁止开启下一局并停止当前实测。")
     quitting_flag = True

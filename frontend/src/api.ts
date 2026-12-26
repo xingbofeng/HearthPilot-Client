@@ -1089,6 +1089,19 @@ export const api = {
       15000
     ),
 
+  clearAllSamples: (includeProtected = false) =>
+    requestJson<{
+      ok: boolean;
+      deleted?: number;
+      skipped_protected?: number;
+      stats?: SampleStorageStats;
+      error?: string;
+    }>(
+      '/api/samples/clear',
+      { method: 'POST', body: JSON.stringify({ include_protected: includeProtected }) },
+      30000
+    ),
+
   updateSampleQuota: (payload: { max_unstarred_matches?: number; max_total_mb?: number }) =>
     requestJson<{
       ok: boolean;

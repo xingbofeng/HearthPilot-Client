@@ -21,7 +21,9 @@ def check_name():
 
 
 # 日志里用来表示“名字不可见”的占位名：不能拿它当玩家真名来比对。
+# 断线重连时国服炉石会把己方占位名临时写成 "你"，英文客户端为 "You" / "UNKNOWN HUMAN PLAYER"。
 _UNKNOWN_PLAYER_MARKERS = ("UNKNOWN",)
+_UNKNOWN_PLAYER_EXACT = frozenset({"你", "YOU", "OPPONENT", "对手", "你的对手"})
 
 
 _PLACEHOLDER_NAMES = frozenset({"", "YOURNAME#1234", "ChangeThis#54321"})
@@ -162,9 +164,11 @@ def player_name_check(state, my_name=None):
                if str(n).strip()}
     if len(players) < 2:
         return None
-    real_names = [n for n in players.values()
-                  if not any(marker in n.upper()
-                             for marker in _UNKNOWN_PLAYER_MARKERS)]
+    real_names = [
+        n for n in players.values()
+        if n.strip().upper() not in _UNKNOWN_PLAYER_EXACT
+        and not any(marker in n.upper() for marker in _UNKNOWN_PLAYER_MARKERS)
+    ]
     if not real_names:
         return None
     target = name.lower()
@@ -207,6 +211,7 @@ class LogState:
         self.target_choice_id = None
         self.power_options = {}
         self.current_power_option_id = None
+        self._current_power_option_entry = None
         # entity_id(str) -> (回合号, 本回合技能激活次数)。古神本体（克苏恩，
         # 帝国之眼）每回合最多激活 2 次技能，激活记录在 PLAY 块的 SubOption 里。
         self.minion_ability_uses = {}
@@ -673,6 +678,7 @@ def update_state(state, line_info_container):
         state.target_choice_id = None
         state.power_options = {}
         state.current_power_option_id = None
+        state._current_power_option_entry = None
         state.current_update_id = 0
         state._ptl_block_stack.clear()
         state._gs_anim_blocks = 0
@@ -777,17 +783,45 @@ def update_state(state, line_info_container):
     elif line_info_container.line_type == LOG_LINE_POWER_OPTIONS_START:
         state.power_options = {}
         state.current_power_option_id = None
+        state._current_power_option_entry = None
         state.target_choice_id = None
 
     elif line_info_container.line_type == LOG_LINE_POWER_OPTION:
         info = line_info_container.info_dict
-        state.current_power_option_id = info.get("entity_id")
-        if state.current_power_option_id is not None:
-            state.power_options[state.current_power_option_id] = {
-                **info, "choices": {}}
+        eid = info.get("entity_id")
+        state.current_power_option_id = eid
+        if eid is not None:
+            new_err = str(info.get("error") or "").strip().upper()
+            new_playable = new_err in ("", "NONE")
+            existing = state.power_options.get(eid)
+            if existing is not None:
+                old_err = str(existing.get("error") or "").strip().upper()
+                old_playable = old_err in ("", "NONE")
+                all_errors = list(existing.get("all_errors") or ([old_err] if old_err else []))
+                if new_err and new_err not in all_errors:
+                    all_errors.append(new_err)
+                if old_playable and not new_playable:
+                    # 炉石对「预备 / 可交易 / 锻造」等双选项卡牌会在同一组 DebugPrintOptions
+                    # 中先输出 error=NONE 再输出 error=REQ_ENOUGH_MANA；绝不能让后者覆盖前者。
+                    existing["all_errors"] = all_errors
+                    state._current_power_option_entry = None
+                else:
+                    entry = {
+                        **info,
+                        "choices": dict(existing.get("choices") or {}),
+                        "all_errors": all_errors,
+                    }
+                    state.power_options[eid] = entry
+                    state._current_power_option_entry = entry
+            else:
+                entry = {**info, "choices": {}, "all_errors": [new_err] if new_err else []}
+                state.power_options[eid] = entry
+                state._current_power_option_entry = entry
+        else:
+            state._current_power_option_entry = None
 
     elif line_info_container.line_type == LOG_LINE_POWER_SUBOPTION:
-        parent = state.power_options.get(state.current_power_option_id)
+        parent = getattr(state, "_current_power_option_entry", None)
         if parent is not None:
             info = line_info_container.info_dict
             parent["choices"][info["index"]] = dict(info)

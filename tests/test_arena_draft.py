@@ -2678,6 +2678,7 @@ def test_ladder_fsm_box_crash_circuit_breaker_blocks_queue_and_post_game_start(m
     monkeypatch.setattr(fsm_action, "print_out", lambda: None)
     monkeypatch.setattr(health, "box_queue_gate_error", lambda **_: "炉石盒子未运行，请手动打开盒子后再开始。")
     monkeypatch.setattr(health, "box_runtime_fault_error", lambda **_: "")
+    monkeypatch.setattr(health, "try_recover_box_runtime", lambda *a, **kw: (False, "unavailable"))
 
     called = {"match": 0, "post_start": 0}
     monkeypatch.setattr(

@@ -684,17 +684,36 @@ class ArenaAutomationRunner:
             from hpc_strategies.hsbox.box_api.health import (
                 box_queue_gate_error,
                 box_runtime_fault_error,
+                try_recover_box_runtime,
             )
 
-            if before_queue:
-                return str(
+            err = (
+                str(
                     box_queue_gate_error(
                         force=True,
                         stop_event=self._stop_event,
                     )
                     or ""
                 )
-            return str(box_runtime_fault_error() or "")
+                if before_queue
+                else str(box_runtime_fault_error() or "")
+            )
+            if err and not self._stop_event.is_set():
+                recovered, _detail = try_recover_box_runtime(
+                    err,
+                    stop_event=self._stop_event,
+                    log_warn=lambda m: self._log("WARN", f"[竞技场]{m}"),
+                    log_info=lambda m: self._log("INFO", f"[竞技场]{m}"),
+                )
+                if recovered:
+                    try:
+                        from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
+
+                        focus_hearthstone_if_present()
+                    except Exception:
+                        pass
+                    return ""
+            return err
         except Exception:
             return ""
 

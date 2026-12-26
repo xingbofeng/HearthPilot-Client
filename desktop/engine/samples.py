@@ -137,6 +137,14 @@ def api_samples_delete(
     return res, 200
 
 
+def api_samples_clear_all(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
+    payload = body or {}
+    include_protected = bool(payload.get("include_protected")) or bool(payload.get("allow_starred"))
+    lib = get_sample_library()
+    res = lib.clear_all_matches(include_protected=include_protected)
+    return res, 200
+
+
 def api_sample_ai_prompt(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
     payload = body or {}
     mid = str(payload.get("match_id") or "").strip()
