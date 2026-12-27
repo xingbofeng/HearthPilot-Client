@@ -23,7 +23,8 @@ def check_name():
 # 日志里用来表示“名字不可见”的占位名：不能拿它当玩家真名来比对。
 # 断线重连时国服炉石会把己方占位名临时写成 "你"，英文客户端为 "You" / "UNKNOWN HUMAN PLAYER"。
 _UNKNOWN_PLAYER_MARKERS = ("UNKNOWN",)
-_UNKNOWN_PLAYER_EXACT = frozenset({"你", "YOU", "OPPONENT", "对手", "你的对手"})
+_SELF_PLAYER_LABELS = frozenset({"你", "YOU"})
+_UNKNOWN_PLAYER_EXACT = _SELF_PLAYER_LABELS | {"OPPONENT", "对手", "你的对手"}
 
 
 _PLACEHOLDER_NAMES = frozenset({"", "YOURNAME#1234", "ChangeThis#54321"})
@@ -70,6 +71,8 @@ def _resolve_player_entity_id(state, entity_string: str) -> tuple[str, bool]:
     `state.player_names` first so `is_my_turn` remains 100% accurate even without manual ID setup.
     """
     text = str(entity_string or "").strip()
+    if text.upper() in _SELF_PLAYER_LABELS:
+        return state.my_entity_id, True
     my_pid = str(getattr(state, "my_player_id", "0") or "0")
     oppo_pid = str(getattr(state, "oppo_player_id", "0") or "0")
     pnames = getattr(state, "player_names", {}) or {}
@@ -140,7 +143,8 @@ def _looks_like_player_name(entity_string):
     if "#" in text:  # 战网昵称一律带 #数字
         return True
     upper = text.upper()
-    return "UNKNOWN" in upper and ("PLAYER" in upper or "OPPONENT" in upper)
+    return (upper in _SELF_PLAYER_LABELS
+            or ("UNKNOWN" in upper and ("PLAYER" in upper or "OPPONENT" in upper)))
 
 
 def player_name_check(state, my_name=None):
@@ -928,14 +932,13 @@ def update_state(state, line_info_container):
         # (RESOURCES/RESOURCES_USED/CURRENT_PLAYER 等)能写到正确的玩家实体上。
         player_name = line_info_container.info_dict["name"]
         bare = player_name.split('#')[0].strip()
-        entity_id = None
-        if bare:
-            for cand in (MY_NAME, state.my_name):
-                if cand and cand.split('#')[0].strip() == bare:
-                    entity_id = state.my_entity_id
-                    break
-            if entity_id is None:
-                entity_id = state.oppo_entity_id
+        # 回溯快照可写「你」/「You」，而此前 TAG_CHANGE 用了真实战网昵称。
+        # 优先按玩家映射和本地占位名解析，保留无编号昵称的兼容路径。
+        entity_id, _ = _resolve_player_entity_id(state, player_name)
+        if "#" not in player_name and bare and any(
+                cand and cand.split('#')[0].strip() == bare
+                for cand in (MY_NAME, state.my_name)):
+            entity_id = state.my_entity_id
         if entity_id in state.entity_dict:
             state.current_update_id = entity_id
 
@@ -970,7 +973,8 @@ def update_state(state, line_info_container):
                 return False
             entity_id, is_mine = _resolve_player_entity_id(state, entity_string)
             if is_mine:
-                if entity_string != state.my_name:
+                if (entity_string != state.my_name
+                        and entity_string.upper() not in _SELF_PLAYER_LABELS):
                     state.my_name = entity_string
             else:
                 if entity_string != state.oppo_name:

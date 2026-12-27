@@ -64,6 +64,27 @@ _CHOICE_FALLBACK_BLOCK_MARKERS = (
 )
 
 
+def is_timeline_choice(state) -> bool:
+    """仅认我方正在展开或已就绪的时间线面板，不能只看选项数量。"""
+    if not (getattr(state, "discover_choice_count", None) == 2
+            or getattr(state, "discover_choice_pending", False)):
+        return False
+    cards = getattr(state, "general_choice_cards", None) or {}
+    return set(cards) == {0, 1} and set(cards.values()) == {"TIME_000ta", "TIME_000tb"}
+
+
+def _choice_panel_key(state):
+    return (
+        getattr(state, "game_generation", None),
+        getattr(state, "game_num_turns_in_play", None),
+        getattr(state, "reset_count", 0),
+        getattr(state, "general_choice_seq", 0),
+        getattr(state, "discover_choice_count", None),
+        tuple(sorted((getattr(state, "general_choice_entity_ids", None) or {}).items())),
+        tuple(sorted((getattr(state, "general_choice_cards", None) or {}).items())),
+    )
+
+
 def _is_assemble_choice_state(state) -> bool:
     """判定当前 Power.log 的通用选择面板是否为 2x2「选择一项替换 / 拼装」界面。"""
     choice_count = getattr(state, "discover_choice_count", None)
@@ -224,6 +245,10 @@ class RecommendationFlow:
             0.0, float(waiting_update_timeout or 0.0))
         self._waiting_update_key = None
         self._waiting_update_since = None
+        # 重试耗尽的动作不能被普通的推荐更新超时或风怒连击重新放行。
+        self._exhausted_box_keys = set()
+        self._exhausted_turn = _UNSET_TURN
+        self._seen_game_generation = None
         self._seen_entry_count = None
         # 免费那张只让给“我方这个回合还没执行过动作时”出现的第一次手牌增加，
         # 这样 Power.log 晚几拍、出牌抽到的牌先被看到时，也不会被误当成免费那张。
@@ -424,12 +449,21 @@ class RecommendationFlow:
                 break
 
     def _handle_game_reset_if_needed(self, state):
-        """检测到回溯（RESET_GAME）后清空同回合消费/拉黑/重试记录，防止新发现被 already_consumed 卡死。"""
+        """换局或回溯（RESET_GAME）后清空消费/拉黑/重试记录，实体 ID 可能复用。"""
+        generation = getattr(state, "game_generation", None)
+        new_game = (self._seen_game_generation is not None
+                    and generation != self._seen_game_generation)
+        self._seen_game_generation = generation
+        turn = getattr(state, "game_num_turns_in_play", None)
         cur_reset = int(getattr(state, "reset_count", 0) or 0)
-        if cur_reset == self._seen_reset_count:
-            return
+        rewound = cur_reset > 0 and cur_reset != self._seen_reset_count
         self._seen_reset_count = cur_reset
-        if cur_reset <= 0:
+        if turn != self._exhausted_turn or new_game or rewound:
+            self._exhausted_box_keys.clear()
+            self._exhausted_turn = turn
+            self._waiting_update_key = None
+            self._waiting_update_since = None
+        if not (new_game or rewound):
             return
         clear_fn = getattr(self.consumed, "clear", None)
         if callable(clear_fn):
@@ -450,8 +484,9 @@ class RecommendationFlow:
         self._reset_choice_fallback()
         # 回溯重建快照时会重新为手牌写入 ZONE=HAND，重置手牌计数基线避免误触发「抽到 N 张牌」延时。
         self._seen_entry_count = getattr(state, "hand_entry_count", None)
-        self._post_reset_choice_settle_pending = True
-        self._announce("[SYS] 检测到时间线回溯（RESET_GAME），已重置本回合执行去重状态。")
+        self._post_reset_choice_settle_pending = rewound
+        if rewound:
+            self._announce("[SYS] 检测到时间线回溯（RESET_GAME），已重置本回合执行去重状态。")
 
     def _detect_box_mode(self, evidence=None) -> str:
         ev_backend = str(getattr(evidence, "backend", "") or "").lower()
@@ -480,6 +515,27 @@ class RecommendationFlow:
         result = self._maybe_box_fallback(result, allowed_action_kinds)
         return self._maybe_box_choice_fallback(result, allowed_action_kinds)
 
+    def _prioritize_timeline(self, state, proposed=None):
+        """时间线打开后，旧的出牌动作既不能重放，也不能挡住选项兜底。"""
+        if not is_timeline_choice(state):
+            return False
+        pending = self.pending_action
+        if pending is not None and (
+                pending.postcondition != "choice_resolved"
+                or _choice_panel_key(pending.before_state) != _choice_panel_key(state)):
+            self.consumed.mark_consumed(self._pending_consumed_key(pending))
+            self._clear_pending()
+        if getattr(state, "discover_choice_count", None) != 2:
+            return True  # 选项已写入，但尚未收到 ChoiceCardMgr BEGIN。
+        stale = proposed is not None and proposed.action not in (
+            ActionKind.TIMELINE_KEEP, ActionKind.TIMELINE_UNDO, ActionKind.CHOOSE_DISCOVER)
+        if (stale and self.pending_action is not None and self.pending_timeout > 0
+                and self.clock() >= self.pending_action.deadline):
+            # 补点后面板仍在，盒子又退回出牌文案：释放失效的选项点击，
+            # 让有次数上限的面板兜底可以继续，而非永远等待这一击。
+            self._release_unreadable_pending()
+        return stale
+
     def _run_decision_source(self, allowed_action_kinds=None):
         try:
             if self.stopped():
@@ -507,6 +563,8 @@ class RecommendationFlow:
             if not self.box_ai:
                 return self._run_local_step(
                     state, revision, allowed_action_kinds)
+            if self._prioritize_timeline(state):
+                return FlowStepResult(FlowStepStatus.OBSERVE, "waiting_recommendation_update")
             observed = {}
             def frame_supplier():
                 observed["frame"] = self.capture.capture(ocr_panel_ok=True)
@@ -573,6 +631,9 @@ class RecommendationFlow:
             fresh_state, fresh_revision = self._wait_for_hand_animation()
             if self.stopped():
                 return FlowStepResult(FlowStepStatus.OBSERVE, "stopped")
+            if self._prioritize_timeline(fresh_state, proposed):
+                return FlowStepResult(FlowStepStatus.OBSERVE, "waiting_recommendation_update")
+            pending = self.pending_action
             if pending is not None:
                 if not same_pending:
                     self._clear_pending()
@@ -687,15 +748,15 @@ class RecommendationFlow:
                                 )
                             except Exception:
                                 pass
+                            exhausted_key = self._pending_consumed_key(pending)
+                            self._exhausted_box_keys.add(exhausted_key)
+                            self._clear_pending()
                             if (self.fallback_enabled
                                     and self.fallback_planner is not None):
-                                self._clear_pending()
                                 self._announce(
                                     "[SYS] 动作多次未确认，交回重试/兜底")
                                 return self._retry("pending_unconfirmed_escalated")
-                            self.consumed.mark_consumed(
-                                self._pending_consumed_key(pending))
-                            self._clear_pending()
+                            self.consumed.mark_consumed(exhausted_key)
                             self._announce(
                                 "[SYS] 动作多次未确认，停止重复点击，等待推荐更新")
                             return FlowStepResult(
@@ -722,6 +783,11 @@ class RecommendationFlow:
                     and getattr(fresh_state, "discover_choice_count", None)
                     not in (1, 2, 3, 4)):
                 return FlowStepResult(FlowStepStatus.OBSERVE, "opponent_turn")
+            # 动画等待或重试刷新期间，面板可能刚弹出，也可能已由用户选完。
+            if (self._prioritize_timeline(fresh_state, proposed)
+                    or (is_timeline_choice(state)
+                        and _choice_panel_key(state) != _choice_panel_key(fresh_state))):
+                return FlowStepResult(FlowStepStatus.OBSERVE, "waiting_recommendation_update")
             adapted = self.adapter(proposed, fresh_state)
             if self._box_slot_entity_changed(proposed, adapted, evidence=evidence):
                 return FlowStepResult(
@@ -730,6 +796,11 @@ class RecommendationFlow:
                 )
             # 别用 consumed_key 当变量名：那是本模块 import 的建 key 函数。
             action_key = self.consumed.key_for(proposed, adapted)
+            if action_key in self._exhausted_box_keys:
+                if self.fallback_enabled and self.fallback_planner is not None:
+                    return self._retry("pending_unconfirmed_escalated")
+                return FlowStepResult(
+                    FlowStepStatus.OBSERVE, "waiting_recommendation_update")
             if (self.consumed.contains(action_key)
                     and proposed.action == ActionKind.ATTACK
                     and self._repeat_allowed(proposed, fresh_state)):
@@ -935,7 +1006,7 @@ class RecommendationFlow:
         if self.stopped():
             return result
         state = self._latest_state
-        if state is None:
+        if state is None or is_timeline_choice(state):
             return result
         if not getattr(state, "is_my_turn", False):
             self._box_was_my_turn = False
@@ -1003,10 +1074,6 @@ class RecommendationFlow:
                 self._pending_consumed_key(self.pending_action))
             self._clear_pending()
 
-        self._fallback_active = True
-        self._announce(
-            f"[兜底] 盒子推荐失效（{reason}）→ 改用本地「"
-            f"{self.fallback_strategy_name or '通用'}」策略。")
         try:
             fallback_state, fallback_revision = self.state_supplier()
         except Exception as exc:
@@ -1015,6 +1082,12 @@ class RecommendationFlow:
                 f"{type(exc).__name__}: {exc}")
             return result
         self._remember_state(fallback_state, fallback_revision)
+        if is_timeline_choice(fallback_state):
+            return result
+        self._fallback_active = True
+        self._announce(
+            f"[兜底] 盒子推荐失效（{reason}）→ 改用本地「"
+            f"{self.fallback_strategy_name or '通用'}」策略。")
         fallback = self._run_local_step(
             fallback_state, fallback_revision, allowed_action_kinds,
             planner=self.fallback_planner)
@@ -1069,16 +1142,7 @@ class RecommendationFlow:
         if not is_failed:
             return result
 
-        turn = getattr(state, "game_num_turns_in_play", None)
-        entity_sig = tuple(
-            sorted((getattr(state, "general_choice_entity_ids", None) or {}).items())
-        )
-        choice_key = (
-            turn,
-            int(getattr(state, "general_choice_seq", 0) or 0),
-            choice_count,
-            entity_sig,
-        )
+        choice_key = _choice_panel_key(state)
         now = self.clock()
         if self._choice_fallback_key != choice_key:
             self._choice_fallback_key = choice_key
@@ -1115,7 +1179,7 @@ class RecommendationFlow:
             self._reset_choice_fallback()
             return result
         fresh_count = getattr(fresh_state, "discover_choice_count", None)
-        if fresh_count not in (1, 2, 3, 4):
+        if _choice_panel_key(fresh_state) != choice_key:
             self._reset_choice_fallback()
             return result
 
@@ -1123,11 +1187,7 @@ class RecommendationFlow:
         choices = dict(getattr(fresh_state, "general_choice_cards", None) or {})
         fresh_turn = int(getattr(fresh_state, "game_num_turns_in_play", 0) or 0)
 
-        if (
-            fresh_count == 2
-            and set(choices) == {0, 1}
-            and set(choices.values()) == {"TIME_000ta", "TIME_000tb"}
-        ):
+        if is_timeline_choice(fresh_state):
             keep_slot = next(i for i, cid in choices.items() if cid == "TIME_000ta") + 1
             proposed = ProposedAction(
                 action_id=f"box-choice-fallback-{fresh_revision}-{attempt_idx}",

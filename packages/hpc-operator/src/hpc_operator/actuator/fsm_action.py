@@ -39,7 +39,7 @@ from hpc_operator.actuator.flow.mulligan_flow import (
 )
 from hpc_operator.core.application.hand_animation import HandAnimationDelay
 from hpc_operator.core.application.recommendation_flow import (
-    FlowStepStatus, RecommendationFlow,
+    FlowStepStatus, RecommendationFlow, is_timeline_choice,
 )
 from hpc_operator.core.adapters.legacy.actions import ActionCancelled
 from hpc_operator.core.adapters.legacy.recommendation import RecommendationAdapter
@@ -1965,9 +1965,11 @@ def ChoosingCardAction():
         #     ① 先检测屏幕中间“确认”按钮是否在场（面板就绪的物理信号）
         #     ② 在    → OCR 左侧留牌建议并执行换牌（替换+确认）
         #        不在 → 等 mulligan_retry_delay 再试
-        #   点击后转为“确认按钮是否消失”校验：消失=已提交，仍在=未提交重试。
+        #   点击后只校验和补点确认，不再进入选牌分支。
         confirmed_waiting = False
         verified = False
+        confirmation_retries = 0
+        max_confirmation_retries = 2
         # 重试间隔（面板未就绪/推荐暂不可执行/确认未消失时每轮等待）。
         # 不复用 post_ocr（那是“识别→点击”缓冲）：上游 post_ocr=0 时，
         # 若重试也取 0 会变成 0 秒忙等（CPU 空转 + 疯狂截图）。独立默认 5s。
@@ -1998,11 +2000,12 @@ def ChoosingCardAction():
             if confirmed_waiting:
                 if not verified:
                     verified = True
-                    # 点击确认后等界面切换，再检测“确认”按钮是否还在：
-                    # 还在 → 换牌未提交成功，重新执行；消失 → 已提交。
+                    # 给界面切换和 Power.log 更新留出时间。
                     still_present = True
                     for _ in range(4):
                         time.sleep(0.35)
+                        if quitting_flag:
+                            sys.exit(0)
                         fresh_after = refresh_snapshot()
                         if fresh_after is None:
                             return FSM_ERROR
@@ -2014,12 +2017,16 @@ def ChoosingCardAction():
                             still_present = False
                             break
                     if still_present:
-                        confirmed_waiting = False
-                        verified = False
-                        _report_mulligan_diagnostic(
-                            "confirm_still_there",
-                            "换牌确认仍在（未提交成功），重新执行……")
-                        continue
+                        if confirmation_retries >= max_confirmation_retries:
+                            _report_mulligan_diagnostic(
+                                "confirm_retry_limit",
+                                "换牌确认仍在，已停止补点，等待对局开始……")
+                        elif auto_mulligan_flow.retry_confirmation(confirm_button_present):
+                            confirmation_retries += 1
+                            verified = False
+                            _report_mulligan_diagnostic(
+                                "confirm_still_there",
+                                f"已保留换牌选择，仅补点确认（第 {confirmation_retries} 次）")
                 time.sleep(0.3)
                 continue
             # 每轮开头先检测“确认”按钮：在 → 执行换牌；不在 → 等 retry 再试。
@@ -2098,11 +2105,16 @@ def ChoosingCardAction():
                         mulligan_fallback.note_box_failure()
             else:
                 result = auto_mulligan_flow.run_local()
-            if result.status == MulliganStatus.CONFIRMED:
+            if auto_mulligan_flow.selection_applied:
                 confirmed_waiting = True
                 verified = False
-                _report_mulligan_diagnostic(
-                    "confirmed", "已执行换牌，检测确认按钮……")
+                if result.status == MulliganStatus.CONFIRMED:
+                    _report_mulligan_diagnostic(
+                        "confirmed", "已执行换牌，检测确认按钮……")
+                else:
+                    _report_mulligan_diagnostic(
+                        "confirm_failed",
+                        f"换牌选择已完成，检查确认按钮：{result.diagnostics}")
                 time.sleep(0.3)
                 continue
             message = f"换牌推荐暂不可执行，继续重试：{result.diagnostics}"
@@ -3405,6 +3417,8 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
                 if choice_open:
                     allowed.add(ActionKind.CHOOSE_DISCOVER)
                     allowed.add(ActionKind.TIMELINE_KEEP)
+                    if is_timeline_choice(snapshot):
+                        allowed.add(ActionKind.TIMELINE_UNDO)
             modal_result = recommendation_flow.run_player_turn_step(
                 allowed_action_kinds=frozenset(allowed))
             _handle_automation_flow_result(

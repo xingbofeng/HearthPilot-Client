@@ -83,6 +83,7 @@ class MulliganFlow:
         # （用户实测反馈：换牌后对着手牌区乱晃既不像真人也没意义）。对局内的
         # 活人感只由 RecommendationFlow 的 post_action_pause 接管。
         self._delay_done = False
+        self._selected_hand = None
         # “没有可用策略”的提示只打一次，避免外层每轮重试都刷屏。
         self._local_chooser_logged = False
         if action_context is None:
@@ -114,7 +115,7 @@ class MulliganFlow:
                 return MulliganResult(MulliganStatus.CONCEDE,
                                       diagnostics="mulligan_slot_invalid")
             failure = self._execute_selection(
-                selected, count, log_label="已识别换牌建议")
+                selected, fresh, log_label="已识别换牌建议")
             if failure is not None:
                 return MulliganResult(MulliganStatus.CONCEDE,
                                       diagnostics=failure)
@@ -160,7 +161,7 @@ class MulliganFlow:
                 # 位）。宁可本轮不点、交给外层重试，也不能按错位置换错牌。
                 return MulliganResult(MulliganStatus.CONCEDE,
                                       diagnostics="mulligan_slot_invalid")
-            failure = self._execute_selection(selected, count)
+            failure = self._execute_selection(selected, fresh)
             if failure is not None:
                 return MulliganResult(MulliganStatus.CONCEDE,
                                       diagnostics=failure)
@@ -191,7 +192,7 @@ class MulliganFlow:
             MulliganStatus.CONCEDE,
             diagnostics=f"{type(exc).__name__}:{exc}")
 
-    def _execute_selection(self, selected, count, *, log_label=None):
+    def _execute_selection(self, selected, state, *, log_label=None):
         """确认按钮门禁 + 延时 + 逐个替换 + 提交确认。
 
         返回 None 表示已执行；返回字符串表示未执行的原因（交给外层重试）。
@@ -208,11 +209,40 @@ class MulliganFlow:
             print(f"{prefix}，等待 {delay:.0f}s 后执行……")
             self.sleep(delay)
         self._delay_done = True
+        count = len(state.my_hand_cards)
         with self.action_context():
             for index in selected:
                 self.executor.replace_starting_card(index, count)
+            # 换牌位是切换开关。即使随后确认抛错，也不能再点一遍。
+            self._selected_hand = self._hand_key(state)
             self.executor.commit_choose_card()
         return None
+
+    @classmethod
+    def _hand_key(cls, state):
+        return getattr(state, "game_generation", None), cls._identity(state)
+
+    @property
+    def selection_applied(self):
+        return self._selected_hand is not None
+
+    def retry_confirmation(self, confirm_present):
+        """仅在原局、原手牌和确认按钮都仍在时补点确认。"""
+        try:
+            if not self.selection_applied or self.stopped():
+                return False
+            with self.action_context():
+                fresh = self.state_supplier()
+                if (fresh.is_end or fresh.game_num_turns_in_play != 0
+                        or self._hand_key(fresh) != self._selected_hand
+                        or not confirm_present() or self.stopped()):
+                    return False
+                self.executor.commit_choose_card()
+            return True
+        except Exception as exc:
+            self._fail_with_cancel(exc)
+            print(f"[SYS] 补点换牌确认失败，等待对局开始：{exc}")
+            return False
 
     def _local_selection(self, chooser, state):
         """把卡组策略 choose() 的返回值收敛成可点击的 0 基下标元组。
@@ -254,6 +284,7 @@ class MulliganFlow:
     def reset_delay(self):
         """每局换牌开始时调用：首次用 ready_delay，重试用 retry_delay。"""
         self._delay_done = False
+        self._selected_hand = None
 
     def mark_panel_ready(self):
         """换牌就绪延时已经等过：后续执行不再重复等 first_delay。

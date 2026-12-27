@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
+from hpc_operator.actuator.flow.mulligan_flow import MulliganFlow
 from hpc_operator.actuator.fsm_runtime import ocr_probes
 from hpc_operator.core.adapters.legacy.actions import PlayCardAction
 from hpc_operator.core.adapters.legacy.recommendation import AdaptedAction
@@ -16,6 +19,9 @@ from hpc_operator.telemetry import battle_record
 class _DummyFrame:
     def __init__(self, exact_hash: str) -> None:
         self.exact_hash = exact_hash
+        self.frame_id = "frame-1"
+        self.foreground = self.panel_visible = True
+        self.window_handle = 1
 
 
 class _DummyCapture:
@@ -35,11 +41,13 @@ class _DummyReader:
     def read(self, supplier, _crop):
         supplier()
         txt = self._text_fn()
-        return SimpleNamespace(normalized_text=txt, lines=[], text=txt)
+        return SimpleNamespace(normalized_text=txt, lines=[], text=txt,
+                               frame_id="frame-1", confidence=1.0)
 
     def read_frame(self, _frame, _crop):
         txt = self._text_fn()
-        return SimpleNamespace(normalized_text=txt, lines=[], text=txt)
+        return SimpleNamespace(normalized_text=txt, lines=[], text=txt,
+                               frame_id="frame-1", confidence=1.0)
 
 
 class _DummyParser:
@@ -254,6 +262,12 @@ def test_bug01_unconfirmed_pending_stops_after_max_retries_and_detects_turn_end(
     assert flow.pending_action is None
     assert len(ctrl.executed) == 3
 
+    # A still-available attacker cannot bypass the limit via the repeat path.
+    for _ in range(3):
+        now[0] += 9
+        assert flow.run_player_turn_step().diagnostics == "waiting_recommendation_update"
+    assert len(ctrl.executed) == 3
+
     # Also test turn-end idempotency fallback on fresh pending
     flow2 = RecommendationFlow(
         capture=_DummyCapture(lambda: "h-atk2"),
@@ -276,6 +290,137 @@ def test_bug01_unconfirmed_pending_stops_after_max_retries_and_detects_turn_end(
     res_turn = flow2.run_player_turn_step()
     assert res_turn.status == FlowStepStatus.OBSERVE
     assert len(ctrl.executed) == 4  # never replayed after turn ended
+
+
+@pytest.mark.parametrize("change", ["entity", "turn", "rewind", "game", "fallback"])
+def test_stale_prepare_stays_blocked_beyond_update_timeout(change):
+    now = [0.0]
+    ctrl = _DummyController()
+    hand = [SimpleNamespace(entity_id=str(i), card_id=f"C{i}") for i in range(1, 8)]
+    state = SimpleNamespace(
+        game_generation=81, game_num_turns_in_play=6, is_my_turn=True,
+        my_hand_cards=hand, my_last_mana=2, reset_count=0,
+    )
+
+    def adapt(proposed, snapshot):
+        entity = snapshot.my_hand_cards[proposed.source.index - 1].entity_id
+        return AdaptedAction(SimpleNamespace(hand_entity_id=entity),
+                             entity, None, "tempt_mana_spent")
+
+    fallback_calls = []
+
+    def plan(snapshot, mana, stopped):
+        fallback_calls.append(now[0])
+        return [], 0
+
+    flow = RecommendationFlow(
+        capture=_DummyCapture(lambda: "same-frame"),
+        reader=_DummyReader(lambda: "预备7号位卡牌"),
+        parser=_DummyParser(ActionKind.TRADE_CARD, 7),
+        state_supplier=lambda: (state, 100), adapter=adapt,
+        validator=_DummyValidator(), controller=ctrl,
+        sleep=lambda _: None, clock=lambda: now[0], box_ai=True,
+        pending_timeout=3, max_pending_retries=2, waiting_update_timeout=8,
+        fallback_enabled=change == "fallback",
+        fallback_planner=SimpleNamespace(plan=plan), fallback_fail_streak=2,
+        fallback_stall_seconds=0,
+    )
+    for tick in (0, 9, 19, 28, 29, 37, 47, 56, 65, 73):
+        now[0] = tick
+        result = flow.run_player_turn_step()
+        if tick >= 28 and change != "fallback":
+            assert result.diagnostics == "waiting_recommendation_update"
+    assert ctrl.executed == ["7"] * 3
+
+    if change == "fallback":
+        assert fallback_calls[0] == 29
+        return
+    assert not fallback_calls
+    if change == "entity":
+        hand[-1] = SimpleNamespace(entity_id="8", card_id="C7")
+        # Keep the normal same-slot protection until the new card settles.
+        assert flow.run_player_turn_step().diagnostics == "waiting_recommendation_update"
+        now[0] += 4
+    elif change == "turn":
+        state.game_num_turns_in_play += 2
+    elif change == "rewind":
+        state.reset_count += 1
+    else:
+        state.game_generation += 1
+    flow.run_player_turn_step()
+    assert ctrl.executed == ["7"] * 3 + [hand[-1].entity_id]
+
+
+@pytest.mark.parametrize("box_ai,first_commit_fails", [(True, False), (False, False), (True, True)])
+def test_mulligan_persistent_button_only_retries_confirmation(monkeypatch, box_ai, first_commit_fails):
+    from hpc_operator.actuator import fsm_action as fsm
+
+    state = SimpleNamespace(
+        game_generation=1, game_num_turns_in_play=0, is_end=False,
+        my_hand_cards=[SimpleNamespace(card_id=str(i), entity_id=i) for i in range(3)],
+    )
+    calls = []
+
+    def commit():
+        calls.append("confirm")
+        if first_commit_fails and calls.count("confirm") == 1:
+            raise RuntimeError("click failed")
+
+    flow = MulliganFlow(
+        SimpleNamespace(replace_starting_card=lambda i, n: calls.append(i),
+                        commit_choose_card=commit, cancel_click=lambda: None),
+        lambda: SimpleNamespace(normalized_instruction="替换1、3号位", mulligan_slots=(1, 3)),
+        lambda: state, local_chooser=lambda _: [0, 2],
+    )
+    snapshots = iter([state] * 26)
+    started = SimpleNamespace(game_num_turns_in_play=1, is_end=False)
+    monkeypatch.setattr(fsm, "log_state", state)
+    monkeypatch.setattr(fsm, "mulligan_delay_generation", 1)
+    monkeypatch.setattr(fsm, "quitting_flag", False)
+    monkeypatch.setattr(fsm, "print_out", lambda: None)
+    monkeypatch.setattr(fsm, "refresh_snapshot", lambda: next(snapshots, started))
+    monkeypatch.setattr(fsm, "recommendation_config", SimpleNamespace(mulligan_retry_delay_seconds=1))
+    monkeypatch.setattr(fsm, "recommendation_flow", SimpleNamespace(box_ai=box_ai))
+    monkeypatch.setattr(fsm, "auto_mulligan_flow", flow)
+    monkeypatch.setattr(fsm, "_box_fallback", None)
+    monkeypatch.setattr(fsm, "_abort_if_box_crashed", lambda **kw: False)
+    monkeypatch.setattr(fsm, "_warn_if_box_cdp_degraded", lambda: None)
+    monkeypatch.setattr(fsm, "_wait_confirm_panel_ready", lambda: True)
+    monkeypatch.setattr(fsm, "confirm_button_present", lambda: True)
+    monkeypatch.setattr(fsm, "_report_mulligan_diagnostic", lambda *_: None)
+    monkeypatch.setattr(fsm, "time", SimpleNamespace(sleep=lambda _: None))
+
+    assert fsm.ChoosingCardAction() == fsm.FSM_BATTLING
+    assert calls == [0, 2, "confirm", "confirm", "confirm"]
+
+
+def test_mulligan_confirmation_requires_original_hand_and_live_panel():
+    state = SimpleNamespace(
+        game_generation=1, game_num_turns_in_play=0, is_end=False,
+        my_hand_cards=[SimpleNamespace(card_id=str(i), entity_id=i) for i in range(3)],
+    )
+    commits = []
+    stopped = [False]
+    flow = MulliganFlow(
+        SimpleNamespace(commit_choose_card=lambda: commits.append(1)),
+        None, lambda: state, stopped=lambda: stopped[0],
+    )
+    flow.run_local()
+    assert not flow.retry_confirmation(lambda: False)
+    stopped[0] = True
+    assert not flow.retry_confirmation(lambda: True)
+    stopped[0] = False
+    state.game_num_turns_in_play = 1
+    assert not flow.retry_confirmation(lambda: True)
+    state.game_num_turns_in_play = 0
+    state.game_generation += 1
+    assert not flow.retry_confirmation(lambda: True)
+    state.game_generation -= 1
+    state.my_hand_cards[0].entity_id = 99
+    assert not flow.retry_confirmation(lambda: True)
+    assert commits == [1]
+    flow.reset_delay()
+    assert not flow.selection_applied
 
 
 def test_bug04_battle_record_clears_transient_retry_detail_on_execution():
@@ -334,6 +479,66 @@ def test_bug07_turn_end_probe_throttles_identical_warnings():
         ocr_probes.player_turn_ready(fake_fsm, snap)
     # 12 polls with unchanged text -> only 1st and 10th logged!
     assert len(reports) == 2
+
+
+@pytest.mark.parametrize("new_text,expected", [
+    ("打出1号位法术", "TIME_000ta"),
+    ("打出1号位法术\n回溯时间线", "TIME_000tb"),
+    ("选择我方2号位卡牌", "TIME_000tb"),
+    ("维持时间线", "TIME_000ta"),
+])
+def test_timeline_preempts_stale_play_and_local_fallback(new_text, expected):
+    from hpc_operator.core.adapters.legacy.recommendation import RecommendationAdapter
+    from hpc_operator.core.adapters.legacy.recommendation_parser import RecommendationParser
+    from hpc_operator.guardian.safety.recommendation_validator import RecommendationValidator
+
+    now = [0.0]
+    rev = [100]
+    text = ["打出1号位法术"]
+    state = SimpleNamespace(
+        game_num_turns_in_play=11, is_my_turn=True, my_hand_cards=[],
+        discover_choice_count=None, discover_choice_pending=True,
+        general_choice_cards={0: "TIME_000ta", 1: "TIME_000tb"},
+        general_choice_entity_ids={0: "147", 1: "148"}, general_choice_seq=3,
+    )
+    actions = []
+    plans = []
+
+    def execute(action, snapshot, **kw):
+        actions.append(action.timeline_card_id)
+        state.discover_choice_count = None
+        state.general_choice_cards = {}
+        rev[0] += 1
+        return SimpleNamespace(executed=True, recovery_needed=False, message="ok")
+
+    flow = RecommendationFlow(
+        capture=_DummyCapture(lambda: "frame"), reader=_DummyReader(lambda: text[0]),
+        parser=RecommendationParser(), adapter=RecommendationAdapter(),
+        state_supplier=lambda: (SimpleNamespace(**vars(state)), rev[0]),
+        validator=RecommendationValidator(), controller=SimpleNamespace(execute=execute),
+        sleep=lambda _: None, clock=lambda: now[0], box_ai=True,
+        fallback_enabled=True, fallback_stall_seconds=1, fallback_fail_streak=1,
+        fallback_planner=SimpleNamespace(plan=lambda *a, **kw: plans.append(True)),
+    )
+    # The source spell left hand. The box still wants to play slot 1.
+    old = _DummyParser(ActionKind.PLAY_CARD, 1).parse(text[0], 11, 99)
+    flow._set_pending(old, AdaptedAction(None, "16", None, "hand_card_left"),
+                      SimpleNamespace(), 99)
+    assert flow.run_player_turn_step().status == FlowStepStatus.OBSERVE
+    assert flow.pending_action is None
+    state.discover_choice_pending = False
+    state.discover_choice_count = 2
+    now[0] = 3
+    assert flow.run_player_turn_step().diagnostics == "waiting_recommendation_update"
+    now[0] = 7.9
+    flow.run_player_turn_step()
+    assert not actions and not plans
+    text[0] = new_text
+    now[0] = 8.1
+    result = flow.run_player_turn_step()
+    assert actions == [expected]
+    assert not plans
+    assert result.status in (FlowStepStatus.OBSERVE, FlowStepStatus.EXECUTED)
 
 
 def test_box_dom_unsupported_banner_and_choice_fallback_for_assemble_discover_timeline():

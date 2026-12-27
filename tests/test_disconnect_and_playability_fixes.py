@@ -225,6 +225,42 @@ def test_player_name_check_ignores_reconnect_chinese_placeholder_ni():
     assert res is not None and res["matched"] is False
 
 
+@pytest.mark.parametrize("label,own_pid", [("你", "1"), ("You", "2"), ("player", "1")])
+def test_rewind_player_snapshot_restores_turn_and_mana(monkeypatch, label, own_pid):
+    monkeypatch.setattr(log_state, "MY_NAME", "player#1234")
+    state = log_state.LogState()
+
+    def feed(text):
+        rec = log_op.parse_line(f"D 23:00:10.5239562 GameState.DebugPrintPower() - {text}")
+        assert rec is not None
+        log_state.update_state(state, rec)
+
+    feed("CREATE_GAME")
+    feed("    GameEntity EntityID=1")
+    feed("    Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]")
+    feed("    Player EntityID=3 PlayerID=2 GameAccountId=[hi=1 lo=2]")
+    state.my_player_id = own_pid
+    state.oppo_player_id = "2" if own_pid == "1" else "1"
+    state.my_name = "player#1234"
+    state.player_names = {own_pid: label, state.oppo_player_id: "UNKNOWN HUMAN PLAYER"}
+    feed("    RESET_GAME")
+    feed(f"    FULL_ENTITY - Updating {label} CardID=")
+    feed(f"        tag=PLAYER_ID value={own_pid}")
+    feed("        tag=CURRENT_PLAYER value=1")
+    feed("        tag=RESOURCES value=6")
+    feed("    FULL_ENTITY - Updating UNKNOWN HUMAN PLAYER CardID=")
+    feed(f"        tag=PLAYER_ID value={state.oppo_player_id}")
+    feed("        tag=RESOURCES value=5")
+    assert state.is_my_turn
+    assert state.my_entity.query_tag("RESOURCES") == "6"
+    assert state.oppo_entity.query_tag("RESOURCES") == "5"
+    assert state.my_entity.query_tag("PLAYER_ID") == own_pid
+    if label != "player":
+        feed(f"TAG_CHANGE Entity={label} tag=CURRENT_PLAYER value=0 ")
+        assert not state.is_my_turn
+        assert state.my_name == "player#1234"
+
+
 def test_persistent_card_not_playable_stalemate_falls_back_to_end_turn():
     now = [100.0]
     card = SimpleNamespace(
