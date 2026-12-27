@@ -1028,11 +1028,19 @@ class HsBoxArenaDraftStrategy(ArenaDraftProvider):
                 ai_cand_name = ac.name_zh if ac is not None else ""
 
             evals_pr: list[DraftCandidateEval] = []
+            any_hl_pr = False
             for cand in obs.candidates:
                 rec = recs.get(cand.slot)
                 pr = pick_rates.get(cand.slot)
+                eff_cid = cand.card_id or (rec.card_id if rec else "")
                 name_zh = cand.name_zh or (rec.name_zh if rec else "") or cand.card_id
                 notes: list[str] = []
+                hl_pen, hl_note = self.fallback.compute_highlander_penalty(
+                    eff_cid, obs.drafted_card_ids, arena_mode=obs.arena_mode
+                )
+                if hl_note:
+                    any_hl_pr = True
+                    notes.append(hl_note)
                 if cand.slot == ai_slot:
                     notes.append("左侧AI打法推荐")
                 if pr is not None:
@@ -1066,13 +1074,16 @@ class HsBoxArenaDraftStrategy(ArenaDraftProvider):
                     )
                 else:
                     reason = "网易盒子选择率未显示"
+                if hl_note:
+                    reason = f"{hl_note} · {reason}"
                 evals_pr.append(
                     DraftCandidateEval(
                         slot=cand.slot,
-                        card_id=cand.card_id or (rec.card_id if rec else ""),
+                        card_id=eff_cid,
                         name_zh=name_zh,
-                        total_score=max(0.0, score_val),
+                        total_score=max(0.0, score_val + hl_pen),
                         base_score=max(0.0, score_val),
+                        synergy_delta=round(hl_pen, 2),
                         from_public_stats=(pr is not None or cand.slot == ai_slot),
                         package_card_ids=cand.package_card_ids,
                         package_names_zh=cand.package_names_zh,
@@ -1080,7 +1091,11 @@ class HsBoxArenaDraftStrategy(ArenaDraftProvider):
                         reason=reason,
                     )
                 )
-            best = next((e for e in evals_pr if e.slot == chosen_slot), evals_pr[0])
+            best = (
+                max(evals_pr, key=lambda e: (e.total_score, e.base_score, -e.slot))
+                if any_hl_pr
+                else next((e for e in evals_pr if e.slot == chosen_slot), evals_pr[0])
+            )
             ordered = tuple(sorted(evals_pr, key=lambda e: e.slot))
             return DraftDecision(
                 phase=obs.phase,
@@ -1097,13 +1112,23 @@ class HsBoxArenaDraftStrategy(ArenaDraftProvider):
         # Use left-panel HSBox AI `打法参考A · 选择卡牌` directly from pure CDP DOM!
         if ai_slot is not None:
             evals_ai: list[DraftCandidateEval] = []
+            any_hl_ai = False
             for cand in obs.candidates:
                 rec = recs.get(cand.slot)
+                eff_cid = cand.card_id or (rec.card_id if rec else "")
                 name_zh = cand.name_zh or (rec.name_zh if rec else "") or cand.card_id
                 is_ai = cand.slot == ai_slot
-                base = rec.score if (rec is not None and rec.score > 0) else (88.0 if is_ai else 50.0)
-                total = max(base, 96.0) if is_ai else min(base, 90.0)
-                notes = ["左侧AI打法推荐"] if is_ai else []
+                hl_pen, hl_note = self.fallback.compute_highlander_penalty(
+                    eff_cid, obs.drafted_card_ids, arena_mode=obs.arena_mode
+                )
+                if hl_note:
+                    any_hl_ai = True
+                base = rec.score if (rec is not None and rec.score > 0) else (88.0 if (is_ai and hl_pen >= 0.0) else 50.0)
+                if hl_pen < 0.0:
+                    total = max(1.0, base + hl_pen)
+                else:
+                    total = max(base, 96.0) if is_ai else min(base, 90.0)
+                notes = ([hl_note] if hl_note else []) + (["左侧AI打法推荐"] if is_ai else [])
                 if rec is not None and rec.arena_strength:
                     notes.append(f"强度 {rec.arena_strength}")
                 if rec is not None and rec.score > 0:
@@ -1116,13 +1141,16 @@ class HsBoxArenaDraftStrategy(ArenaDraftProvider):
                     if is_ai
                     else (f"网易盒子 DOM · 主播评分 {int(round(rec.score))}分" if (rec is not None and rec.score > 0) else "候选项")
                 )
+                if hl_note:
+                    reason = f"{hl_note} · {reason}"
                 evals_ai.append(
                     DraftCandidateEval(
                         slot=cand.slot,
-                        card_id=cand.card_id or (rec.card_id if rec else ""),
+                        card_id=eff_cid,
                         name_zh=name_zh,
                         total_score=total,
                         base_score=base,
+                        synergy_delta=round(hl_pen, 2),
                         from_public_stats=True,
                         package_card_ids=cand.package_card_ids,
                         package_names_zh=cand.package_names_zh,
@@ -1130,7 +1158,11 @@ class HsBoxArenaDraftStrategy(ArenaDraftProvider):
                         reason=reason,
                     )
                 )
-            best = next((e for e in evals_ai if e.slot == ai_slot), evals_ai[0])
+            best = (
+                max(evals_ai, key=lambda e: (e.total_score, e.base_score, -e.slot))
+                if any_hl_ai
+                else next((e for e in evals_ai if e.slot == ai_slot), evals_ai[0])
+            )
             ordered = tuple(sorted(evals_ai, key=lambda e: e.slot))
             return DraftDecision(
                 phase=obs.phase,
@@ -1196,14 +1228,29 @@ class HsBoxArenaDraftStrategy(ArenaDraftProvider):
                     notes.append(comment)
                     summary = f"{summary} · {comment}"
 
+                eff_cid = cand.card_id or rec.card_id
+                hl_pen, hl_note = (
+                    (0.0, None)
+                    if is_legend
+                    else self.fallback.compute_highlander_penalty(
+                        eff_cid, obs.drafted_card_ids, arena_mode=obs.arena_mode
+                    )
+                )
+                curve_part = round(total_score - base_score, 2)
+                if hl_note:
+                    notes.insert(0, hl_note)
+                    summary = f"{hl_note} · {summary}"
+                    total_score = max(1.0, total_score + hl_pen)
+
                 evals.append(
                     DraftCandidateEval(
                         slot=cand.slot,
-                        card_id=cand.card_id or rec.card_id,
+                        card_id=eff_cid,
                         name_zh=name_zh,
                         total_score=total_score,
                         base_score=base_score,
-                        curve_delta=round(total_score - base_score, 2),
+                        curve_delta=curve_part,
+                        synergy_delta=round(hl_pen, 2),
                         drawn_win_rate=fb_ev.drawn_win_rate if fb_ev else None,
                         deck_win_rate=fb_ev.deck_win_rate if fb_ev else None,
                         num_games=fb_ev.num_games if fb_ev else 0,

@@ -288,6 +288,37 @@ _ZH_OTHER_OR_EXTERNAL_TEMPLATES: tuple[str, ...] = (
 )
 
 
+_ZH_HIGHLANDER_STARTING_RE = re.compile(
+    r"如果你的套牌里没有(?:相同|重复)的牌|if your deck started with no duplicates",
+    re.IGNORECASE,
+)
+_ZH_HIGHLANDER_CURRENT_RE = re.compile(
+    r"如果你的牌库里没有(?:相同|重复)的牌|if your deck has no duplicates",
+    re.IGNORECASE,
+)
+_HIGHLANDER_STRICT_BREAK_PENALTY = 70.0
+_HIGHLANDER_CLASSIC_BREAK_PENALTY = 48.0
+_HIGHLANDER_EXTRA_DUP_PENALTY = 24.0
+_HIGHLANDER_REDRAFT_BREAK_PENALTY = 85.0
+_HIGHLANDER_REDRAFT_EXTRA_DUP_PENALTY = 75.0
+_HIGHLANDER_ALREADY_DUPED_STRICT_PENALTY = 45.0
+_HIGHLANDER_ALREADY_DUPED_CLASSIC_STEP = 18.0
+
+
+def classify_highlander_card(card: Optional[dict[str, Any]]) -> Optional[str]:
+    """Return `'starting_deck'` or `'current_deck'` if `card` has a no-duplicates (宇宙) condition, else None."""
+    if not card:
+        return None
+    text = _clean_card_text(card.get("text"))
+    if not text:
+        return None
+    if _ZH_HIGHLANDER_STARTING_RE.search(text):
+        return "starting_deck"
+    if _ZH_HIGHLANDER_CURRENT_RE.search(text):
+        return "current_deck"
+    return None
+
+
 def _compile_word_pattern(
     word_regex: str,
 ) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
@@ -857,6 +888,98 @@ class PublicArenaDraftStrategy(ArenaDraftProvider):
         return max(2.0, min(98.5, blended)), disp_drawn, disp_deck, disp_games, True, resolved_id
 
     # --------------------------------------------------------- Synergy, Curve & Dead-Card Fit
+    def _card_dup_key(self, card_id: str) -> str:
+        """Canonical identity key for Highlander duplicate detection (treats reprints with same name+cost+type as duplicates)."""
+        cid = str(card_id or "").strip()
+        if not cid:
+            return ""
+        card = self.cards_by_id.get(cid)
+        if not card:
+            return cid
+        name = str(card.get("name") or "").strip()
+        if name:
+            ctype = str(card.get("type") or "").upper()
+            cost = int(card.get("cost") or 0)
+            return f"{name}|{cost}|{ctype}"
+        return cid
+
+    def compute_highlander_penalty(
+        self,
+        card_id: str,
+        drafted_card_ids: tuple[str, ...],
+        *,
+        arena_mode: str = "normal",
+        is_redraft_cut: bool = False,
+    ) -> tuple[float, Optional[str]]:
+        """Return `(penalty, tag)` enforcing Highlander (宇宙) no-duplicate discipline.
+
+        Covers both directions:
+        1. Deck already contains a Highlander payoff (`starting_deck` or `current_deck`) and the candidate
+           would duplicate a card already in `drafted_card_ids`.
+        2. Candidate itself is a Highlander payoff while `drafted_card_ids` already contains duplicates.
+        """
+        if not drafted_card_ids or not card_id:
+            return 0.0, None
+        cand_card = self.cards_by_id.get(card_id)
+        cand_key = self._card_dup_key(card_id)
+        if not cand_key:
+            return 0.0, None
+
+        strict_hl = 0
+        classic_hl = 0
+        key_counts: dict[str, int] = {}
+        for d_cid in drafted_card_ids:
+            dk = self._card_dup_key(d_cid)
+            if dk:
+                key_counts[dk] = key_counts.get(dk, 0) + 1
+            hl_kind = classify_highlander_card(self.cards_by_id.get(d_cid))
+            if hl_kind == "starting_deck":
+                strict_hl += 1
+            elif hl_kind == "current_deck":
+                classic_hl += 1
+
+        existing_dup_excess = sum(cnt - 1 for cnt in key_counts.values() if cnt >= 2)
+        cand_existing_cnt = key_counts.get(cand_key, 0)
+        is_underground = str(arena_mode or "").strip().lower() == "underground"
+        can_redraft_cut = is_redraft_cut or is_underground or len(drafted_card_ids) >= 30
+
+        # Direction 1: Deck already has a Highlander payoff -> strongly avoid picking a duplicate
+        if (strict_hl > 0 or classic_hl > 0) and cand_existing_cnt >= 1:
+            total_hl = strict_hl + classic_hl
+            if strict_hl > 0:
+                if existing_dup_excess == 0:
+                    base_pen = _HIGHLANDER_REDRAFT_BREAK_PENALTY if is_redraft_cut else _HIGHLANDER_STRICT_BREAK_PENALTY
+                    pen = -(base_pen + (10.0 if total_hl >= 2 else 0.0))
+                    return pen, f"破坏宇宙({pen:.1f})"
+                if can_redraft_cut:
+                    pen = -(_HIGHLANDER_REDRAFT_EXTRA_DUP_PENALTY if is_redraft_cut else 24.0)
+                    return pen, f"宇宙重复牌({pen:.1f})"
+                if classic_hl > 0:
+                    pen = -_HIGHLANDER_EXTRA_DUP_PENALTY
+                    return pen, f"宇宙重复牌({pen:.1f})"
+                return 0.0, None
+            # classic_hl > 0 only ("牌库里没有相同的牌")
+            if existing_dup_excess == 0:
+                base_pen = _HIGHLANDER_REDRAFT_EXTRA_DUP_PENALTY if is_redraft_cut else _HIGHLANDER_CLASSIC_BREAK_PENALTY
+                pen = -(base_pen + (8.0 if classic_hl >= 2 else 0.0))
+                return pen, f"破坏宇宙({pen:.1f})"
+            pen = -(_HIGHLANDER_REDRAFT_EXTRA_DUP_PENALTY if is_redraft_cut else _HIGHLANDER_EXTRA_DUP_PENALTY)
+            return pen, f"宇宙重复牌({pen:.1f})"
+
+        # Direction 2: Candidate itself is a Highlander payoff -> penalize if deck already has duplicates
+        cand_hl = classify_highlander_card(cand_card)
+        if cand_hl is not None and existing_dup_excess >= 1:
+            if cand_hl == "starting_deck":
+                if is_underground and not is_redraft_cut and existing_dup_excess <= 2:
+                    pen = -14.0
+                else:
+                    pen = -_HIGHLANDER_ALREADY_DUPED_STRICT_PENALTY
+                return pen, f"牌库已有重复·宇宙失效({pen:.1f})"
+            pen = -min(22.0, _HIGHLANDER_ALREADY_DUPED_CLASSIC_STEP * existing_dup_excess)
+            return pen, f"牌库已有{existing_dup_excess}张重复({pen:.1f})"
+
+        return 0.0, None
+
     def compute_deck_fit_breakdown(
         self,
         card_id: str,
@@ -866,6 +989,8 @@ class PublicArenaDraftStrategy(ArenaDraftProvider):
         pick_index: int = 1,
         total_picks: int = 30,
         stats_snapshot: Optional[ArenaStatsSnapshot] = None,
+        arena_mode: str = "normal",
+        is_redraft_cut: bool = False,
     ) -> tuple[float, float, list[str]]:
         """Compute bounded `(curve_delta, synergy_delta, reason_tags)` from class curve, crowding, synergies & dead-card levers."""
         del pick_index
@@ -1201,9 +1326,19 @@ class PublicArenaDraftStrategy(ArenaDraftProvider):
                     suffix = "有基础效果" if standalone else "底座"
                     struct_notes.append(f"缺{target_zh}{suffix}({dead_penalty:.1f})")
 
-        # Put highest-impact structural dead-card / quest alerts first so 2-item overlay captions always surface them
+        # 8) Highlander (宇宙) No-Duplicate Structural Lever (bypasses fuzzy ±4.0 clamp!)
+        hl_penalty, hl_note = self.compute_highlander_penalty(
+            card_id,
+            drafted_card_ids,
+            arena_mode=arena_mode,
+            is_redraft_cut=is_redraft_cut,
+        )
+        if hl_note:
+            struct_notes.insert(0, hl_note)
+
+        # Put highest-impact structural Highlander / dead-card / quest alerts first so 2-item overlay captions always surface them
         final_notes = struct_notes + notes
-        final_syn = clamped_fuzzy_syn + dead_penalty
+        final_syn = clamped_fuzzy_syn + dead_penalty + hl_penalty
         return round(clamped_curve, 2), round(final_syn, 2), final_notes
 
     def compute_deck_synergy_delta(
@@ -1910,6 +2045,7 @@ class PublicArenaDraftStrategy(ArenaDraftProvider):
                 pick_index=obs.pick_index,
                 total_picks=obs.total_picks,
                 stats_snapshot=primary_snap,
+                arena_mode=obs.arena_mode,
             )
             raw_total = base + curve_delta + syn_delta
             total = max(1.0, min(99.5, raw_total))
@@ -2023,7 +2159,14 @@ class PublicArenaDraftStrategy(ArenaDraftProvider):
                 cid, obs.hero_class, obs.arena_mode, snap_hsr, snap_fs, apply_outside_bucket=True
             )
             curve_d, syn_d, _ = self.compute_deck_fit_breakdown(
-                cid, rest, hero_class=obs.hero_class, pick_index=30, total_picks=30, stats_snapshot=primary_snap
+                cid,
+                rest,
+                hero_class=obs.hero_class,
+                pick_index=30,
+                total_picks=30,
+                stats_snapshot=primary_snap,
+                arena_mode=obs.arena_mode,
+                is_redraft_cut=True,
             )
             scored_deck.append((max(1.0, min(99.5, base + curve_d + syn_d)), cid, idx))
         scored_deck.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -2059,6 +2202,8 @@ class PublicArenaDraftStrategy(ArenaDraftProvider):
                     pick_index=30,
                     total_picks=30,
                     stats_snapshot=primary_snap,
+                    arena_mode=obs.arena_mode,
+                    is_redraft_cut=True,
                 )
                 tot = max(1.0, min(99.5, base + curve_d + syn_d))
                 metric = "drawn" if drawn_wr is not None else ("deck" if deck_wr is not None else "none")

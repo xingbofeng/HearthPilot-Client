@@ -4312,3 +4312,252 @@ def test_arena_rewards_no_duplicate_center_click_and_exits_immediately_on_no_act
     assert any("[操作确认][竞技场] 奖励已结算" in m for _lvl, m in logs)
 
 
+def test_highlander_classification_and_duplicate_avoidance_in_public_scorer() -> None:
+    """Drafting a Highlander (宇宙) card must strongly penalize duplicates in both pick and redraft-cut."""
+    from hpc_strategies.arena.hsreplay_feed import ArenaStatsSnapshot, CardArenaStat
+    from hpc_strategies.arena.scorer import PublicArenaDraftStrategy, classify_highlander_card
+
+    class _StubFeed:
+        def __init__(self, snap_obj):
+            self._snap = snap_obj
+
+        def snapshot(self, *args, **kwargs):
+            return self._snap
+
+    cards = {
+        "WW_0700": {
+            "id": "WW_0700",
+            "name": "孤胆游侠雷诺",
+            "type": "HERO",
+            "cost": 8,
+            "cardClass": "NEUTRAL",
+            "text": "<b>战吼：</b>如果你的套牌里没有相同的牌，将所有敌方随从移出对战。",
+        },
+        "ULD_003": {
+            "id": "ULD_003",
+            "name": "了不起的杰弗里斯",
+            "type": "MINION",
+            "cost": 2,
+            "attack": 3,
+            "health": 2,
+            "cardClass": "NEUTRAL",
+            "text": "<b>战吼：</b>如果你的牌库里没有相同的牌，则可以许愿获取一张完美的卡牌。",
+        },
+        "BOT_559": {
+            "id": "BOT_559",
+            "name": "强能雷象",
+            "type": "MINION",
+            "cost": 3,
+            "attack": 3,
+            "health": 4,
+            "cardClass": "NEUTRAL",
+            "text": "每当你将一张牌洗入牌库，额外洗入一张相同的牌。",
+        },
+        "CS2_029": {
+            "id": "CS2_029",
+            "name": "火球术",
+            "type": "SPELL",
+            "cost": 4,
+            "cardClass": "MAGE",
+            "text": "造成6点伤害。",
+        },
+        "CORE_CS2_029": {
+            "id": "CORE_CS2_029",
+            "name": "火球术",
+            "type": "SPELL",
+            "cost": 4,
+            "cardClass": "MAGE",
+            "text": "造成6点伤害。",
+        },
+        "CS2_024": {
+            "id": "CS2_024",
+            "name": "寒冰箭",
+            "type": "SPELL",
+            "cost": 2,
+            "cardClass": "MAGE",
+            "text": "对一个角色造成3点伤害，并使其冻结。",
+        },
+        "CS2_023": {
+            "id": "CS2_023",
+            "name": "奥术智慧",
+            "type": "SPELL",
+            "cost": 3,
+            "cardClass": "MAGE",
+            "text": "抽两张牌。",
+        },
+    }
+
+    assert classify_highlander_card(cards["WW_0700"]) == "starting_deck"
+    assert classify_highlander_card(cards["ULD_003"]) == "current_deck"
+    assert classify_highlander_card(cards["BOT_559"]) is None
+    assert classify_highlander_card(cards["CS2_029"]) is None
+
+    mage_stats = {
+        # Duplicate Fireball has much higher raw win rate than Frostbolt
+        "CS2_029": CardArenaStat("CS2_029", 58.0, 59.0, 58.5, 12.0, 1.0, 5000),
+        "CORE_CS2_029": CardArenaStat("CORE_CS2_029", 58.0, 59.0, 58.5, 12.0, 1.0, 5000),
+        "CS2_024": CardArenaStat("CS2_024", 51.0, 52.0, 51.5, 12.0, 1.0, 5000),
+        "CS2_023": CardArenaStat("CS2_023", 49.0, 49.0, 49.0, 12.0, 1.0, 5000),
+        "WW_0700": CardArenaStat("WW_0700", 59.0, 60.0, 59.5, 12.0, 1.0, 5000),
+    }
+    snap = ArenaStatsSnapshot(
+        all_cards=dict(mage_stats),
+        per_class={"MAGE": dict(mage_stats)},
+        pool_card_ids=frozenset(mage_stats.keys()),
+        legendary_packages={},
+        class_tiers={},
+        pool_median_drawn_wr=52.0,
+        pool_sigma_drawn_wr=4.4,
+        meta_period_id=1,
+        selected_params=(),
+        fetched_at=1_700_000_000.0,
+        source="injected",
+    )
+    feed = _StubFeed(snap)
+    strat = PublicArenaDraftStrategy(feed=feed, cards_by_id=cards, allow_network=False, draft_source="hsreplay")
+
+    # 1) Strict Highlander (WW_0700) in deck -> must reject duplicate Fireball (and reprint CORE_CS2_029)
+    obs = DraftObservation(
+        arena_mode="normal",
+        phase="CARD_PICK",
+        hero_class="MAGE",
+        pick_index=5,
+        drafted_card_ids=("WW_0700", "CS2_029", "CS2_023"),
+        candidates=(
+            DraftCandidate(slot=0, card_id="CS2_029", name_zh="火球术"),
+            DraftCandidate(slot=1, card_id="CORE_CS2_029", name_zh="火球术"),
+            DraftCandidate(slot=2, card_id="CS2_024", name_zh="寒冰箭"),
+        ),
+    )
+    dec = strat.decide_draft(obs)
+    assert dec.chosen_slot == 2
+    assert dec.chosen_card_id == "CS2_024"
+    ev_dup = next(e for e in dec.evaluations if e.slot == 0)
+    ev_reprint = next(e for e in dec.evaluations if e.slot == 1)
+    assert ev_dup.synergy_delta <= -25.0
+    assert ev_reprint.synergy_delta <= -25.0
+    assert any("破坏宇宙" in n for n in ev_dup.fit_notes)
+
+    # 2) Classic Highlander (ULD_003) in deck -> also strongly avoids duplicate
+    obs_classic = DraftObservation(
+        arena_mode="normal",
+        phase="CARD_PICK",
+        hero_class="MAGE",
+        pick_index=5,
+        drafted_card_ids=("ULD_003", "CS2_029"),
+        candidates=(
+            DraftCandidate(slot=0, card_id="CS2_029", name_zh="火球术"),
+            DraftCandidate(slot=1, card_id="CS2_024", name_zh="寒冰箭"),
+        ),
+    )
+    dec_classic = strat.decide_draft(obs_classic)
+    assert dec_classic.chosen_slot == 1
+
+    # 3) Reverse direction: deck already has duplicates -> picking WW_0700 gets penalized
+    pen_rev, note_rev = strat.compute_highlander_penalty("WW_0700", ("CS2_029", "CS2_029", "CS2_023"))
+    assert pen_rev <= -20.0
+    assert note_rev and "宇宙失效" in note_rev
+
+    # 4) Redraft cut: 31-card deck with WW_0700 + 2x Fireball -> cuts Fireball ahead of weaker Arcane Intellect
+    obs_cut = DraftObservation(
+        arena_mode="underground",
+        phase="REDRAFT_CUT",
+        hero_class="MAGE",
+        pick_index=31,
+        total_picks=30,
+        redraft_cuts_remaining=1,
+        drafted_card_ids=("WW_0700", "CS2_029", "CS2_029", "CS2_023", "CS2_024"),
+        candidates=(
+            DraftCandidate(slot=0, card_id="CS2_029", name_zh="火球术"),
+            DraftCandidate(slot=1, card_id="CS2_023", name_zh="奥术智慧"),
+        ),
+    )
+    dec_cut = strat.decide_draft(obs_cut)
+    assert dec_cut.chosen_card_id == "CS2_029"
+
+
+def test_highlander_duplicate_avoidance_in_hsbox_draft_strategy() -> None:
+    """HSBox DOM / pick-rate / left-panel AI recommendations must also respect drafted Highlander cards."""
+    from hpc_strategies.arena.hsbox_draft import HsBoxArenaDraftStrategy, HsBoxCardRec
+    from hpc_strategies.arena.scorer import PublicArenaDraftStrategy
+
+    cards = {
+        "WW_0700": {
+            "id": "WW_0700",
+            "name": "孤胆游侠雷诺",
+            "type": "HERO",
+            "cost": 8,
+            "cardClass": "NEUTRAL",
+            "text": "<b>战吼：</b>如果你的套牌里没有相同的牌，将所有敌方随从移出对战。",
+        },
+        "CS2_029": {
+            "id": "CS2_029",
+            "name": "火球术",
+            "type": "SPELL",
+            "cost": 4,
+            "cardClass": "MAGE",
+            "text": "造成6点伤害。",
+        },
+        "CS2_024": {
+            "id": "CS2_024",
+            "name": "寒冰箭",
+            "type": "SPELL",
+            "cost": 2,
+            "cardClass": "MAGE",
+            "text": "对一个角色造成3点伤害，并使其冻结。",
+        },
+    }
+
+    class _FakeDom:
+        def read_card_recommendations(self, candidates, is_cut=False):
+            return {
+                0: HsBoxCardRec(card_id="CS2_029", name_zh="火球术", score=88.0),
+                1: HsBoxCardRec(card_id="CS2_024", name_zh="寒冰箭", score=70.0),
+            }
+
+        def read_ai_draft_recommendation(self):
+            return None
+
+    class _StubFeed:
+        def snapshot(self, *args, **kwargs):
+            return None
+
+    fallback = PublicArenaDraftStrategy(feed=_StubFeed(), cards_by_id=cards, allow_network=False)
+    hsbox = HsBoxArenaDraftStrategy(dom_client=_FakeDom(), fallback=fallback, cards_by_id=cards)
+
+    obs = DraftObservation(
+        arena_mode="normal",
+        phase="CARD_PICK",
+        hero_class="MAGE",
+        pick_index=4,
+        drafted_card_ids=("WW_0700", "CS2_029"),
+        candidates=(
+            DraftCandidate(slot=0, card_id="CS2_029", name_zh="火球术"),
+            DraftCandidate(slot=1, card_id="CS2_024", name_zh="寒冰箭"),
+        ),
+        metadata={"hsbox_pick_rates": {0: 52.0, 1: 35.0}},
+    )
+    # Priority 1 (pick-rate plaques): 52 - 30 = 22 < 35 -> picks non-duplicate Frostbolt
+    dec_pr = hsbox.decide_draft(obs)
+    assert dec_pr.chosen_slot == 1
+    assert dec_pr.chosen_card_id == "CS2_024"
+
+    # Priority 3 (DOM streamer scores without pick-rates): 88 - 30 = 58 < 70 -> picks non-duplicate Frostbolt
+    obs_dom = DraftObservation(
+        arena_mode="normal",
+        phase="CARD_PICK",
+        hero_class="MAGE",
+        pick_index=4,
+        drafted_card_ids=("WW_0700", "CS2_029"),
+        candidates=(
+            DraftCandidate(slot=0, card_id="CS2_029", name_zh="火球术"),
+            DraftCandidate(slot=1, card_id="CS2_024", name_zh="寒冰箭"),
+        ),
+    )
+    dec_dom = hsbox.decide_draft(obs_dom)
+    assert dec_dom.chosen_slot == 1
+    assert dec_dom.chosen_card_id == "CS2_024"
+    ev_dup = next(e for e in dec_dom.evaluations if e.slot == 0)
+    assert any("破坏宇宙" in n for n in ev_dup.fit_notes)
+
+
