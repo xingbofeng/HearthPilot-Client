@@ -5,6 +5,7 @@ import {
   App as AntdApp,
   Button,
   Checkbox,
+  Divider,
   Input,
   Modal,
   Popconfirm,
@@ -51,6 +52,7 @@ import {
 import { api, detectHostPlatform, forceStopAutomation } from '../api';
 import { AccountLogModal, AccountLogTrigger } from './AccountLogSettings';
 import { ArenaCockpitPanel, prefetchArenaStatus } from './ArenaCockpitPanel';
+import { DeckCardRowItem } from './DeckCardRowItem';
 import { HearthPilotEngineModal } from './HearthPilotEngineModal';
 import { ExternalStrategyModal } from './ExternalStrategyModal';
 import { OfficialWeightsCard } from './OfficialWeightsCard';
@@ -64,7 +66,9 @@ import {
 import {
   HS_CLASSES,
   inferDeckClass,
+  type DecodedDeckDetail,
   type HearthPilotEndpointInfo,
+  type LiveDeckPreflightResult,
   type LiveServiceItem,
   type LogEntry,
   type ManagedModelItem,
@@ -304,7 +308,181 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   const boxWindowSize = isWin && boxSelected && connected ? status.hs_window_size : null;
   const boxWindowMismatch = boxWindowSize && (boxWindowSize.width !== 1920 || boxWindowSize.height !== 1080);
   const sdkSelected = decisionMode === 'sdk';
-  const startStrategy = boxSelected ? 'hsbox' : sdkSelected ? selectedSdkKey : selectedDeck;
+
+  const [deckMatchMode, setDeckMatchMode] = useState<'auto' | 'builtin' | 'custom'>(() => {
+    const cfgMode = String(pilotInfo?.config?.deck_match_mode || '').toLowerCase();
+    if (cfgMode === 'auto' || cfgMode === 'builtin' || cfgMode === 'custom') return cfgMode;
+    if (serverKey === 'hearthpilot:custom') return 'custom';
+    if (serverKey.startsWith('hearthpilot:') && serverKey !== 'hearthpilot:auto') return 'builtin';
+    return 'auto';
+  });
+  const [livePreflight, setLivePreflight] = useState<LiveDeckPreflightResult | null>(null);
+  const [loadingPreflight, setLoadingPreflight] = useState<boolean>(false);
+  const [pasteDeckModalOpen, setPasteDeckModalOpen] = useState<boolean>(false);
+  const [pasteDeckInput, setPasteDeckInput] = useState<string>('');
+  const [pasteDeckNameInput, setPasteDeckNameInput] = useState<string>('');
+  const [savingDeckMode, setSavingDeckMode] = useState<boolean>(false);
+  const [deckPreviewModalOpen, setDeckPreviewModalOpen] = useState<boolean>(false);
+  const [deckPreviewLoading, setDeckPreviewLoading] = useState<boolean>(false);
+  const [deckPreviewData, setDeckPreviewData] = useState<DecodedDeckDetail | null>(null);
+
+  const openLiveDeckPreview = async (opts: { name?: string; code?: string }) => {
+    const cleanCode = (opts.code || '').trim();
+    const cleanName = (opts.name || '').trim();
+    if (!cleanCode && !cleanName) {
+      message.warning('当前暂无可预览的套牌代码');
+      return;
+    }
+    setDeckPreviewModalOpen(true);
+    setDeckPreviewLoading(true);
+    setDeckPreviewData(null);
+    try {
+      const res = await api.previewDeck({ name: cleanName || undefined, code: cleanCode || undefined });
+      if (res.ok && res.deck) {
+        setDeckPreviewData(res.deck);
+      } else {
+        message.error(res.error || '加载套牌卡牌明细失败');
+        setDeckPreviewModalOpen(false);
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '加载套牌明细异常');
+      setDeckPreviewModalOpen(false);
+    } finally {
+      setDeckPreviewLoading(false);
+    }
+  };
+
+  const startStrategy = boxSelected
+    ? 'hsbox'
+    : sdkSelected
+      ? selectedSdkKey
+      : deckMatchMode === 'auto'
+        ? livePreflight?.builtin_strategy_key || 'hearthpilot:auto'
+        : deckMatchMode === 'custom'
+          ? 'hearthpilot:custom'
+          : selectedDeck;
+
+  const refreshLivePreflight = useCallback(
+    async (opts?: { mode?: 'auto' | 'builtin' | 'custom'; deckCode?: string; strategy?: string }) => {
+      if (boxSelected || sdkSelected) return;
+      setLoadingPreflight(true);
+      try {
+        const res = await api.preflightLiveDeck({
+          mode: opts?.mode ?? deckMatchMode,
+          deck_code: opts?.deckCode,
+          strategy: opts?.strategy ?? (deckMatchMode === 'builtin' ? selectedDeck : ''),
+        });
+        setLivePreflight(res);
+      } catch {
+        // non-blocking
+      } finally {
+        setLoadingPreflight(false);
+      }
+    },
+    [boxSelected, sdkSelected, deckMatchMode, selectedDeck]
+  );
+
+  useEffect(() => {
+    const cfgMode = String(pilotInfo?.config?.deck_match_mode || '').toLowerCase();
+    if (cfgMode === 'auto' || cfgMode === 'builtin' || cfgMode === 'custom') {
+      setDeckMatchMode(cfgMode);
+    }
+  }, [pilotInfo?.config?.deck_match_mode]);
+
+  const isCockpitRunning = Boolean(status?.running || status?.starting);
+
+  useEffect(() => {
+    if (boxSelected || sdkSelected) return;
+    void refreshLivePreflight();
+    if (isCockpitRunning) return;
+    const timer = window.setInterval(() => {
+      void refreshLivePreflight();
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [boxSelected, sdkSelected, isCockpitRunning, refreshLivePreflight]);
+
+  const handleChangeDeckMatchMode = async (nextMode: 'auto' | 'builtin' | 'custom') => {
+    if (advising || isCockpitRunning) return;
+    setDeckMatchMode(nextMode);
+    if (nextMode === 'custom' && !pilotInfo?.config?.custom_deck_code && livePreflight?.source !== 'custom') {
+      setPasteDeckInput(livePreflight?.deck_code ? `### ${livePreflight.deck_name}\n${livePreflight.deck_code}` : '');
+      setPasteDeckNameInput(livePreflight?.deck_name || '');
+      setPasteDeckModalOpen(true);
+      return;
+    }
+    setSavingDeckMode(true);
+    try {
+      const res = await api.saveLiveDeckMode({
+        mode: nextMode,
+        strategy: nextMode === 'builtin' ? selectedDeck : undefined,
+      });
+      if (res.ok && res.preflight) {
+        setLivePreflight(res.preflight);
+      }
+      await onRefreshStatus();
+      if (onRefreshPilot) await onRefreshPilot();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '切换套牌识别模式失败');
+    } finally {
+      setSavingDeckMode(false);
+    }
+  };
+
+  const handleSavePastedLiveDeck = async () => {
+    const code = pasteDeckInput.trim();
+    if (!code) {
+      message.warning('请先粘贴 30 张炉石套牌码');
+      return;
+    }
+    setSavingDeckMode(true);
+    try {
+      const res = await api.saveLiveDeckMode({
+        mode: 'custom',
+        deck_code: code,
+        deck_name: pasteDeckNameInput.trim(),
+      });
+      if (!res.ok) {
+        message.error(res.error || '保存自定义套牌码失败');
+        return;
+      }
+      setDeckMatchMode('custom');
+      if (res.preflight) setLivePreflight(res.preflight);
+      setPasteDeckModalOpen(false);
+      if (res.preflight?.status === 'missing_cards') {
+        message.warning(res.preflight.message || '检测到缺失卡牌');
+      } else if (res.preflight?.status === 'invalid_code') {
+        message.error(res.preflight.error || '套牌码解析失败');
+      } else {
+        message.success(`已绑定实盘自定义套牌：${res.preflight?.deck_name || '自定义套牌'}`);
+      }
+      await onRefreshStatus();
+      if (onRefreshPilot) await onRefreshPilot();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '保存套牌码异常');
+    } finally {
+      setSavingDeckMode(false);
+    }
+  };
+
+  const handleQuickFinetuneCurrentDeck = () => {
+    if (!onTrainWithHandoff || !livePreflight?.deck_code) return;
+    onTrainWithHandoff({
+      ok: true,
+      match_id: '',
+      my_deck_name: livePreflight.deck_name || `${livePreflight.hero_class_zh || '标准'}自定义套牌`,
+      my_deck_code: livePreflight.deck_code,
+      my_class: livePreflight.hero_class || '',
+      my_class_zh: livePreflight.hero_class_zh || '',
+      opp_class: '',
+      opp_class_zh: '',
+      opp_deck_code: '',
+      opp_archetype: '',
+      opp_deck_confidence: 0,
+      suggested_rounds: 3,
+      suggested_games_per_round: 16,
+      can_direct_train: true,
+    });
+  };
 
   useEffect(() => {
     if (!isMac && serverKey === 'hsbox') {
@@ -345,9 +523,17 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
     if (sdkSelected) {
       return currentSdkOption?.label || selectedSdkKey || '开放 SDK 策略';
     }
+    if (!boxSelected && (deckMatchMode === 'auto' || deckMatchMode === 'custom')) {
+      if (livePreflight?.deck_name) {
+        return deckMatchMode === 'auto'
+          ? `实时识别 · ${livePreflight.deck_name}`
+          : `${livePreflight.deck_name}（自定义）`;
+      }
+      return deckMatchMode === 'auto' ? '实时识别 Decks.log' : '自定义套牌';
+    }
     if (!currentDeckOption) return '未选择套牌';
     return currentDeckOption.label.replace(/^HearthPilot\s*·\s*/, '').trim();
-  }, [sdkSelected, currentSdkOption, selectedSdkKey, currentDeckOption]);
+  }, [sdkSelected, currentSdkOption, selectedSdkKey, boxSelected, deckMatchMode, livePreflight, currentDeckOption]);
 
   const handleSelectDeck = async (nextKey: string) => {
     if (advising) return;
@@ -2068,22 +2254,30 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                           <Space size={6} wrap style={{ minWidth: 0 }}>
                             <Cube size={14} weight="duotone" style={{ color: 'var(--hs-accent)' }} />
                             <Text strong style={{ fontSize: 12.5 }}>
-                              {status?.active_inference_model?.display_name ||
-                                pilotInfo?.config?.checkpoint ||
-                                '官方 HearthPilot R12a'}
+                              {livePreflight?.status === 'bound_custom' && livePreflight.bound_model
+                                ? livePreflight.bound_model.display_name
+                                : status?.active_inference_model?.display_name ||
+                                  pilotInfo?.config?.checkpoint ||
+                                  '官方 HearthPilot 集成'}
                             </Text>
-                            <Tag
-                              bordered={false}
-                              color={
-                                status?.active_inference_model?.source === 'official' ||
-                                !status?.active_inference_model
-                                  ? 'processing'
-                                  : 'success'
-                              }
-                              style={{ margin: 0, fontSize: 10.5 }}
-                            >
-                              {status?.active_inference_model?.source_label || '官方模型'}
-                            </Tag>
+                            {livePreflight?.status === 'bound_custom' && livePreflight.bound_model ? (
+                              <Tag bordered={false} color="success" style={{ margin: 0, fontSize: 10.5 }}>
+                                套牌专属
+                              </Tag>
+                            ) : (
+                              <Tag
+                                bordered={false}
+                                color={
+                                  status?.active_inference_model?.source === 'official' ||
+                                  !status?.active_inference_model
+                                    ? 'processing'
+                                    : 'success'
+                                }
+                                style={{ margin: 0, fontSize: 10.5 }}
+                              >
+                                {status?.active_inference_model?.source_label || '官方模型'}
+                              </Tag>
+                            )}
                           </Space>
                           <Button
                             size="small"
@@ -2098,12 +2292,191 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
 
                       <div>
                         <div className="hs-config-step-label">
-                          <span>3. 训练套牌选择</span>
-                          <Text type="secondary" style={{ fontSize: 11, fontWeight: 500 }}>
-                            内置 {strategyOptions.length || 52} 套模型
-                          </Text>
+                          <span>3. 训练套牌与开局同步</span>
+                          <Segmented
+                            size="small"
+                            disabled={advising || isRunning || savingDeckMode}
+                            value={deckMatchMode}
+                            onChange={(v) => void handleChangeDeckMatchMode(v as 'auto' | 'builtin' | 'custom')}
+                            options={[
+                              { label: '实时识别', value: 'auto' },
+                              { label: '内置 52 套', value: 'builtin' },
+                              { label: '自定义', value: 'custom' },
+                            ]}
+                          />
                         </div>
 
+                        {deckMatchMode !== 'builtin' ? (
+                          <div
+                            style={{
+                              padding: '10px 12px',
+                              borderRadius: 10,
+                              background:
+                                livePreflight?.status === 'missing_cards'
+                                  ? 'rgba(220, 38, 38, 0.06)'
+                                  : livePreflight?.status === 'ood_standard'
+                                    ? 'rgba(217, 119, 6, 0.06)'
+                                    : livePreflight?.status === 'bound_custom' || livePreflight?.status === 'builtin_matched'
+                                      ? 'var(--hs-emerald-soft)'
+                                      : 'var(--hs-card-elevated)',
+                              border: `1px solid ${
+                                livePreflight?.status === 'missing_cards'
+                                  ? 'rgba(220, 38, 38, 0.28)'
+                                  : livePreflight?.status === 'ood_standard'
+                                    ? 'rgba(217, 119, 6, 0.28)'
+                                    : livePreflight?.status === 'bound_custom' || livePreflight?.status === 'builtin_matched'
+                                      ? 'var(--hs-emerald-border)'
+                                      : 'var(--hs-shell-ring)'
+                              }`,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                              <Text
+                                strong
+                                style={{
+                                  fontSize: 12.5,
+                                  cursor: livePreflight?.deck_code ? 'pointer' : 'default',
+                                }}
+                                onClick={() => {
+                                  if (livePreflight?.deck_code) {
+                                    void openLiveDeckPreview({
+                                      name: livePreflight.deck_name,
+                                      code: livePreflight.deck_code,
+                                    });
+                                  }
+                                }}
+                              >
+                                {livePreflight?.deck_name
+                                  ? `${livePreflight.source === 'decks_log' ? 'Decks.log 实时识别' : '自定义套牌'} · ${
+                                      livePreflight.format_zh ? livePreflight.format_zh.replace('模式', '') + ' · ' : ''
+                                    }${livePreflight.deck_name}`
+                                  : deckMatchMode === 'auto'
+                                    ? 'Decks.log 实时识别就绪'
+                                    : '未粘贴自定义套牌码'}
+                              </Text>
+                              {livePreflight?.deck_code && (
+                                livePreflight.pool_ok ? (
+                                  <Tag bordered={false} color="success" style={{ margin: 0, fontSize: 10.5 }}>
+                                    {livePreflight.supported_cards}/{livePreflight.total_cards} 卡池通过 ✓
+                                  </Tag>
+                                ) : (
+                                  <Tag bordered={false} color="error" style={{ margin: 0, fontSize: 10.5 }}>
+                                    缺 {livePreflight.missing_unique_count} 种（{livePreflight.missing_total_count} 张）卡
+                                  </Tag>
+                                )
+                              )}
+                            </div>
+
+                            {livePreflight?.deck_code ? (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                <Text
+                                  code
+                                  style={{
+                                    fontSize: 11,
+                                    maxWidth: 155,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    margin: 0,
+                                  }}
+                                >
+                                  {livePreflight.deck_code}
+                                </Text>
+                                <Space size={6}>
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    icon={<Eye size={12.5} />}
+                                    style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
+                                    onClick={() =>
+                                      void openLiveDeckPreview({
+                                        name: livePreflight.deck_name,
+                                        code: livePreflight.deck_code,
+                                      })
+                                    }
+                                  >
+                                    看卡表
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    loading={loadingPreflight}
+                                    style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
+                                    onClick={() => void refreshLivePreflight()}
+                                  >
+                                    刷新
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
+                                    onClick={() => {
+                                      setPasteDeckInput(
+                                        livePreflight.deck_code
+                                          ? `### ${livePreflight.deck_name}\n${livePreflight.deck_code}`
+                                          : ''
+                                      );
+                                      setPasteDeckNameInput(livePreflight.deck_name || '');
+                                      setPasteDeckModalOpen(true);
+                                    }}
+                                  >
+                                    粘贴套牌码
+                                  </Button>
+                                </Space>
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                <Text type="secondary" style={{ fontSize: 11.5 }}>
+                                  {livePreflight?.message || '进入对局从 Decks.log 同步读取，也可直接粘贴套牌码'}
+                                </Text>
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  style={{ padding: 0, height: 'auto', fontSize: 11.5, flexShrink: 0 }}
+                                  onClick={() => {
+                                    setPasteDeckInput('');
+                                    setPasteDeckNameInput('');
+                                    setPasteDeckModalOpen(true);
+                                  }}
+                                >
+                                  粘贴套牌码
+                                </Button>
+                              </div>
+                            )}
+
+                            {livePreflight?.status === 'bound_custom' && livePreflight.bound_model && (
+                              <Text style={{ fontSize: 11.5, color: 'var(--hs-emerald)' }}>
+                                已绑定专属模型「{livePreflight.bound_model.display_name}」（开局同步切换）
+                              </Text>
+                            )}
+                            {livePreflight?.status === 'builtin_matched' && (
+                              <Text type="secondary" style={{ fontSize: 11.5 }}>
+                                精确匹配内置套牌「{livePreflight.builtin_deck_name}」（开局同步生效）
+                              </Text>
+                            )}
+                            {livePreflight?.status === 'ood_standard' && (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                <Text style={{ fontSize: 11.5, color: 'var(--hs-warning)' }}>
+                                  标准新套牌（不在 52 套内），可先微调专属模型
+                                </Text>
+                                {onTrainWithHandoff && (
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    style={{ height: 22, fontSize: 11, paddingInline: 8, borderRadius: 6 }}
+                                    onClick={handleQuickFinetuneCurrentDeck}
+                                  >
+                                    一键去微调 →
+                                  </Button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <>
                         <div className="hs-class-chips">
                           <button
                             type="button"
@@ -2219,6 +2592,19 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                             </Text>
                             <Button
                               size="small"
+                              icon={<Eye size={13} />}
+                              onClick={() =>
+                                void openLiveDeckPreview({
+                                  name: currentDeckCleanName,
+                                  code: currentDeckOption.deck_code,
+                                })
+                              }
+                              style={{ flexShrink: 0, borderRadius: 7, fontWeight: 600, fontSize: 11.5 }}
+                            >
+                              看卡表
+                            </Button>
+                            <Button
+                              size="small"
                               type={copiedDeckCode ? 'primary' : 'default'}
                               ghost={copiedDeckCode}
                               icon={
@@ -2234,6 +2620,8 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                               {copiedDeckCode ? '已复制' : '复制'}
                             </Button>
                           </div>
+                        )}
+                          </>
                         )}
                       </div>
                     </fieldset>
@@ -2474,6 +2862,78 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                     >
                       <Text type="secondary">起手换牌建议：</Text>
                       <Text strong>{plan.mulliganSummary}</Text>
+                    </div>
+                  )}
+
+                  {!boxSelected && !sdkSelected && livePreflight?.status === 'ood_standard' && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '9px 12px',
+                        borderRadius: 10,
+                        marginBottom: 8,
+                        background: 'rgba(217, 119, 6, 0.08)',
+                        border: '1px solid rgba(217, 119, 6, 0.28)',
+                      }}
+                    >
+                      <Space size={8} style={{ minWidth: 0 }}>
+                        <Warning size={16} weight="fill" style={{ color: 'var(--hs-warning)', flexShrink: 0 }} />
+                        <Text style={{ fontSize: 12 }}>
+                          <Text strong>分布外提示：</Text>
+                          标准新套牌「{livePreflight.deck_name}」不在内置 52 套内（0 缺卡），通用模型决策可能下降
+                        </Text>
+                      </Space>
+                      {onTrainWithHandoff && (
+                        <Button
+                          size="small"
+                          type="primary"
+                          style={{ borderRadius: 7, fontSize: 11.5, flexShrink: 0 }}
+                          onClick={handleQuickFinetuneCurrentDeck}
+                        >
+                          一键去微调 →
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {!boxSelected && !sdkSelected && livePreflight?.status === 'missing_cards' && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        padding: '9px 12px',
+                        borderRadius: 10,
+                        marginBottom: 8,
+                        background: 'rgba(220, 38, 38, 0.07)',
+                        border: '1px solid rgba(220, 38, 38, 0.28)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <Space size={8}>
+                          <ShieldWarning size={16} weight="fill" style={{ color: 'var(--hs-danger)', flexShrink: 0 }} />
+                          <Text style={{ fontSize: 12, color: 'var(--hs-danger)' }} strong>
+                            缺卡拦截：检测到 {livePreflight.missing_unique_count} 种（{livePreflight.missing_total_count} 张）卡不在模拟卡池，已阻止空转
+                          </Text>
+                        </Space>
+                        <Text type="secondary" style={{ fontSize: 11, flexShrink: 0 }}>
+                          请改用盒子源 / SDK
+                        </Text>
+                      </div>
+                      <Space size={4} wrap>
+                        {(livePreflight.missing_cards || []).slice(0, 5).map((mc) => (
+                          <Tag key={`${mc.id}-${mc.dbf_id}`} bordered={false} color="error" style={{ margin: 0, fontSize: 11 }}>
+                            {mc.name}{mc.count > 1 ? ` ×${mc.count}` : ''}
+                          </Tag>
+                        ))}
+                        {(livePreflight.missing_cards || []).length > 5 && (
+                          <Tag bordered={false} style={{ margin: 0, fontSize: 11 }}>
+                            +{(livePreflight.missing_cards || []).length - 5} 种
+                          </Tag>
+                        )}
+                      </Space>
                     </div>
                   )}
 
@@ -3157,6 +3617,116 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
             </div>
           ))}
         </div>
+      </Modal>
+
+      <Modal
+        open={pasteDeckModalOpen}
+        title="粘贴实盘自定义套牌码"
+        okText="保存并校验卡池"
+        cancelText="取消"
+        confirmLoading={savingDeckMode}
+        onCancel={() => setPasteDeckModalOpen(false)}
+        onOk={() => void handleSavePastedLiveDeck()}
+        width={520}
+      >
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            从《炉石传说》或 HSReplay 复制套牌码粘贴到下方，系统将校验 FasterStone 30/30 卡池覆盖率，并在已存在专属微调模型时同步绑定。
+          </Text>
+          <Input
+            placeholder="套牌名称（留空则按 ### 标题或职业识别）"
+            value={pasteDeckNameInput}
+            onChange={(e) => setPasteDeckNameInput(e.target.value)}
+          />
+          <Input.TextArea
+            rows={4}
+            placeholder="### 标准邪恶 DK&#10;AAECAfHhBA..."
+            value={pasteDeckInput}
+            onChange={(e) => setPasteDeckInput(e.target.value)}
+            style={{ fontFamily: 'var(--hs-font-mono)', fontSize: 12 }}
+          />
+        </Space>
+      </Modal>
+
+      <Modal
+        open={deckPreviewModalOpen}
+        onCancel={() => setDeckPreviewModalOpen(false)}
+        title={
+          deckPreviewData ? (
+            <Space size={8} wrap>
+              <span>套牌明细 · {deckPreviewData.name}</span>
+              <Tag bordered={false} color="processing" style={{ margin: 0 }}>
+                {deckPreviewData.hero_class_zh}
+              </Tag>
+              <Tag bordered={false} style={{ margin: 0 }}>
+                {deckPreviewData.format_zh}
+              </Tag>
+              <Tag bordered={false} color="success" style={{ margin: 0 }}>
+                {deckPreviewData.total_cards} 张 ({deckPreviewData.unique_cards} 种)
+              </Tag>
+            </Space>
+          ) : (
+            '套牌卡牌明细'
+          )
+        }
+        width={560}
+        footer={
+          deckPreviewData
+            ? [
+                <Button
+                  key="copy"
+                  icon={<Copy size={14} />}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(
+                        `### ${deckPreviewData.name}\n${deckPreviewData.code}`
+                      );
+                      message.success('已复制套牌代码');
+                    } catch {
+                      message.error('复制失败');
+                    }
+                  }}
+                >
+                  复制套牌码
+                </Button>,
+                <Button key="close" type="primary" onClick={() => setDeckPreviewModalOpen(false)}>
+                  关闭
+                </Button>,
+              ]
+            : null
+        }
+      >
+        {deckPreviewLoading ? (
+          <div style={{ padding: 28, textAlign: 'center' }}>
+            <Text type="secondary">正在解析套牌卡牌列表…</Text>
+          </div>
+        ) : deckPreviewData ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="hs-card-list-scroll">
+              {deckPreviewData.cards.map((card) => (
+                <DeckCardRowItem key={`${card.dbf_id}-${card.id}`} card={card} />
+              ))}
+
+              {deckPreviewData.sideboards && deckPreviewData.sideboards.length > 0 && (
+                <>
+                  <Divider plain style={{ margin: '8px 0 4px', fontSize: 12 }}>
+                    奇利亚斯模块 / 乐队经理副牌
+                  </Divider>
+                  {deckPreviewData.sideboards.map((sb) => (
+                    <DeckCardRowItem
+                      key={`sb-${sb.dbf_id}-${sb.owner_id}`}
+                      card={sb}
+                      isSideboard
+                    />
+                  ))}
+                </>
+              )}
+            </div>
+            <Text type="secondary" style={{ fontSize: 11.5, textAlign: 'right' }}>
+              鼠标悬停任意卡牌可预览完整中文卡面
+            </Text>
+          </div>
+        ) : null}
       </Modal>
     </div>
   );

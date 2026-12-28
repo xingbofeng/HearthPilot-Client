@@ -379,3 +379,160 @@ def api_models_reveal(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         return {"ok": True, "message": "已在系统文件管理器中定位模型文件"}
     except Exception as exc:
         return {"ok": False, "error": f"打开所在目录失败：{exc}"}
+
+
+def api_models_bind_deck(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
+    body = body or {}
+    try:
+        res = get_training_svc().bind_model_to_deck(
+            str(body.get("model_id") or ""),
+            str(body.get("deck_code") or ""),
+            deck_name=str(body.get("deck_name") or ""),
+            auto_switch=bool(body.get("auto_switch", True)),
+        )
+        return res, 200
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 400
+    except Exception as exc:
+        return {"ok": False, "error": f"绑定套牌失败：{exc}"}, 500
+
+
+def api_models_unbind_deck(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
+    body = body or {}
+    try:
+        res = get_training_svc().unbind_model_deck(str(body.get("model_id") or ""))
+        return res, 200
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 400
+    except Exception as exc:
+        return {"ok": False, "error": f"解除绑定失败：{exc}"}, 500
+
+
+def api_deck_preflight(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    body = body or {}
+    return get_training_svc().preflight_live_deck(
+        mode=str(body.get("mode") or ""),
+        deck_code=str(body.get("deck_code") or ""),
+        deck_name=str(body.get("deck_name") or ""),
+        strategy_key=str(body.get("strategy") or ""),
+    )
+
+
+def api_deck_save_live_mode(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
+    from hpc_operator.perception import config as cfg_mod
+
+    body = body or {}
+    mode = str(body.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "builtin", "custom"):
+        return {"ok": False, "error": f"不支持的套牌匹配模式：{mode}"}, 400
+
+    deck_code = str(body.get("deck_code") or "").strip()
+    deck_name = str(body.get("deck_name") or "").strip()
+    patch: dict[str, Any] = {"deck_match_mode": mode}
+
+    if mode == "custom" and deck_code:
+        from hpc_sim_pilot.deck_utils import parse_pasted_decks
+
+        parsed = parse_pasted_decks(deck_code, default_name=deck_name)
+        if parsed:
+            deck_code = str(parsed[0]["code"] or deck_code).strip()
+            if not deck_name and parsed[0].get("name") and not str(parsed[0]["name"]).startswith("自定义"):
+                deck_name = str(parsed[0]["name"])
+        patch["custom_deck_code"] = deck_code
+        patch["custom_deck_name"] = deck_name
+    elif "deck_code" in body:
+        patch["custom_deck_code"] = deck_code
+        patch["custom_deck_name"] = deck_name
+
+    cfg_mod.save_hearthpilot_settings(patch)
+
+    # Align strategy key when currently in HearthPilot mode
+    cur_strat = cfg_mod.strategy_setting()
+    if not cur_strat or cur_strat.startswith("hearthpilot:"):
+        target_strat = ""
+        if mode == "auto":
+            target_strat = "hearthpilot:auto"
+        elif mode == "custom":
+            target_strat = "hearthpilot:custom"
+        elif mode == "builtin":
+            req_strat = str(body.get("strategy") or "").strip()
+            if req_strat.startswith("hearthpilot:") and req_strat not in ("hearthpilot:auto", "hearthpilot:custom"):
+                target_strat = req_strat
+        if target_strat:
+            try:
+                cfg_mod.save_strategy_setting(target_strat)
+            except KeyError:
+                pass
+
+    preflight = get_training_svc().preflight_live_deck(
+        mode=mode,
+        deck_code=patch.get("custom_deck_code", ""),
+        deck_name=patch.get("custom_deck_name", ""),
+    )
+    return {
+        "ok": True,
+        "mode": mode,
+        "preflight": preflight,
+        "strategy": {"key": cfg_mod.strategy_setting(), "label": cfg_mod.strategy_label()},
+    }, 200
+
+
+def apply_live_deck_preflight_before_start(strategy_key: str) -> tuple[bool, str, str]:
+    """Run FasterStone card-pool preflight and deckstring->model auto-switching before starting HearthPilot.
+
+    Returns `(ok, error_or_note, resolved_strategy_key)`.
+    """
+    from hpc_operator.perception import config as cfg_mod
+
+    sk = str(strategy_key or cfg_mod.strategy_setting() or "").strip()
+    if not sk.startswith("hearthpilot:"):
+        return True, "", sk
+
+    svc = get_training_svc()
+    pf = svc.preflight_live_deck(strategy_key=sk)
+    status = str(pf.get("status") or "")
+
+    if status == "missing_cards":
+        return False, str(pf.get("message") or "当前套牌包含 FasterStone 未收录卡牌，已拦截启动。"), sk
+    if status == "invalid_code":
+        return False, str(pf.get("error") or "自定义套牌码无效，请检查后重试。"), sk
+
+    resolved_sk = sk
+    if status == "builtin_matched" and pf.get("builtin_strategy_key"):
+        bsk = str(pf["builtin_strategy_key"])
+        if sk in ("hearthpilot:auto", "hearthpilot:custom") or pf.get("mode") == "auto":
+            resolved_sk = bsk
+            try:
+                cfg_mod.save_strategy_setting(resolved_sk)
+            except KeyError:
+                pass
+            state.log("SYS", f"[套牌预检] 自动匹配内置套牌「{pf.get('builtin_deck_name')}」（30/30 卡池通过）")
+    elif status == "bound_custom" and isinstance(pf.get("bound_model"), dict):
+        bm = pf["bound_model"]
+        bm_id = str(bm.get("id") or "")
+        bm_name = str(bm.get("display_name") or bm_id)
+        try:
+            active = svc.active_inference_model()
+            if not active or active.get("id") != bm_id:
+                svc.activate_inference_model(bm_id)
+                state.LIVE_SERVICES_CACHE["pilot_ts"] = 0.0
+                state.LIVE_SERVICES_CACHE["ts"] = 0.0
+                state.log(
+                    "SYS",
+                    f"[自动切模] 套牌「{pf.get('deck_name')}」命中已绑定专属模型「{bm_name}」，已自动切换生效。",
+                )
+            else:
+                state.log(
+                    "SYS",
+                    f"[套牌预检] 套牌「{pf.get('deck_name')}」已就绪（专属模型：{bm_name} · 30/30 卡池通过）。",
+                )
+        except Exception as exc:
+            state.log("WARN", f"[自动切模] 切换专属模型「{bm_name}」失败，将继续使用当前模型：{exc}")
+    elif status == "ood_standard":
+        state.log(
+            "WARN",
+            f"[套牌预检] 当前标准套牌「{pf.get('deck_name')}」不在内置 52 套内（30/30 卡池通过），"
+            "通用模型先验可能存在偏差；建议在「模型训练与评测 → 新建训练任务 → 自定义卡组」中一键微调专属模型。",
+        )
+
+    return True, "", resolved_sk

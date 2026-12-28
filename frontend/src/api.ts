@@ -13,6 +13,7 @@ import type {
   ExternalPluginItem,
   HearthPilotEndpointInfo,
   HumanLikeConfig,
+  LiveDeckPreflightResult,
   LogEntry,
   LogPage,
   MacPermissionsState,
@@ -694,6 +695,51 @@ export const api = {
       30000
     ),
 
+  bindModelDeck: (payload: {
+    model_id: string;
+    deck_code: string;
+    deck_name?: string;
+    auto_switch?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; model?: ManagedModelItem; models?: ManagedModelItem[]; error?: string }>(
+      '/api/models/bind_deck',
+      { method: 'POST', body: JSON.stringify(payload) },
+      15000
+    ),
+
+  unbindModelDeck: (modelId: string) =>
+    requestJson<{ ok: boolean; model?: ManagedModelItem; models?: ManagedModelItem[]; error?: string }>(
+      '/api/models/unbind_deck',
+      { method: 'POST', body: JSON.stringify({ model_id: modelId }) },
+      15000
+    ),
+
+  preflightLiveDeck: (payload?: {
+    mode?: 'auto' | 'builtin' | 'custom' | '';
+    deck_code?: string;
+    deck_name?: string;
+    strategy?: string;
+  }) =>
+    requestJson<LiveDeckPreflightResult>(
+      '/api/decks/preflight',
+      { method: 'POST', body: JSON.stringify(payload || {}) },
+      10000
+    ),
+
+  saveLiveDeckMode: (payload: {
+    mode: 'auto' | 'builtin' | 'custom';
+    deck_code?: string;
+    deck_name?: string;
+    strategy?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      mode?: 'auto' | 'builtin' | 'custom';
+      preflight?: LiveDeckPreflightResult;
+      strategy?: { key: string; label: string };
+      error?: string;
+    }>('/api/decks/live_mode', { method: 'POST', body: JSON.stringify(payload) }, 10000),
+
   previewDeck: (params: { name?: string; code?: string }) =>
     requestJson<{ ok: boolean; deck?: DecodedDeckDetail; error?: string }>('/api/training/deck/preview', {
       method: 'POST',
@@ -716,6 +762,9 @@ export const api = {
     opponent_builtin_names: string[];
     opponent_paste_codes: string;
     model_name?: string;
+    auto_eval_and_bind?: boolean;
+    auto_bind_threshold_wr?: number;
+    auto_eval_games?: number;
   }) =>
     requestJson<{ ok: boolean; training?: TrainingJobStatus; error?: string }>(
       '/api/training/start',

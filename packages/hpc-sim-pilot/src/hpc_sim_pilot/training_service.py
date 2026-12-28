@@ -42,7 +42,10 @@ from hpc_operator.core.log_tail import bounded_lines, bounded_log_text, log_page
 from .custom_pilot import infer_pilot_root_target_deck
 from .deck_utils import (
     decode_deckstring,
+    check_deck_pool_coverage,
+    compute_deck_signature,
     list_builtin_decks,
+    match_builtin_deck_by_code,
     preview_builtin_or_custom_deck,
     validate_decks,
 )
@@ -51,10 +54,12 @@ from .planner import (
     DEFAULT_PILOT_ROOT,
     HearthPilotPlanner,
     PROJECT_ROOT,
+    _find_latest_decks_log,
     list_checkpoints,
     list_strategy_deck_codes,
     list_strategy_labels,
     match_live_deck_archetype,
+    parse_decks_log_file,
     probe_hearthpilot_environment,
     resolve_hearthpilot_paths,
 )
@@ -406,6 +411,7 @@ class HearthPilotTrainingService:
         self._eval_state: dict[str, Any] = self._empty_eval_state()
         self._eval_queue: deque[dict[str, Any]] = deque()
         self._eval_batch_info: Optional[dict[str, Any]] = None
+        self._pending_auto_bind_eval: Optional[dict[str, Any]] = None
 
         self._restore_paused_run_on_boot()
 
@@ -443,6 +449,11 @@ class HearthPilotTrainingService:
             "primary_deck_label": "",
             "opponent_label": "",
             "start_model_id": "",
+            "auto_eval_and_bind": False,
+            "auto_bind_threshold_wr": 52.0,
+            "post_bind_phase": "",  # "" | "evaluating" | "bound" | "not_met" | "skipped"
+            "post_bind_summary": "",
+            "custom_deck_code": "",
             "error": "",
             "metrics_history": [],
             "logs": deque(maxlen=TRAINING_LOG_HISTORY),
@@ -1101,6 +1112,11 @@ class HearthPilotTrainingService:
                         "run_dir": str(run_dir.resolve()),
                         "start_model_id": str(meta.get("start_model_id") or ""),
                         "eval_report": meta.get("eval_report"),
+                        "bound_deck_code": str(meta.get("bound_deck_code") or ""),
+                        "bound_deck_name": str(meta.get("bound_deck_name") or ""),
+                        "bound_deck_signature": str(meta.get("bound_deck_signature") or ""),
+                        "bound_hero_class": str(meta.get("bound_hero_class") or ""),
+                        "bound_auto_switch": bool(meta.get("bound_auto_switch", True)) if meta.get("bound_deck_code") else False,
                     }
                     changed = True
 
@@ -1189,6 +1205,11 @@ class HearthPilotTrainingService:
                     "resume_status": str(resume_info["status"]) if resume_info else "",
                     "has_saved_eval": isinstance(eval_rep, dict),
                     "eval_report": eval_rep if isinstance(eval_rep, dict) else None,
+                    "bound_deck_code": str(rec.get("bound_deck_code") or ""),
+                    "bound_deck_name": str(rec.get("bound_deck_name") or ""),
+                    "bound_deck_signature": str(rec.get("bound_deck_signature") or ""),
+                    "bound_hero_class": str(rec.get("bound_hero_class") or ""),
+                    "bound_auto_switch": bool(rec.get("bound_auto_switch", True)) if rec.get("bound_deck_code") else False,
                 })
 
             bundle_info = inspect_official_bundle(self._project_root, active_pilot_root, verify_sha256=False)
@@ -1228,6 +1249,11 @@ class HearthPilotTrainingService:
                     "resume_status": "",
                     "has_saved_eval": False,
                     "eval_report": None,
+                    "bound_deck_code": "",
+                    "bound_deck_name": "",
+                    "bound_deck_signature": "",
+                    "bound_hero_class": "",
+                    "bound_auto_switch": False,
                 })
 
             def _sort_key(m: dict[str, Any]) -> tuple[int, int, int, float]:
@@ -1238,6 +1264,319 @@ class HearthPilotTrainingService:
 
             items.sort(key=_sort_key)
             return items
+
+    # ---------------------------------------------------------------- Deckstring <-> Model Binding & Preflight
+    def _bind_model_to_deck_locked(
+        self,
+        model_id: str,
+        deck_code: str,
+        *,
+        deck_name: str = "",
+        auto_switch: bool = True,
+    ) -> dict[str, Any]:
+        models_map = self._sync_discovered_models_locked()
+        rec = models_map.get(model_id)
+        if rec is None:
+            raise ValueError(f"未找到模型：{model_id}")
+        cov = check_deck_pool_coverage(deck_code, name=deck_name)
+        if not cov.get("pool_ok"):
+            missing_names = "、".join(str(m.get("name") or "") for m in (cov.get("missing_cards") or [])[:5])
+            raise ValueError(f"套牌存在未收录卡牌，无法绑定：{missing_names or '卡池预检未通过'}")
+        sig = str(cov.get("deck_signature") or compute_deck_signature(cov["code"]))
+        norm_code = str(cov["code"])
+        final_name = (
+            str(deck_name or "").strip()
+            or str(cov.get("name") or "").strip()
+            or f"{cov.get('hero_class_zh') or '标准'}自定义套牌"
+        )
+        hero_cls = str(cov.get("hero_class") or "").upper()
+
+        # Keep 1-to-1 active auto-switch binding per deck signature so auto-match is unambiguous
+        if sig and auto_switch:
+            for other_id, other_rec in models_map.items():
+                if other_id != model_id and str(other_rec.get("bound_deck_signature") or "") == sig:
+                    other_rec["bound_auto_switch"] = False
+
+        rec["bound_deck_code"] = norm_code
+        rec["bound_deck_name"] = final_name
+        rec["bound_deck_signature"] = sig
+        rec["bound_hero_class"] = hero_cls
+        rec["bound_auto_switch"] = bool(auto_switch)
+        self._write_index_raw(models_map)
+
+        run_dir_str = str(rec.get("run_dir") or "").strip()
+        if run_dir_str:
+            meta_p = Path(run_dir_str) / "run_meta.json"
+            if meta_p.is_file():
+                try:
+                    rmeta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    rmeta["bound_deck_code"] = norm_code
+                    rmeta["bound_deck_name"] = final_name
+                    rmeta["bound_deck_signature"] = sig
+                    rmeta["bound_hero_class"] = hero_cls
+                    rmeta["bound_auto_switch"] = bool(auto_switch)
+                    meta_p.write_text(json.dumps(rmeta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                except Exception:
+                    pass
+        return dict(rec)
+
+    def bind_model_to_deck(
+        self,
+        model_id: str,
+        deck_code: str,
+        *,
+        deck_name: str = "",
+        auto_switch: bool = True,
+    ) -> dict[str, Any]:
+        mid = str(model_id or "").strip()
+        if mid == OFFICIAL_BUNDLE_MODEL_ID:
+            raise ValueError("官方集成模型覆盖全部内置套牌，无需单独绑定套牌码。")
+        with self._lock:
+            rec = self._bind_model_to_deck_locked(mid, deck_code, deck_name=deck_name, auto_switch=auto_switch)
+        self._emit_app_log(
+            "SYS",
+            f"[模型绑定] 已将模型「{rec.get('display_name')}」绑定至套牌「{rec.get('bound_deck_name')}」（开局自动切模：{'开启' if auto_switch else '关闭'}）",
+        )
+        return {"ok": True, "model": self.get_model(mid), "models": self.list_models()}
+
+    def unbind_model_deck(self, model_id: str) -> dict[str, Any]:
+        mid = str(model_id or "").strip()
+        with self._lock:
+            models_map = self._sync_discovered_models_locked()
+            rec = models_map.get(mid)
+            if rec is None:
+                raise ValueError(f"未找到模型：{mid}")
+            rec["bound_deck_code"] = ""
+            rec["bound_deck_name"] = ""
+            rec["bound_deck_signature"] = ""
+            rec["bound_hero_class"] = ""
+            rec["bound_auto_switch"] = False
+            self._write_index_raw(models_map)
+            run_dir_str = str(rec.get("run_dir") or "").strip()
+            if run_dir_str:
+                meta_p = Path(run_dir_str) / "run_meta.json"
+                if meta_p.is_file():
+                    try:
+                        rmeta = json.loads(meta_p.read_text(encoding="utf-8"))
+                        for k in ("bound_deck_code", "bound_deck_name", "bound_deck_signature", "bound_hero_class"):
+                            rmeta[k] = ""
+                        rmeta["bound_auto_switch"] = False
+                        meta_p.write_text(json.dumps(rmeta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    except Exception:
+                        pass
+        self._emit_app_log("SYS", f"[模型绑定] 已解除模型「{mid}」的套牌码绑定。")
+        return {"ok": True, "model": self.get_model(mid), "models": self.list_models()}
+
+    def resolve_deck_binding(self, deck_code: str) -> Optional[dict[str, Any]]:
+        """Find the active auto-switch custom model bound to `deck_code` (by 30-card signature or normalized code)."""
+        sig = compute_deck_signature(deck_code)
+        norm = str(deck_code or "").strip()
+        if not sig and not norm:
+            return None
+        for m in self.list_models():
+            if not m.get("bound_deck_code") or not m.get("bound_auto_switch"):
+                continue
+            m_sig = str(m.get("bound_deck_signature") or "") or compute_deck_signature(str(m.get("bound_deck_code") or ""))
+            if (sig and m_sig and sig == m_sig) or (norm and str(m.get("bound_deck_code") or "") == norm):
+                return m
+        return None
+
+    def preflight_live_deck(
+        self,
+        *,
+        mode: str = "",
+        deck_code: str = "",
+        deck_name: str = "",
+        strategy_key: str = "",
+        decks_log_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Inspect active/pasted deck against FasterStone card pool, built-in 52 decks, and bound custom models."""
+        from hpc_operator.perception import config as cfg_mod
+
+        hp_cfg = cfg_mod.hearthpilot_settings()
+        eff_mode = str(mode or hp_cfg.get("deck_match_mode") or "auto").strip().lower()
+        if eff_mode not in ("auto", "builtin", "custom"):
+            eff_mode = "auto"
+
+        pilot_root = str(hp_cfg.get("pilot_root") or "").strip() or None
+        decks_log_file = Path(decks_log_path) if decks_log_path else _find_latest_decks_log()
+        local_codes, last_queued = parse_decks_log_file(decks_log_file) if decks_log_file else ({}, "")
+        decks_log_entries = [
+            {"name": n, "code": c, "is_last_queued": (n == last_queued)}
+            for n, c in local_codes.items()
+            if c
+        ]
+
+        source = "none"
+        target_code = ""
+        target_name = ""
+
+        if eff_mode == "custom":
+            raw_paste = str(deck_code or hp_cfg.get("custom_deck_code") or "").strip()
+            raw_name = str(deck_name or hp_cfg.get("custom_deck_name") or "").strip()
+            if raw_paste:
+                source = "custom"
+                target_code = raw_paste
+                target_name = raw_name
+        elif eff_mode == "auto":
+            if last_queued and last_queued in local_codes:
+                source = "decks_log"
+                target_name = last_queued
+                target_code = local_codes[last_queued]
+            elif local_codes:
+                # Fallback to most recently listed deck in Decks.log when no FindingGame entry yet
+                last_name = list(local_codes.keys())[-1]
+                source = "decks_log"
+                target_name = last_name
+                target_code = local_codes[last_name]
+            else:
+                # Fallback to selected builtin strategy if user has chosen one
+                sk = str(strategy_key or cfg_mod.strategy_setting() or "").strip()
+                if sk.startswith("hearthpilot:") and sk not in ("hearthpilot:auto", "hearthpilot:custom"):
+                    bname = sk.split(":", 1)[1].strip()
+                    bcode = list_strategy_deck_codes(pilot_root).get(sk, "")
+                    if bcode:
+                        source = "builtin"
+                        target_name = bname
+                        target_code = bcode
+        else:  # builtin
+            sk = str(strategy_key or cfg_mod.strategy_setting() or "").strip()
+            if sk.startswith("hearthpilot:") and sk not in ("hearthpilot:auto", "hearthpilot:custom"):
+                bname = sk.split(":", 1)[1].strip()
+                bcode = list_strategy_deck_codes(pilot_root).get(sk, "")
+                if bcode:
+                    source = "builtin"
+                    target_name = bname
+                    target_code = bcode
+
+        if not target_code:
+            return {
+                "ok": True,
+                "status": "no_deck",
+                "mode": eff_mode,
+                "source": "none",
+                "deck_name": "",
+                "deck_code": "",
+                "deck_signature": "",
+                "hero_class": "",
+                "hero_class_zh": "",
+                "format_code": 0,
+                "format_zh": "",
+                "total_cards": 0,
+                "supported_cards": 0,
+                "missing_unique_count": 0,
+                "missing_total_count": 0,
+                "missing_cards": [],
+                "pool_ok": True,
+                "facts_checked": False,
+                "in_builtin_pool": False,
+                "builtin_deck_name": "",
+                "builtin_strategy_key": "",
+                "bound_model": None,
+                "decks_log_available": bool(decks_log_entries),
+                "decks_log_count": len(decks_log_entries),
+                "message": (
+                    "请粘贴 30 张炉石套牌码"
+                    if eff_mode == "custom"
+                    else "尚未在 Decks.log 检测到当前套牌（进入对局或选择套牌后自动识别）"
+                ),
+            }
+
+        try:
+            cov = check_deck_pool_coverage(target_code, name=target_name, pilot_root=pilot_root)
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "status": "invalid_code",
+                "mode": eff_mode,
+                "source": source,
+                "deck_name": target_name,
+                "deck_code": target_code,
+                "deck_signature": "",
+                "hero_class": "",
+                "hero_class_zh": "",
+                "format_code": 0,
+                "format_zh": "",
+                "total_cards": 0,
+                "supported_cards": 0,
+                "missing_unique_count": 0,
+                "missing_total_count": 0,
+                "missing_cards": [],
+                "pool_ok": False,
+                "facts_checked": False,
+                "in_builtin_pool": False,
+                "builtin_deck_name": "",
+                "builtin_strategy_key": "",
+                "bound_model": None,
+                "decks_log_available": bool(decks_log_entries),
+                "decks_log_count": len(decks_log_entries),
+                "error": str(exc),
+                "message": str(exc),
+            }
+
+        builtin_match = match_builtin_deck_by_code(cov["code"], pilot_root=pilot_root)
+        bound_model = self.resolve_deck_binding(cov["code"]) if cov["pool_ok"] else None
+
+        if not cov["pool_ok"]:
+            status = "missing_cards"
+            names_preview = "、".join(str(m.get("name") or "") for m in cov["missing_cards"][:4])
+            msg = (
+                f"检测到 {cov['missing_unique_count']} 种（{cov['missing_total_count']} 张）卡牌不在 FasterStone 模拟卡池内"
+                + (f"（如：{names_preview}）" if names_preview else "")
+                + "，已拦截空转；狂野模式请改用 Windows 盒子源或外部 SDK 策略。"
+            )
+        elif bound_model is not None:
+            status = "bound_custom"
+            msg = f"已自动绑定专属模型「{bound_model['display_name']}」，开局自动切换生效。"
+        elif builtin_match is not None:
+            status = "builtin_matched"
+            msg = f"精确命中内置套牌「{builtin_match['name']}」（30/30 卡池通过）。"
+        else:
+            status = "ood_standard"
+            msg = "FasterStone 卡池 30/30 全部支持，但该套牌不在内置 52 套内，通用模型决策可能下降；建议一键定向微调专属模型。"
+
+        bound_brief = (
+            {
+                "id": bound_model["id"],
+                "display_name": bound_model["display_name"],
+                "checkpoint_path": bound_model["checkpoint_path"],
+                "bound_deck_name": bound_model.get("bound_deck_name") or "",
+                "eval_report": bound_model.get("eval_report"),
+            }
+            if bound_model is not None
+            else None
+        )
+        return {
+            "ok": True,
+            "status": status,
+            "mode": eff_mode,
+            "source": source,
+            "deck_name": (
+                str(cov.get("name") or "").strip()
+                or (str(builtin_match["name"]) if builtin_match else "")
+                or f"{cov.get('hero_class_zh') or '标准'}自定义套牌"
+            ),
+            "deck_code": cov["code"],
+            "deck_signature": cov["deck_signature"],
+            "hero_class": cov["hero_class"],
+            "hero_class_zh": cov["hero_class_zh"],
+            "format_code": cov["format_code"],
+            "format_zh": cov["format_zh"],
+            "total_cards": cov["total_cards"],
+            "supported_cards": cov["supported_cards"],
+            "missing_unique_count": cov["missing_unique_count"],
+            "missing_total_count": cov["missing_total_count"],
+            "missing_cards": cov["missing_cards"],
+            "pool_ok": cov["pool_ok"],
+            "facts_checked": cov["facts_checked"],
+            "in_builtin_pool": builtin_match is not None,
+            "builtin_deck_name": str(builtin_match["name"]) if builtin_match else "",
+            "builtin_strategy_key": f"hearthpilot:{builtin_match['name']}" if builtin_match else "",
+            "bound_model": bound_brief,
+            "decks_log_available": bool(decks_log_entries),
+            "decks_log_count": len(decks_log_entries),
+            "message": msg,
+        }
 
     def get_model(self, model_id: str) -> Optional[dict[str, Any]]:
         wanted = str(model_id or "").strip()
@@ -2712,6 +3051,9 @@ class HearthPilotTrainingService:
             "opponent_paste_codes": opponent_paste_codes,
             "opponent_label": deck_cfg["opponent_label"],
             "custom_deck_code": deck_cfg["custom_deck_code"],
+            "auto_eval_and_bind": bool(payload.get("auto_eval_and_bind")) and bool(deck_cfg["custom_deck_code"]),
+            "auto_bind_threshold_wr": float(payload.get("auto_bind_threshold_wr") if payload.get("auto_bind_threshold_wr") is not None else 52.0),
+            "auto_eval_games": max(4, min(200, int(payload.get("auto_eval_games") or 20))),
             "metrics_history": [],
             "eval_report": None,
         }
@@ -2776,6 +3118,11 @@ class HearthPilotTrainingService:
                 "primary_deck_label": deck_cfg["primary_deck_label"],
                 "opponent_label": deck_cfg["opponent_label"],
                 "start_model_id": start_model["id"],
+                "auto_eval_and_bind": bool(run_meta["auto_eval_and_bind"]),
+                "auto_bind_threshold_wr": float(run_meta["auto_bind_threshold_wr"]),
+                "post_bind_phase": "",
+                "post_bind_summary": "",
+                "custom_deck_code": str(deck_cfg["custom_deck_code"] or ""),
             }
             self._append_train_log_locked(
                 "启动",
@@ -2850,6 +3197,68 @@ class HearthPilotTrainingService:
                     self._train_state["error"] = err_msg
                     self._train_state["current_text"] = f"训练失败：{err_msg[:80]}"
                     self._append_train_log_locked("错误", err_msg, run_dir=run_dir)
+            should_auto_bind = (
+                self._train_state.get("status") == "completed"
+                and not self._train_state.get("stopped_by_user")
+                and bool(self._train_state.get("auto_eval_and_bind"))
+                and bool(self._train_state.get("custom_deck_code"))
+            )
+
+        if should_auto_bind:
+            self._trigger_post_train_auto_eval_and_bind(run_dir, model_id)
+
+    def _trigger_post_train_auto_eval_and_bind(self, run_dir: Path, model_id: str) -> None:
+        """Kick off paired evaluation after custom-deck training and auto-bind to deckstring if threshold met."""
+        meta_path = run_dir / "run_meta.json"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        except Exception:
+            meta = {}
+        deck_code = str(meta.get("custom_deck_code") or "").strip()
+        deck_name = str(meta.get("primary_deck_label") or "").strip()
+        start_model_id = str(meta.get("start_model_id") or "").strip()
+        threshold_wr = float(meta.get("auto_bind_threshold_wr") if meta.get("auto_bind_threshold_wr") is not None else 52.0)
+        eval_games = max(4, min(200, int(meta.get("auto_eval_games") or 20)))
+        if not deck_code or not start_model_id:
+            return
+        with self._lock:
+            self._train_state["post_bind_phase"] = "evaluating"
+            self._train_state["post_bind_summary"] = (
+                f"正在定向配对评测（每模型 {eval_games} 局 vs 起始底座），达标阈值 ≥ {threshold_wr:.0f}%…"
+            )
+            self._pending_auto_bind_eval = {
+                "after_model_id": model_id,
+                "deck_code": deck_code,
+                "deck_name": deck_name,
+                "threshold_wr": threshold_wr,
+                "run_dir": str(run_dir),
+            }
+            self._append_train_log_locked(
+                "评测",
+                f"训练完成，自动启动定向配对评测（每模型 {eval_games} 局 vs 起始底座，达标 ≥{threshold_wr:.0f}% 将自动绑定实盘）…",
+                run_dir=run_dir,
+            )
+        try:
+            self.start_evaluation(
+                {
+                    "before_model_id": start_model_id,
+                    "after_model_id": model_id,
+                    "scope": "deck",
+                    "custom_deck_code": deck_code,
+                    "custom_deck_name": deck_name,
+                    "games_per_model": eval_games,
+                }
+            )
+        except Exception as exc:
+            with self._lock:
+                self._pending_auto_bind_eval = None
+                self._train_state["post_bind_phase"] = "skipped"
+                self._train_state["post_bind_summary"] = f"自动配对评测未启动（{exc}），可在模型管理中手动绑定套牌码。"
+                self._append_train_log_locked(
+                    "评测",
+                    f"自动配对评测未能启动（{exc}），权重已保留，可手动评测或绑定实盘。",
+                    run_dir=run_dir,
+                )
 
     def _handle_train_event(
         self,
@@ -3693,6 +4102,50 @@ class HearthPilotTrainingService:
                                         )
                                     except Exception:
                                         pass
+                    pending_bind = self._pending_auto_bind_eval
+                    if pending_bind and pending_bind.get("after_model_id") == after_model_id:
+                        self._pending_auto_bind_eval = None
+                        raw_after = report.get("after_winrate")
+                        if raw_after is None:
+                            raw_after = report.get("after_win_rate")
+                        raw_before = report.get("before_winrate")
+                        if raw_before is None:
+                            raw_before = report.get("before_win_rate")
+                        after_wr = float(raw_after or 0.0)
+                        before_wr = float(raw_before or 0.0)
+                        delta_pp = float(report.get("delta_pp") if report.get("delta_pp") is not None else (after_wr - before_wr))
+                        valid_games = int(report.get("valid_games") or 0)
+                        threshold_wr = float(pending_bind.get("threshold_wr") if pending_bind.get("threshold_wr") is not None else 52.0)
+                        b_code = str(pending_bind.get("deck_code") or "")
+                        b_name = str(pending_bind.get("deck_name") or "")
+                        b_run_dir = Path(str(pending_bind.get("run_dir") or "")) if pending_bind.get("run_dir") else None
+                        passed_bind = valid_games > 0 and (
+                            (after_wr >= threshold_wr and delta_pp >= 0.0)
+                            if threshold_wr > 0.0
+                            else True
+                        )
+                        if passed_bind:
+                            try:
+                                bound_rec = self._bind_model_to_deck_locked(
+                                    after_model_id, b_code, deck_name=b_name, auto_switch=True
+                                )
+                                summary_txt = (
+                                    f"定向配对胜率 {after_wr:.1f}%（底座 {before_wr:.1f}%，{delta_pp:+.1f} pp · 达标 ✓），已自动绑定至「{bound_rec.get('bound_deck_name')}」，实盘开局生效。"
+                                )
+                                self._train_state["post_bind_phase"] = "bound"
+                                self._train_state["post_bind_summary"] = summary_txt
+                                self._append_train_log_locked("绑定", summary_txt, run_dir=b_run_dir)
+                                self._emit_app_log("SYS", f"[模型绑定] {summary_txt}")
+                            except Exception as exc:
+                                self._train_state["post_bind_phase"] = "skipped"
+                                self._train_state["post_bind_summary"] = f"评测达标但自动绑定失败：{exc}"
+                        else:
+                            summary_txt = (
+                                f"定向配对胜率 {after_wr:.1f}%（底座 {before_wr:.1f}%，{delta_pp:+.1f} pp · 未达自动绑定阈值 {threshold_wr:.0f}%），权重已保存在模型管理，可手动绑定或继续加练。"
+                            )
+                            self._train_state["post_bind_phase"] = "not_met"
+                            self._train_state["post_bind_summary"] = summary_txt
+                            self._append_train_log_locked("评测", summary_txt, run_dir=b_run_dir)
                 return
 
             if etype == "failed":

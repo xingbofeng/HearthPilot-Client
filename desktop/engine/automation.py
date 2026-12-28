@@ -88,6 +88,12 @@ def api_advisor(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
             cfg_mod.save_strategy_setting(strategy)
         except KeyError:
             return {"ok": False, "error": "未知的策略或训练卡组。"}
+        if not is_sdk:
+            from . import training as training_api
+
+            pf_ok, pf_err, strategy = training_api.apply_live_deck_preflight_before_start(strategy)
+            if not pf_ok:
+                return {"ok": False, "error": pf_err}
         state.apply_constants(cfg.get("name") or "", root)
 
         def emit(text: str) -> None:
@@ -149,6 +155,14 @@ def _start_reserved_automation(reset_stats: bool) -> tuple[bool, str]:
 
         if not probe_hearthpilot_environment().get("ready"):
             return False, "HearthPilot 推理引擎未就绪，请检查所选模型和引擎目录。"
+    if not cfg_mod.uses_box_ai():
+        cur_sk = cfg_mod.strategy_setting()
+        if cur_sk.startswith("hearthpilot:"):
+            from . import training as training_api
+
+            pf_ok, pf_err, _resolved_sk = training_api.apply_live_deck_preflight_before_start(cur_sk)
+            if not pf_ok:
+                return False, pf_err
     resident.note_automation_started()
     try:
         settings.stop_calibration()

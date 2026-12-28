@@ -569,6 +569,52 @@ export interface DeckCardRow {
   owner_name?: string;
 }
 
+export interface MissingDeckCard {
+  id: string;
+  dbf_id: number;
+  name: string;
+  cost: number;
+  count: number;
+  sideboard?: boolean;
+}
+
+export interface LiveDeckBoundModelBrief {
+  id: string;
+  display_name: string;
+  checkpoint_path: string;
+  bound_deck_name: string;
+  eval_report?: PairedEvaluationReport | null;
+}
+
+export interface LiveDeckPreflightResult {
+  ok: boolean;
+  status: 'bound_custom' | 'builtin_matched' | 'ood_standard' | 'missing_cards' | 'no_deck' | 'invalid_code';
+  mode: 'auto' | 'builtin' | 'custom';
+  source: 'decks_log' | 'custom' | 'builtin' | 'none';
+  deck_name: string;
+  deck_code: string;
+  deck_signature: string;
+  hero_class: string;
+  hero_class_zh: string;
+  format_code: number;
+  format_zh: string;
+  total_cards: number;
+  supported_cards: number;
+  missing_unique_count: number;
+  missing_total_count: number;
+  missing_cards: MissingDeckCard[];
+  pool_ok: boolean;
+  facts_checked: boolean;
+  in_builtin_pool: boolean;
+  builtin_deck_name: string;
+  builtin_strategy_key: string;
+  bound_model: LiveDeckBoundModelBrief | null;
+  decks_log_available: boolean;
+  decks_log_count: number;
+  message: string;
+  error?: string;
+}
+
 export interface DecodedDeckDetail {
   ok?: boolean;
   name: string;
@@ -663,6 +709,11 @@ export interface TrainingJobStatus {
   primary_deck_label: string;
   opponent_label: string;
   start_model_id: string;
+  auto_eval_and_bind?: boolean;
+  auto_bind_threshold_wr?: number;
+  post_bind_phase?: '' | 'evaluating' | 'bound' | 'not_met' | 'skipped' | string;
+  post_bind_summary?: string;
+  custom_deck_code?: string;
   error: string;
   metrics_history: TrainingRoundMetric[];
   logs: TrainingLogLine[];
@@ -855,6 +906,11 @@ export interface ManagedModelItem {
   resume_status?: string;
   has_saved_eval: boolean;
   eval_report: PairedEvaluationReport | null;
+  bound_deck_code?: string;
+  bound_deck_name?: string;
+  bound_deck_signature?: string;
+  bound_hero_class?: string;
+  bound_auto_switch?: boolean;
 }
 
 export interface TrainingJobEvalSummary {
@@ -1038,6 +1094,9 @@ export interface HearthPilotEndpointInfo {
     ev_rerank_top: number;
     ev_prior_lambda: number;
     deck_file: string;
+    deck_match_mode?: 'auto' | 'builtin' | 'custom' | string;
+    custom_deck_code?: string;
+    custom_deck_name?: string;
   };
   custom_engines?: CustomPilotEngineItem[];
 }

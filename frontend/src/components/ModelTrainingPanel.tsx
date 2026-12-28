@@ -3,6 +3,7 @@ import {
   Alert,
   App as AntdApp,
   Button,
+  Checkbox,
   Col,
   Collapse,
   Divider,
@@ -237,6 +238,11 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
   );
   const [customDeckName, setCustomDeckName] = useState<string>(initialDraft.customDeckName ?? '');
   const [customDeckCode, setCustomDeckCode] = useState<string>(initialDraft.customDeckCode ?? '');
+  const [autoEvalAndBind, setAutoEvalAndBind] = useState<boolean>(true);
+  const [bindDeckModalModel, setBindDeckModalModel] = useState<ManagedModelItem | null>(null);
+  const [bindDeckCodeInput, setBindDeckCodeInput] = useState<string>('');
+  const [bindDeckNameInput, setBindDeckNameInput] = useState<string>('');
+  const [bindingDeckBusy, setBindingDeckBusy] = useState<boolean>(false);
   const [primaryValidation, setPrimaryValidation] = useState<DeckValidationResponse | null>(null);
   const [validatedPrimaryKey, setValidatedPrimaryKey] = useState<string>('');
   const [validatingPrimary, setValidatingPrimary] = useState<boolean>(false);
@@ -780,6 +786,9 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
         opponent_builtin_names: opponentBuiltinNames,
         opponent_paste_codes: opponentPasteCodes.trim(),
         model_name: customModelName.trim(),
+        auto_eval_and_bind: deckSource === 'custom' && autoEvalAndBind,
+        auto_bind_threshold_wr: 52.0,
+        auto_eval_games: 20,
       });
       if (!res.ok || !res.training) {
         message.error(res.error || '启动训练失败');
@@ -1041,6 +1050,7 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
       const formattedPrimary = `### ${label}\n${handoff.my_deck_code}`;
       setCustomDeckName(label);
       setCustomDeckCode(formattedPrimary);
+      setAutoEvalAndBind(true);
       setPrimaryValidation(null);
       setValidatedPrimaryKey('');
       pendingPrimaryCode = formattedPrimary;
@@ -1071,16 +1081,21 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
       setOpponentMode('auto');
     }
 
-    const runTitle = `${cleanMyName || handoff.my_class_zh || '主卡组'}-针对${
-      handoff.opp_archetype || handoff.opp_class_zh || '错题'
-    }加练`;
+    const isQuickDeckWizard = !handoff.match_id && Boolean(handoff.my_deck_code);
+    const runTitle = isQuickDeckWizard
+      ? `${cleanMyName || handoff.my_class_zh || '自定义套牌'}-微调-v1`
+      : `${cleanMyName || handoff.my_class_zh || '主卡组'}-针对${
+          handoff.opp_archetype || handoff.opp_class_zh || '错题'
+        }加练`;
     setCustomModelName(runTitle);
     setTrainView('detail');
     onChangeSubTab('train');
     message.success(
-      `已从复盘样本带入对局双方卡组（${cleanMyName || handoff.my_class_zh} vs ${
-        handoff.opp_archetype || handoff.opp_class_zh
-      }）${pendingPrimaryCode || pendingOppCode ? '，正在自动校验自定义卡组码…' : '，可直接启动定向自博弈加练'}`
+      isQuickDeckWizard
+        ? `已带入标准自定义套牌「${cleanMyName || handoff.my_class_zh}」，正在校验卡池并开启训练达标自动绑定…`
+        : `已从复盘样本带入对局双方卡组（${cleanMyName || handoff.my_class_zh} vs ${
+            handoff.opp_archetype || handoff.opp_class_zh
+          }）${pendingPrimaryCode || pendingOppCode ? '，正在自动校验自定义卡组码…' : '，可直接启动定向自博弈加练'}`
     );
     if (pendingPrimaryCode) {
       void handleValidatePrimaryDeck(pendingPrimaryCode, pendingPrimaryLabel);
@@ -2328,6 +2343,17 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                               修改套牌码后需点击「校验卡组」，确保 FasterStone 模拟引擎支持全部卡牌后再开练。
                             </Text>
                           )}
+
+                          <Checkbox
+                            disabled={isTrainingRunning}
+                            checked={autoEvalAndBind}
+                            onChange={(e) => setAutoEvalAndBind(e.target.checked)}
+                            style={{ marginTop: 2 }}
+                          >
+                            <Text style={{ fontSize: 12 }}>
+                              训练后自动配对评测，达标后按套牌码绑定至实盘（开局自动切模）
+                            </Text>
+                          </Checkbox>
                         </div>
                       )}
                     </div>
@@ -2489,7 +2515,13 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                     >
                       {isTrainingRunning
                         ? '正在训练中…'
-                        : `用 ${hw?.start_button_device || 'MPS'} 开练`}
+                        : deckSource === 'custom' && autoEvalAndBind
+                          ? `一键生成「${
+                              customDeckName.trim() ||
+                              primaryValidation?.decks?.[0]?.name ||
+                              '自定义套牌'
+                            }」专属模型 (${hw?.start_button_device || 'MPS'})`
+                          : `用 ${hw?.start_button_device || 'MPS'} 开练`}
                     </Button>
                   </Tooltip>
 
@@ -2674,38 +2706,76 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                     )}
                   </div>
 
-                  {/* 3-Step Stage Bar */}
-                  <div className="hs-stage-steps">
-                    {[
-                      { idx: 0, label: stepOneLabel },
-                      { idx: 1, label: '2. 更新模型' },
-                      { idx: 2, label: '3. 保存模型' },
-                    ].map((st) => {
-                      const curStage = training?.stage ?? -1;
-                      const isDone =
-                        training?.status === 'completed' ||
-                        (isTrainingRunning && curStage > st.idx);
-                      const isActive = isTrainingRunning && curStage === st.idx;
-                      return (
-                        <div
-                          key={st.idx}
-                          className={`hs-stage-pill ${
-                            isActive ? 'is-active' : isDone ? 'is-done' : ''
-                          }`}
-                        >
-                          {isDone && <CheckCircle size={13} weight="fill" />}
-                          <span>{st.label}</span>
-                          {isActive &&
-                            st.idx === 0 &&
-                            (training?.games_target ?? 0) > 0 && (
-                              <span style={{ fontSize: 11.5 }}>
-                                ({training?.games_done}/{training?.games_target})
-                              </span>
-                            )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  {/* Stage Progress Pills (4-step when custom auto-eval & bind enabled, else 3-step) */}
+                  {(deckSource === 'custom' && autoEvalAndBind) || training?.auto_eval_and_bind ? (
+                    <>
+                      <div className="hs-stage-steps">
+                        {(() => {
+                          const postPhase = training?.post_bind_phase || '';
+                          const preflightDone =
+                            isPrimaryValidatedOk || isTrainingRunning || training?.status === 'completed';
+                          const trainDone = training?.status === 'completed';
+                          const trainActive = isTrainingRunning;
+                          const evalActive = postPhase === 'evaluating';
+                          const evalDone = postPhase === 'bound' || postPhase === 'not_met';
+                          const bindDone = postPhase === 'bound';
+                          const steps4 = [
+                            { key: 'preflight', label: '1. 卡池预检', isDone: preflightDone, isActive: false },
+                            { key: 'train', label: '2. 自博弈微调', isDone: trainDone, isActive: trainActive },
+                            { key: 'eval', label: '3. 配对评测', isDone: evalDone, isActive: evalActive },
+                            { key: 'bind', label: '4. 绑定实盘', isDone: bindDone, isActive: false },
+                          ];
+                          return steps4.map((st) => (
+                            <div
+                              key={st.key}
+                              className={`hs-stage-pill ${
+                                st.isActive ? 'is-active' : st.isDone ? 'is-done' : ''
+                              }`}
+                            >
+                              {st.isDone && <CheckCircle size={13} weight="fill" />}
+                              <span>{st.label}</span>
+                            </div>
+                          ));
+                        })()}
+                      </div>
+                      <Text type="secondary" style={{ fontSize: 11.5, display: 'block', marginTop: 6 }}>
+                        {training?.post_bind_summary ||
+                          '达标阈值：相对起始底座配对胜率 ≥ 52%（40 局），达标后自动按套牌码绑定实盘'}
+                      </Text>
+                    </>
+                  ) : (
+                    <div className="hs-stage-steps">
+                      {[
+                        { idx: 0, label: stepOneLabel },
+                        { idx: 1, label: '2. 更新模型' },
+                        { idx: 2, label: '3. 保存模型' },
+                      ].map((st) => {
+                        const curStage = training?.stage ?? -1;
+                        const isDone =
+                          training?.status === 'completed' ||
+                          (isTrainingRunning && curStage > st.idx);
+                        const isActive = isTrainingRunning && curStage === st.idx;
+                        return (
+                          <div
+                            key={st.idx}
+                            className={`hs-stage-pill ${
+                              isActive ? 'is-active' : isDone ? 'is-done' : ''
+                            }`}
+                          >
+                            {isDone && <CheckCircle size={13} weight="fill" />}
+                            <span>{st.label}</span>
+                            {isActive &&
+                              st.idx === 0 &&
+                              (training?.games_target ?? 0) > 0 && (
+                                <span style={{ fontSize: 11.5 }}>
+                                  ({training?.games_done}/{training?.games_target})
+                                </span>
+                              )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {/* Latest Round Loss/Timing Metrics Strip */}
                   {latestMetric && (
@@ -3853,6 +3923,57 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
                         </Space>
                       </div>
 
+                      {!selectedManagedModel.is_official_ensemble && (
+                        <div className="hs-detail-kv">
+                          <Text type="secondary">实盘绑定</Text>
+                          {selectedManagedModel.bound_deck_code ? (
+                            <Space size={8} wrap>
+                              <Tag bordered={false} color="success" style={{ margin: 0 }}>
+                                套牌专属 · {selectedManagedModel.bound_deck_name || '自定义套牌'}
+                              </Tag>
+                              <Text code style={{ fontSize: 11 }}>
+                                {selectedManagedModel.bound_deck_code.slice(0, 18)}…
+                              </Text>
+                              <Button
+                                size="small"
+                                type="link"
+                                danger
+                                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                                onClick={async () => {
+                                  const res = await api.unbindModelDeck(selectedManagedModel.id);
+                                  if (res.ok && res.models) {
+                                    setModels(res.models);
+                                    message.success('已解除套牌码绑定');
+                                  } else {
+                                    message.error(res.error || '解除绑定失败');
+                                  }
+                                }}
+                              >
+                                解除绑定
+                              </Button>
+                            </Space>
+                          ) : (
+                            <Space size={8} wrap>
+                              <Text type="secondary" style={{ fontSize: 12.5 }}>
+                                未绑定特定套牌码
+                              </Text>
+                              <Button
+                                size="small"
+                                type="link"
+                                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                                onClick={() => {
+                                  setBindDeckModalModel(selectedManagedModel);
+                                  setBindDeckCodeInput('');
+                                  setBindDeckNameInput(selectedManagedModel.primary_deck_label || '');
+                                }}
+                              >
+                                绑定套牌码 →
+                              </Button>
+                            </Space>
+                          )}
+                        </div>
+                      )}
+
                       <div className="hs-detail-kv">
                         <Text type="secondary">评测摘要</Text>
                         {selectedManagedModel.has_saved_eval && selectedManagedModel.eval_report ? (
@@ -4346,6 +4467,62 @@ export const ModelTrainingPanel: React.FC<ModelTrainingPanelProps> = ({
             ))
           )}
         </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(bindDeckModalModel)}
+        title={`将模型「${bindDeckModalModel?.display_name || ''}」绑定至套牌码`}
+        okText="确认绑定"
+        cancelText="取消"
+        confirmLoading={bindingDeckBusy}
+        onCancel={() => setBindDeckModalModel(null)}
+        onOk={async () => {
+          if (!bindDeckModalModel) return;
+          const code = bindDeckCodeInput.trim();
+          if (!code) {
+            message.warning('请粘贴 30 张炉石套牌码');
+            return;
+          }
+          setBindingDeckBusy(true);
+          try {
+            const res = await api.bindModelDeck({
+              model_id: bindDeckModalModel.id,
+              deck_code: code,
+              deck_name: bindDeckNameInput.trim(),
+              auto_switch: true,
+            });
+            if (!res.ok) {
+              message.error(res.error || '绑定套牌失败');
+              return;
+            }
+            if (res.models) setModels(res.models);
+            setBindDeckModalModel(null);
+            message.success('已绑定套牌码，实盘开局检测到同套牌将自动切换此模型');
+          } catch (err) {
+            message.error(err instanceof Error ? err.message : '绑定异常');
+          } finally {
+            setBindingDeckBusy(false);
+          }
+        }}
+        width={520}
+      >
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            绑定后，在「实测与录制台」开启自动识别时，只要炉石开局使用同一套 30 张构筑（兼容不同英雄皮肤），系统将自动切换到该专属模型。
+          </Text>
+          <Input
+            placeholder="套牌显示名（如：标准邪恶 DK）"
+            value={bindDeckNameInput}
+            onChange={(e) => setBindDeckNameInput(e.target.value)}
+          />
+          <Input.TextArea
+            rows={4}
+            placeholder="### 标准邪恶 DK&#10;AAECAfHhBA..."
+            value={bindDeckCodeInput}
+            onChange={(e) => setBindDeckCodeInput(e.target.value)}
+            style={{ fontFamily: 'var(--hs-font-mono)', fontSize: 12 }}
+          />
+        </Space>
       </Modal>
     </div>
   );

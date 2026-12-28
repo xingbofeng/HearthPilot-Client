@@ -510,6 +510,9 @@ DEFAULT_HEARTHPILOT = {
     "ev_rerank_top": 4,        # Top-K 动作模拟前瞻重排
     "ev_prior_lambda": 0.002,  # 策略先验权重
     "deck_file": "",           # 空 = 自动选 HearthPilot/exp/standard-decks-v3722.json
+    "deck_match_mode": "auto", # auto (Decks.log 自动识别) | builtin (内置 52 套) | custom (手动粘贴套牌码)
+    "custom_deck_code": "",    # 实盘自定义套牌码（deck_match_mode == custom 时生效）
+    "custom_deck_name": "",    # 实盘自定义套牌显示名称
 }
 # 联合模式：本地卡组时读盒子首步，与本地整回合最优比较；本地高 20% 才用本地。
 DEFAULT_JOINT = False
@@ -685,6 +688,12 @@ def strategy_choices() -> dict:
     return choices
 
 
+_SPECIAL_HEARTHPILOT_STRATEGIES = {
+    "hearthpilot:auto": "HearthPilot · 自动识别套牌",
+    "hearthpilot:custom": "HearthPilot · 自定义套牌",
+}
+
+
 def strategy_setting() -> str:
     """读取 ui_config.json 里的策略选择（Windows 首次未选时默认盒子模式，macOS 返回空串要求选择）。"""
     key = _load_ui_config().get("strategy")
@@ -692,7 +701,9 @@ def strategy_setting() -> str:
         key = key.get("key")
     choices = strategy_choices()
     default_key = STRATEGY_BOX if (sys.platform == "win32" and STRATEGY_BOX in choices) else DEFAULT_STRATEGY
-    return key if (isinstance(key, str) and key in choices) else default_key
+    if isinstance(key, str) and (key in choices or key in _SPECIAL_HEARTHPILOT_STRATEGIES):
+        return key
+    return default_key
 
 
 def strategy_label(key: str = None) -> str:
@@ -701,6 +712,12 @@ def strategy_label(key: str = None) -> str:
         key = strategy_setting()
     if not key:
         return "未选择训练卡组"
+    if key in _SPECIAL_HEARTHPILOT_STRATEGIES:
+        if key == "hearthpilot:custom":
+            cname = str(hearthpilot_settings().get("custom_deck_name") or "").strip()
+            if cname:
+                return f"HearthPilot · {cname}（自定义）"
+        return _SPECIAL_HEARTHPILOT_STRATEGIES[key]
     return strategy_choices().get(key, str(key or ""))
 
 
@@ -769,7 +786,7 @@ def save_strategy_setting(key: str) -> str:
 
     只改 strategy，其余配置（昵称、日志目录、延时、各 ROI 等）原样保留。
     """
-    if key not in strategy_choices():
+    if key not in strategy_choices() and key not in _SPECIAL_HEARTHPILOT_STRATEGIES:
         raise KeyError(f"未知策略：{key}")
     with _UI_CONFIG_LOCK:
         data = _load_ui_config()

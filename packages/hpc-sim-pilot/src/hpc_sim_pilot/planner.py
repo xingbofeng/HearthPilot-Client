@@ -870,6 +870,41 @@ class HearthPilotPlanner:
         elif str(strategy_key or "").strip() in decks:
             deck_name = str(strategy_key).strip()
 
+        # Support first-class live auto-detection (`hearthpilot:auto`) and custom deckstring (`hearthpilot:custom`)
+        if deck_name in ("auto", "custom"):
+            hp_cfg = {}
+            try:
+                hp_cfg = dict(config.hearthpilot_settings() or {})
+            except Exception:
+                hp_cfg = {}
+            if deck_name == "custom":
+                raw_custom = normalize_deckstring_hero(str(hp_cfg.get("custom_deck_code") or "").strip())
+                custom_lbl = str(hp_cfg.get("custom_deck_name") or "").strip() or "自定义套牌"
+                if raw_custom:
+                    matched_name = match_live_deck_archetype(custom_lbl, raw_custom, decks) or custom_lbl
+                    return matched_name, [], raw_custom
+            local_codes, last_queued = parse_decks_log_file(
+                decks_log_path or _find_latest_decks_log()
+            )
+            chosen_name = last_queued if (last_queued and last_queued in local_codes) else (
+                list(local_codes.keys())[-1] if local_codes else ""
+            )
+            if chosen_name and chosen_name in local_codes:
+                live_code = local_codes[chosen_name]
+                live_class = deckstring_hero_class(live_code)
+                exp_class = str(expected_hero_class or "").strip().upper()
+                if live_code and (not exp_class or not live_class or live_class == exp_class):
+                    matched_name = (
+                        match_live_deck_archetype(chosen_name, live_code, decks)
+                        or chosen_name
+                        or "自定义套牌"
+                    )
+                    return matched_name, [], live_code
+            # No Decks.log entry yet in auto mode -> keep first deck placeholder until match starts
+            if deck_name == "auto" and decks:
+                first_name = next(iter(decks), "防战")
+                return first_name, [], normalize_deckstring_hero(decks.get(first_name, ""))
+
         if deck_name:
             trained_cards: list[str] = []
             trained_code = ""
@@ -961,8 +996,21 @@ class HearthPilotPlanner:
             self._active_local_deck_label = archetype
             if prev_deck != archetype:
                 self._report(
-                    f"[HearthPilot] 检测到实盘排入不同职业卡组，已自动跟随「{archetype}」的 30 张实盘构筑"
+                    f"[HearthPilot] 检测到实盘排入套牌「{archetype}」，已自动跟随其 30 张实盘构筑"
                 )
+            try:
+                from .deck_utils import check_deck_pool_coverage
+
+                cov = check_deck_pool_coverage(code, name=archetype, pilot_root=self._paths["pilot_root"])
+                if not cov.get("pool_ok") and cov.get("missing_cards"):
+                    miss_names = "、".join(str(m.get("name") or "") for m in cov["missing_cards"][:5])
+                    self._report(
+                        f"[HearthPilot][缺卡拦截预警] 套牌「{archetype}」含 {cov['missing_unique_count']} 种"
+                        f"（{cov['missing_total_count']} 张）FasterStone 未收录卡牌（{miss_names}），"
+                        "该局可能无法本地推理，狂野模式请切换至 Windows 盒子参考源或外部 SDK 策略。"
+                    )
+            except Exception:
+                pass
 
     # --------------------------------------------------------- Lifecycle & Hot Reload
     def warmup_async(self) -> bool:

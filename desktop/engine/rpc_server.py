@@ -166,6 +166,15 @@ def dispatch_request(
                 return training.api_models_list(), 200
             if path == "/api/models/official/status":
                 return training.api_models_official_status(), 200
+            if path == "/api/decks/preflight":
+                return training.api_deck_preflight(
+                    {
+                        "mode": _q_first(q, "mode"),
+                        "deck_code": _q_first(q, "deck_code"),
+                        "deck_name": _q_first(q, "deck_name"),
+                        "strategy": _q_first(q, "strategy"),
+                    }
+                ), 200
             if path == "/api/samples":
                 return samples.api_samples_list(q)
             if path == "/api/samples/stats":
@@ -313,6 +322,14 @@ def dispatch_request(
                 )
             if path == "/api/models/prepare_export":
                 return training.api_models_prepare_export(payload)
+            if path == "/api/models/bind_deck":
+                return training.api_models_bind_deck(payload)
+            if path == "/api/models/unbind_deck":
+                return training.api_models_unbind_deck(payload)
+            if path == "/api/decks/preflight":
+                return training.api_deck_preflight(payload), 200
+            if path == "/api/decks/live_mode":
+                return training.api_deck_save_live_mode(payload)
             if path == "/api/diagnostics/export":
                 return system.api_export_diagnostics()
             if path == "/api/plugins/mount_dir":

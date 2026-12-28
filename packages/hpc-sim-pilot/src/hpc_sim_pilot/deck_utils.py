@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -59,6 +60,167 @@ _CATALOG_LOCK = threading.Lock()
 _CARD_BY_DBF: Optional[dict[int, dict[str, Any]]] = None
 _CARD_BY_ID: Optional[dict[str, dict[str, Any]]] = None
 _BUILTIN_CACHE: dict[str, tuple[int, list[dict[str, Any]]]] = {}
+_FACTS_POOL_CACHE: dict[str, tuple[int, frozenset[int], frozenset[str], str]] = {}
+_LOCALE_FACTS_RE = re.compile(r"\.[a-z]{2}[A-Z]{2}$")
+
+
+def load_fasterstone_card_pool(
+    pilot_root: str | Path | None = None,
+) -> tuple[frozenset[int], frozenset[str], str]:
+    """Load & cache supported card DBF IDs and Card IDs from FasterStone's main facts JSON (<5ms cached)."""
+    paths = resolve_hearthpilot_paths(pilot_root=pilot_root)
+    facts_dir = Path(paths["pilot_root"]) / "fasterstone" / "facts"
+    if not facts_dir.is_dir():
+        return frozenset(), frozenset(), ""
+    candidates = sorted(
+        p for p in facts_dir.glob("*.json")
+        if p.is_file() and not _LOCALE_FACTS_RE.search(p.stem)
+    )
+    if not candidates:
+        return frozenset(), frozenset(), ""
+    target = candidates[-1]
+    key = str(target)
+    try:
+        mtime = target.stat().st_mtime_ns
+    except OSError:
+        return frozenset(), frozenset(), ""
+    with _CATALOG_LOCK:
+        cached = _FACTS_POOL_CACHE.get(key)
+        if cached is not None and cached[0] == mtime:
+            return cached[1], cached[2], cached[3]
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return frozenset(), frozenset(), ""
+    cards = raw.get("cards") if isinstance(raw, dict) else None
+    overlay = raw.get("overlay") if isinstance(raw, dict) else None
+    overlay_cards = overlay.get("cards") if isinstance(overlay, dict) else None
+    if not isinstance(cards, list) and not isinstance(overlay_cards, list):
+        return frozenset(), frozenset(), ""
+    dbfs: set[int] = set()
+    cids: set[str] = set()
+    for bucket in (cards, overlay_cards):
+        if not isinstance(bucket, list):
+            continue
+        for row in bucket:
+            if not isinstance(row, dict):
+                continue
+            dbf_val = row.get("dbf")
+            if isinstance(dbf_val, int) and dbf_val > 0:
+                dbfs.add(dbf_val)
+            cid_val = str(row.get("id") or "").strip()
+            if cid_val:
+                cids.add(cid_val)
+    frozen_dbfs = frozenset(dbfs)
+    frozen_cids = frozenset(cids)
+    with _CATALOG_LOCK:
+        _FACTS_POOL_CACHE[key] = (mtime, frozen_dbfs, frozen_cids, target.name)
+    return frozen_dbfs, frozen_cids, target.name
+
+
+def compute_deck_signature(deck_code: str) -> str:
+    """Compute canonical order-independent signature for a Hearthstone deckstring (ignores cosmetic hero skins)."""
+    code = str(deck_code or "").strip()
+    if not code:
+        return ""
+    try:
+        dec = decode_deckstring(code)
+    except ValueError:
+        return ""
+    hero_cls = str(dec.get("hero_class") or "").upper()
+    main_pairs = sorted(
+        (int(c.get("dbf_id") or 0), int(c.get("count") or 1))
+        for c in (dec.get("cards") or [])
+        if int(c.get("dbf_id") or 0) > 0
+    )
+    sb_pairs = sorted(
+        (int(s.get("owner_dbf_id") or 0), int(s.get("dbf_id") or 0), int(s.get("count") or 1))
+        for s in (dec.get("sideboards") or [])
+        if int(s.get("dbf_id") or 0) > 0
+    )
+    payload = json.dumps({"h": hero_cls, "c": main_pairs, "s": sb_pairs}, separators=(",", ":"))
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def check_deck_pool_coverage(
+    deck_code: str,
+    *,
+    name: str = "",
+    pilot_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Decode a deckstring and check every card against FasterStone's facts card pool in milliseconds."""
+    dec = decode_deckstring(deck_code, name=name)
+    supported_dbfs, supported_cids, facts_name = load_fasterstone_card_pool(pilot_root=pilot_root)
+    facts_checked = bool(supported_dbfs or supported_cids)
+
+    missing_cards: list[dict[str, Any]] = []
+    missing_total = 0
+    supported_total = 0
+    total_cards = int(dec.get("total_cards") or 0)
+
+    if facts_checked:
+        for card in dec.get("cards") or []:
+            dbf_id = int(card.get("dbf_id") or 0)
+            cid = str(card.get("id") or "").strip()
+            cnt = max(1, int(card.get("count") or 1))
+            if (dbf_id and dbf_id in supported_dbfs) or (cid and cid in supported_cids):
+                supported_total += cnt
+            else:
+                missing_total += cnt
+                missing_cards.append({
+                    "id": cid,
+                    "dbf_id": dbf_id,
+                    "name": str(card.get("name") or cid or f"DBF_{dbf_id}"),
+                    "cost": int(card.get("cost") or 0),
+                    "count": cnt,
+                })
+        for sb in dec.get("sideboards") or []:
+            dbf_id = int(sb.get("dbf_id") or 0)
+            cid = str(sb.get("id") or "").strip()
+            cnt = max(1, int(sb.get("count") or 1))
+            if (dbf_id and dbf_id in supported_dbfs) or (cid and cid in supported_cids):
+                continue
+            missing_cards.append({
+                "id": cid,
+                "dbf_id": dbf_id,
+                "name": str(sb.get("name") or cid or f"DBF_{dbf_id}"),
+                "cost": int(sb.get("cost") or 0),
+                "count": cnt,
+                "sideboard": True,
+            })
+    else:
+        supported_total = total_cards
+
+    pool_ok = (len(missing_cards) == 0) and bool(dec.get("total_cards", 0) > 0) and not dec.get("unknown_dbfs")
+    return {
+        **dec,
+        "deck_signature": compute_deck_signature(dec["code"]),
+        "facts_checked": facts_checked,
+        "facts_name": facts_name,
+        "supported_cards": supported_total,
+        "missing_unique_count": len(missing_cards),
+        "missing_total_count": missing_total,
+        "missing_cards": missing_cards,
+        "pool_ok": pool_ok,
+    }
+
+
+def match_builtin_deck_by_code(
+    deck_code: str,
+    *,
+    pilot_root: str | Path | None = None,
+) -> Optional[dict[str, Any]]:
+    """Return the built-in deck dict if `deck_code` matches one of the 52 built-in decks by code or 30-card signature."""
+    norm = normalize_deckstring_hero(str(deck_code or "").strip())
+    sig = compute_deck_signature(norm)
+    if not norm and not sig:
+        return None
+    for item in list_builtin_decks(pilot_root=pilot_root):
+        if norm and str(item.get("code") or "") == norm:
+            return item
+        if sig and compute_deck_signature(str(item.get("code") or "")) == sig:
+            return item
+    return None
 
 
 def _load_card_catalog() -> tuple[dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -440,19 +602,31 @@ def validate_decks(
     decode_errors: list[str] = []
     for idx, entry in enumerate(parsed_entries, start=1):
         try:
-            dec = decode_deckstring(entry["code"], name=entry["name"])
+            dec = check_deck_pool_coverage(entry["code"], name=entry["name"], pilot_root=pilot_root)
             if not entry["name"] or entry["name"].startswith(("自定义主练卡组", "对手卡组")):
                 if not custom_name.strip():
                     suffix = f" #{idx}" if allow_multiple and len(parsed_entries) > 1 else ""
                     dec["name"] = f"{dec['hero_class_zh']}自定义{suffix}"
-            dec["ok"] = len(dec["unknown_dbfs"]) == 0 and dec["format_code"] in (1, 2)
+            missing_list = list(dec.get("missing_cards") or [])
+            missing_preview = "、".join(str(m.get("name") or m.get("id") or "") for m in missing_list[:5])
+            if len(missing_list) > 5:
+                missing_preview += f" 等 {len(missing_list)} 种"
+            dec["ok"] = (
+                len(dec["unknown_dbfs"]) == 0
+                and dec["format_code"] in (1, 2)
+                and len(missing_list) == 0
+            )
             dec["error"] = (
-                f"包含未识别的卡牌 DBF ID：{dec['unknown_dbfs']}"
-                if dec["unknown_dbfs"]
+                f"检测到 {len(missing_list)} 种（{dec['missing_total_count']} 张）卡牌不在 FasterStone 模拟卡池内：{missing_preview}"
+                if missing_list
                 else (
-                    f"暂不支持{dec['format_zh']}，请粘贴标准或狂野套牌码。"
-                    if dec["format_code"] not in (1, 2)
-                    else ""
+                    f"包含未识别的卡牌 DBF ID：{dec['unknown_dbfs']}"
+                    if dec["unknown_dbfs"]
+                    else (
+                        f"暂不支持{dec['format_zh']}，请粘贴标准或狂野套牌码。"
+                        if dec["format_code"] not in (1, 2)
+                        else ""
+                    )
                 )
             )
             dec["simulator_verified"] = False
@@ -663,8 +837,12 @@ __all__ = [
     "FORMAT_LABELS_ZH",
     "card_info_by_dbf",
     "card_info_by_id",
+    "check_deck_pool_coverage",
+    "compute_deck_signature",
     "decode_deckstring",
     "list_builtin_decks",
+    "load_fasterstone_card_pool",
+    "match_builtin_deck_by_code",
     "parse_pasted_decks",
     "preview_builtin_or_custom_deck",
     "validate_decks",
