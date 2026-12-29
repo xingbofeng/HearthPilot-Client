@@ -420,6 +420,7 @@ function ArenaDraftPanel({ data }: { data: Extract<OverlayData, { kind: 'arena' 
               const curveDelta = Number(card.curve_delta || 0);
               const synDelta = Number(card.synergy_delta || 0);
               const fitNotes = Array.isArray(card.fit_notes) ? card.fit_notes.filter(Boolean) : [];
+              const synPartners = Array.isArray(card.synergy_partners) ? card.synergy_partners : [];
               const pkgCards = Array.isArray(card.package_cards) ? card.package_cards : [];
               const sourceScores = Array.isArray(card.source_scores) ? card.source_scores : [];
               const pkgTitle = isLegendaryPhase && pkgCards.length > 0
@@ -509,6 +510,11 @@ function ArenaDraftPanel({ data }: { data: Extract<OverlayData, { kind: 'arena' 
                     {!isHeroPhase && !isLegendaryPhase && fitNotes.length > 0 && (
                       <div className="arena-plaque-subline">
                         {fitNotes.slice(0, 2).join(' · ')}
+                      </div>
+                    )}
+                    {!isHeroPhase && !isLegendaryPhase && synPartners.length > 0 && (
+                      <div className="arena-plaque-subline">
+                        联动：{synPartners.slice(0, 2).map((p) => `${p.name_zh}(${p.reason.replace(/[「」]/g, '')})`).join(' · ')}
                       </div>
                     )}
                   </div>

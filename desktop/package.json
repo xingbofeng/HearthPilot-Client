@@ -39,6 +39,7 @@
       "rpc-bridge.cjs",
       "render-guard.cjs",
       "match-overlay.cjs",
+      "tracker-overlay.cjs",
       "windows-bootstrap.cjs",
       "preload.cjs",
       "splash.html",

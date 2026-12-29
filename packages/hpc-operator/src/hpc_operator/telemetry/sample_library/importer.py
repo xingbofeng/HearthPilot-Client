@@ -13,9 +13,12 @@ Memory Safety Design:
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
+import os
 from pathlib import Path
 import re
+import stat as _stat
 import time
 from typing import Any, Optional
 
@@ -43,7 +46,73 @@ _RE_TARGET_ID = re.compile(r"\bTarget=\[.*?\bid=(\d+)\b|\bTarget=(\d+)\b")
 _RE_SEND_CHOSEN_ENTITY = re.compile(
     r"GameState\.SendChoices\(\)\s*-\s*m_chosenEntities\[\d+\]=\[.*?\bcardId=([^\s\]]*)"
 )
+_RE_LOG_WALL_TIME_BYTES = re.compile(rb"^[DWI]\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?")
 _MAX_IMPORT_LOG_BYTES = 1024 * 1024 * 1024  # 1 GiB safety ceiling
+
+
+def _parse_tod_bytes(raw_line: bytes) -> Optional[float]:
+    m = _RE_LOG_WALL_TIME_BYTES.match(raw_line)
+    if not m:
+        return None
+    hh = int(m.group(1))
+    mm = int(m.group(2))
+    ss = int(m.group(3))
+    frac_b = m.group(4)
+    frac = float(f"0.{frac_b.decode('ascii', errors='ignore')[:6]}") if frac_b else 0.0
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return None
+    return hh * 3600.0 + mm * 60.0 + ss + frac
+
+
+def _probe_game_slices_metadata(
+    log_path: Path,
+    ranges: list[tuple[int, int]],
+    file_mtime: float,
+) -> list[tuple[str, float, float, bool]]:
+    """Fast binary scan computing `(content_hash, start_ts, end_ts, has_wall_clock)` per slice."""
+    raw_probes: list[tuple[str, Optional[float], Optional[float]]] = []
+    with log_path.open("rb") as fh:
+        for start_off, end_off in ranges:
+            fh.seek(start_off)
+            remaining = max(0, end_off - start_off)
+            hasher = hashlib.sha1()
+            first_tod: Optional[float] = None
+            last_tod: Optional[float] = None
+            while remaining > 0:
+                raw_line = fh.readline(min(65536, remaining))
+                if not raw_line:
+                    break
+                remaining -= len(raw_line)
+                hasher.update(raw_line[:256])
+                tod = _parse_tod_bytes(raw_line)
+                if tod is not None:
+                    if first_tod is None:
+                        first_tod = tod
+                    last_tod = tod
+            raw_probes.append((hasher.hexdigest(), first_tod, last_tod))
+
+    total = len(raw_probes)
+    resolved_rev: list[tuple[str, float, float, bool]] = []
+    anchor_ts = float(file_mtime)
+    for rev_idx, (chash, first_tod, last_tod) in enumerate(reversed(raw_probes)):
+        idx = total - 1 - rev_idx
+        if first_tod is not None and last_tod is not None:
+            dt_anchor = datetime.fromtimestamp(anchor_ts)
+            midnight_ts = datetime(dt_anchor.year, dt_anchor.month, dt_anchor.day).timestamp()
+            end_ts = midnight_ts + last_tod
+            while end_ts > anchor_ts + 120.0:
+                end_ts -= 86400.0
+            dur = (last_tod - first_tod) if last_tod >= first_tod else (last_tod + 86400.0 - first_tod)
+            dur = max(1.0, min(7200.0, dur))
+            start_ts = end_ts - dur
+            anchor_ts = start_ts
+            resolved_rev.append((chash, start_ts, end_ts, True))
+        else:
+            fallback_start = file_mtime - max(0, (total - 1 - idx) * 420)
+            anchor_ts = fallback_start
+            resolved_rev.append((chash, fallback_start, fallback_start, False))
+    resolved_rev.reverse()
+    return resolved_rev
 
 
 def _safe_zh(cid: str) -> str:
@@ -96,6 +165,467 @@ def find_create_game_offsets(log_path: Path, *, max_games: int = 20) -> list[tup
 
     cap = max(1, min(100, int(max_games or 20)))
     return ranges[-cap:]
+
+
+def _resolve_active_power_log_path(log_path: str | Path | None = None) -> tuple[Optional[Path], bool]:
+    """Resolve explicit or live active `Power.log` path; returns `(resolved_path, is_explicit)`."""
+    if log_path is not None and str(log_path).strip():
+        cand = Path(str(log_path)).expanduser()
+        if cand.is_dir():
+            return find_latest_power_log(cand), True
+        if cand.is_file():
+            return cand.resolve(), True
+        return None, True
+
+    # Keep unit tests strictly isolated from host `/Applications/Hearthstone/Logs` unless explicit path given
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None, False
+
+    try:
+        from hpc_operator.perception import config as cfg_mod
+
+        raw_root = str(getattr(cfg_mod, "HEARTHSTONE_LOG_ROOT", "") or "").strip()
+        if not raw_root:
+            raw_root = str((cfg_mod.load_config() or {}).get("log_root") or "").strip()
+        if raw_root:
+            return find_latest_power_log(raw_root), False
+    except Exception:
+        pass
+    return None, False
+
+
+def find_last_create_game_offset(
+    log_path: Path,
+    *,
+    max_scan_bytes: int = 16 * 1024 * 1024,
+) -> Optional[tuple[int, int, str]]:
+    """Scan backward from EOF in 256 KB chunks to locate the latest `CREATE_GAME` in O(1) I/O."""
+    try:
+        st_info = log_path.stat()
+        if not _stat.S_ISREG(st_info.st_mode) or st_info.st_size <= 0:
+            return None
+        size = st_info.st_size
+    except OSError:
+        return None
+
+    marker = CREATE_GAME_MARKER
+    chunk_size = 262_144
+    overlap = len(marker) + 256
+    min_pos = max(0, size - max(chunk_size, int(max_scan_bytes)))
+
+    with log_path.open("rb") as fh:
+        cursor_end = size
+        while cursor_end > min_pos:
+            read_start = max(min_pos, cursor_end - chunk_size)
+            read_len = min(size - read_start, (cursor_end - read_start) + overlap)
+            fh.seek(read_start)
+            buf = fh.read(read_len)
+            if not buf:
+                break
+            idx = buf.rfind(marker)
+            if idx >= 0 and (read_start + idx) < size:
+                line_start_in_buf = buf.rfind(b"\n", 0, idx)
+                if line_start_in_buf >= 0:
+                    abs_start = read_start + line_start_in_buf + 1
+                elif read_start > 0:
+                    # Step back slightly to align cleanly to line boundary
+                    back_pos = max(0, read_start + idx - 256)
+                    fh.seek(back_pos)
+                    pre = fh.read((read_start + idx) - back_pos)
+                    nl = pre.rfind(b"\n")
+                    abs_start = (back_pos + nl + 1) if nl >= 0 else back_pos
+                else:
+                    abs_start = 0
+                fh.seek(abs_start)
+                header_line = fh.readline(256).rstrip(b"\r\n")
+                sig = hashlib.sha1(
+                    f"{log_path.name}:{abs_start}:".encode("utf-8") + header_line
+                ).hexdigest()[:20]
+                return abs_start, size, sig
+            if read_start <= min_pos:
+                break
+            cursor_end = read_start
+    return None
+
+
+def probe_ongoing_game_sig(log_path: str | Path | None = None) -> str:
+    """Fast `<1ms` probe returning deterministic `game_sig` of the latest active `CREATE_GAME`."""
+    resolved, is_explicit = _resolve_active_power_log_path(log_path)
+    if resolved is None or not resolved.is_file():
+        return ""
+    try:
+        if not is_explicit and (time.time() - resolved.stat().st_mtime) > 3600.0:
+            return ""
+        found = find_last_create_game_offset(resolved)
+        return found[2] if found is not None else ""
+    except Exception:
+        return ""
+
+
+def parse_power_log_game_slice(
+    resolved_path: Path,
+    start_off: int,
+    end_off: int,
+    *,
+    max_turn: int = 9999,
+    max_steps: int = MAX_STEPS_PER_MATCH,
+    step_channel: str = "offline_import",
+    plan_hint_default: str = "",
+    base_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """Parse a single `(start_off, end_off)` `CREATE_GAME` slice into bounded step dicts & metadata."""
+    state = LogState()
+    hasher = hashlib.sha1()
+    pending_send_choice: Optional[dict[str, Any]] = None
+    last_end_turn_logged = -1
+    block_depth = 0
+
+    steps_out: list[dict[str, Any]] = []
+    own_seen: set[str] = set()
+    opp_seen: set[str] = set()
+    played_cards: set[str] = set()
+    observed_names: set[str] = set()
+    my_class = "UNKNOWN"
+    my_class_zh = "未知"
+    opp_class = "UNKNOWN"
+    opp_class_zh = "未知"
+    going_first: Optional[bool] = None
+    max_seen_turn = 0
+    ts0 = base_ts if base_ts is not None else time.time()
+
+    def _emit_step(
+        *,
+        phase: str,
+        action_type: str,
+        action_text: str,
+        played_cid: str = "",
+        precomputed: Optional[tuple[Any, dict[str, Any], set[str], set[str], int]] = None,
+    ) -> None:
+        nonlocal my_class, my_class_zh, opp_class, opp_class_zh, going_first, max_seen_turn
+        if len(steps_out) >= max_steps:
+            return
+        if precomputed is not None:
+            _, board_snap, own_c, opp_c, turn_no = precomputed
+        else:
+            if not state.available or not state.my_entity_id:
+                return
+            try:
+                snap_state = StrategyState(state)
+                snap_state.log_revision = state.revision
+                snap_state.game_generation = state.game_generation
+                board_snap, own_c, opp_c = build_snapshot_from_state(snap_state)
+            except Exception:
+                return
+            turn_no = max(0, int(state.game_num_turns_in_play or 0))
+        if turn_no > max_turn:
+            return
+        if turn_no > max_seen_turn:
+            max_seen_turn = turn_no
+
+        me_s = board_snap.get("me") or {}
+        opp_s = board_snap.get("opponent") or {}
+        if me_s.get("hero_class") and me_s.get("hero_class") != "UNKNOWN":
+            my_class = str(me_s["hero_class"])
+            my_class_zh = str(me_s.get("hero_class_zh") or "未知")
+        if opp_s.get("hero_class") and opp_s.get("hero_class") != "UNKNOWN":
+            opp_class = str(opp_s["hero_class"])
+            opp_class_zh = str(opp_s.get("hero_class_zh") or "未知")
+
+        if going_first is None and me_s.get("hand"):
+            has_coin = any(
+                c.get("is_coin") or c.get("card_id") in ("GAME_005", "COIN")
+                for c in (me_s.get("hand") or ())
+            )
+            if phase == "MULLIGAN":
+                going_first = not has_coin and len(me_s.get("hand") or ()) <= 3
+            elif turn_no in (1, 2):
+                going_first = not has_coin
+
+        for cid in own_c:
+            if len(own_seen) < MAX_TRACKED_CARDS_PER_SIDE:
+                own_seen.add(cid)
+        for cid in opp_c:
+            if len(opp_seen) < MAX_TRACKED_CARDS_PER_SIDE:
+                opp_seen.add(cid)
+        if played_cid and len(played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+            played_cards.add(played_cid)
+            if len(own_seen) < MAX_TRACKED_CARDS_PER_SIDE:
+                own_seen.add(played_cid)
+
+        step_idx = len(steps_out) + 1
+        steps_out.append({
+            "step_index": step_idx,
+            "ts": round(ts0 + step_idx * 2.0, 3),
+            "turn": turn_no,
+            "phase": phase,
+            "channel": step_channel,
+            "action_type": action_type,
+            "action_text": action_text[:260],
+            "raw_instruction": action_text[:260],
+            "plan_line": plan_hint_default[:300],
+            "winrate": None,
+            "winrate_delta": None,
+            "lethal": False,
+            "latency_ms": None,
+            "candidates": [],
+            "board": board_snap,
+        })
+
+    def _flush_pending_choice() -> None:
+        nonlocal pending_send_choice
+        if pending_send_choice is None:
+            return
+        psc = pending_send_choice
+        pending_send_choice = None
+        cards = psc.get("cards") or []
+        if psc["phase"] == "MULLIGAN":
+            kept_txt = "、".join(cards) if cards else "全部替换"
+            _emit_step(
+                phase="MULLIGAN",
+                action_type="MULLIGAN",
+                action_text=f"起手留牌确认：保留 [{kept_txt}]",
+                precomputed=psc["precomputed"],
+            )
+        else:
+            pick_txt = "、".join(cards) if cards else "提交选择"
+            _emit_step(
+                phase="CHOICE",
+                action_type="CHOOSE",
+                action_text=f"选择面板：选定 [{pick_txt}]",
+                precomputed=psc["precomputed"],
+            )
+
+    header_line = b""
+    with resolved_path.open("rb") as fh:
+        fh.seek(start_off)
+        remaining = max(0, end_off - start_off)
+        first_line = True
+        while remaining > 0:
+            raw_line = fh.readline(min(65536, remaining))
+            if not raw_line:
+                break
+            if first_line:
+                header_line = raw_line[:256].rstrip(b"\r\n")
+                first_line = False
+            remaining -= len(raw_line)
+            hasher.update(raw_line[:256])
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+
+            if pending_send_choice is not None:
+                m_send_ent = _RE_SEND_CHOSEN_ENTITY.search(line)
+                if m_send_ent:
+                    cid = m_send_ent.group(1).strip()
+                    if cid:
+                        pending_send_choice["cards"].append(_safe_zh(cid))
+                    continue
+                _flush_pending_choice()
+
+            rec = log_op.parse_line(line)
+            if rec is None:
+                continue
+
+            if "GameState.DebugPrintPower()" in line:
+                if rec.line_type == LOG_LINE_BLOCK_START:
+                    if (
+                        block_depth == 0
+                        and state.available
+                        and state.my_player_id != "0"
+                        and str(rec.info_dict.get("player") or "") == str(state.my_player_id)
+                    ):
+                        btype = str(rec.info_dict.get("block_type") or "")
+                        src_eid = str(rec.info_dict.get("entity_id") or "")
+                        m_tgt = _RE_TARGET_ID.search(line)
+                        tgt_eid = (m_tgt.group(1) or m_tgt.group(2)) if m_tgt else ""
+                        src_cid, src_lbl = _entity_label(state, src_eid)
+                        _, tgt_lbl = _entity_label(state, tgt_eid)
+                        tgt_suffix = f" → {tgt_lbl}" if tgt_lbl else ""
+                        if btype == "PLAY":
+                            _emit_step(
+                                phase="MAIN_ACTION",
+                                action_type="PLAY_CARD",
+                                action_text=f"打出「{src_lbl}」{tgt_suffix}",
+                                played_cid=src_cid,
+                            )
+                        elif btype == "ATTACK":
+                            _emit_step(
+                                phase="MAIN_ACTION",
+                                action_type="ATTACK",
+                                action_text=f"「{src_lbl}」攻击{tgt_suffix}",
+                            )
+                        elif btype == "POWER" and state.is_my_turn:
+                            ent_obj = state.entity_dict.get(src_eid)
+                            if ent_obj is not None and ent_obj.query_tag("CARDTYPE") == "HERO_POWER":
+                                _emit_step(
+                                    phase="MAIN_ACTION",
+                                    action_type="HERO_POWER",
+                                    action_text=f"使用英雄技能「{src_lbl}」{tgt_suffix}",
+                                )
+                            elif ent_obj is not None and ent_obj.query_tag("CARDTYPE") == "LOCATION":
+                                _emit_step(
+                                    phase="MAIN_ACTION",
+                                    action_type="USE_LOCATION",
+                                    action_text=f"激活地标「{src_lbl}」{tgt_suffix}",
+                                )
+                    block_depth += 1
+                elif rec.line_type == LOG_LINE_BLOCK_START_TRIGGER:
+                    block_depth += 1
+                elif "BLOCK_END" in line and block_depth > 0:
+                    block_depth -= 1
+
+            if (
+                "GameState.SendChoices()" in line
+                and "ChoiceType=" in line
+                and state.available
+                and state.my_entity_id
+            ):
+                c_phase = (
+                    "MULLIGAN"
+                    if "ChoiceType=MULLIGAN" in line
+                    else ("CHOICE" if state.general_choice_id is not None else "")
+                )
+                if c_phase:
+                    try:
+                        pre_snap = StrategyState(state)
+                        pre_snap.log_revision = state.revision
+                        pre_snap.game_generation = state.game_generation
+                        pre_b, pre_own, pre_opp = build_snapshot_from_state(pre_snap)
+                        pending_send_choice = {
+                            "phase": c_phase,
+                            "cards": [],
+                            "precomputed": (
+                                None,
+                                pre_b,
+                                pre_own,
+                                pre_opp,
+                                max(0, int(state.game_num_turns_in_play or 0)),
+                            ),
+                        }
+                    except Exception:
+                        pending_send_choice = None
+
+            if (
+                rec.line_type == "TagChange"
+                and rec.info_dict.get("entity") == "GameEntity"
+                and rec.info_dict.get("tag") == "STEP"
+                and rec.info_dict.get("value") == "MAIN_END"
+                and state.available
+                and state.my_entity_id
+                and state.is_my_turn
+            ):
+                cur_t = int(state.game_num_turns_in_play or 0)
+                if cur_t > 0 and cur_t != last_end_turn_logged:
+                    last_end_turn_logged = cur_t
+                    _emit_step(
+                        phase="MAIN_ACTION",
+                        action_type="END_TURN",
+                        action_text="结束回合",
+                    )
+
+            update_state(state, rec)
+        _flush_pending_choice()
+
+    for p_name in state.player_names.values():
+        if p_name and len(observed_names) < 8:
+            observed_names.add(str(p_name).strip()[:80])
+    for extra_n in (state.my_name, state.oppo_name):
+        if extra_n and len(observed_names) < 8:
+            observed_names.add(str(extra_n).strip()[:80])
+
+    for ent in state.entity_dict.values():
+        if not isinstance(ent, CardEntity):
+            continue
+        cid = str(getattr(ent, "card_id", "") or "").strip()
+        if not cid or cid in ("GAME_005", "COIN") or ent.cardtype in ("HERO", "HERO_POWER", "ENCHANTMENT"):
+            continue
+        if state.is_my_entity(ent):
+            if len(own_seen) < MAX_TRACKED_CARDS_PER_SIDE:
+                own_seen.add(cid)
+        elif ent.query_tag("CONTROLLER") == state.oppo_player_id:
+            if len(opp_seen) < MAX_TRACKED_CARDS_PER_SIDE:
+                opp_seen.add(cid)
+
+    is_end = bool(state.is_end)
+    cur_turn = max(max_seen_turn, int(state.game_num_turns_in_play or 0))
+    result_str = "INCOMPLETE"
+    if state.available and state.my_entity_id in state.entity_dict:
+        play_st = str(state.my_entity.query_tag("PLAYSTATE") or "").upper()
+        if play_st == "WON":
+            result_str = "WON"
+        elif play_st == "CONCEDED":
+            result_str = "CONCEDED"
+        elif play_st in ("LOST", "TIED"):
+            result_str = "LOST"
+        elif is_end:
+            result_str = "LOST"
+
+    game_sig = hashlib.sha1(
+        f"{resolved_path.name}:{start_off}:".encode("utf-8") + header_line
+    ).hexdigest()[:20]
+    content_hash = hasher.hexdigest()
+    del state
+
+    return {
+        "game_sig": game_sig,
+        "content_hash": content_hash,
+        "is_end": is_end,
+        "result": result_str,
+        "cur_turn": cur_turn,
+        "my_class": my_class,
+        "my_class_zh": my_class_zh,
+        "opp_class": opp_class,
+        "opp_class_zh": opp_class_zh,
+        "going_first": going_first,
+        "steps": steps_out,
+        "own_seen_cards": own_seen,
+        "opp_seen_cards": opp_seen,
+        "played_cards": played_cards,
+        "observed_names": observed_names,
+    }
+
+
+def extract_ongoing_game_backfill(
+    log_path: str | Path | None = None,
+    *,
+    max_turn: int = 999,
+    expected_my_class: str = "",
+    expected_opp_class: str = "",
+    max_steps: int = MAX_STEPS_PER_MATCH,
+) -> Optional[dict[str, Any]]:
+    """Extract prior steps of the currently ongoing match from `Power.log` for mid-game live join."""
+    resolved, is_explicit = _resolve_active_power_log_path(log_path)
+    if resolved is None or not resolved.is_file():
+        return None
+    try:
+        if not is_explicit and (time.time() - resolved.stat().st_mtime) > 3600.0:
+            return None
+        found = find_last_create_game_offset(resolved)
+        if found is None:
+            return None
+        start_off, end_off, _ = found
+        parsed = parse_power_log_game_slice(
+            resolved,
+            start_off,
+            end_off,
+            max_turn=max_turn,
+            max_steps=max_steps,
+            step_channel="offline_import",
+            plan_hint_default="策略接管前动作（已从本局 Power.log 自动补全）",
+        )
+        # Reject stale finished games unless explicitly parsing an exact ongoing match
+        if parsed["is_end"]:
+            return None
+        log_turn = int(parsed["cur_turn"] or 0)
+        if max_turn >= 1 and (log_turn > max_turn + 1 or (max_turn >= 4 and log_turn < max_turn - 3)):
+            return None
+        exp_my = str(expected_my_class or "").upper()
+        exp_opp = str(expected_opp_class or "").upper()
+        if exp_my and exp_my != "UNKNOWN" and parsed["my_class"] != "UNKNOWN" and parsed["my_class"] != exp_my:
+            return None
+        if exp_opp and exp_opp != "UNKNOWN" and parsed["opp_class"] != "UNKNOWN" and parsed["opp_class"] != exp_opp:
+            return None
+        return parsed
+    except Exception:
+        return None
 
 
 def _resolve_decks_log_info(power_log_path: Path) -> tuple[str, str]:
@@ -195,16 +725,24 @@ def import_power_log_file(
             eval_bridge = None
 
     imported_ids: list[str] = []
+    matched_ids: list[str] = []
     dedup_count = 0
     skipped_empty = 0
 
     try:
         file_mtime = resolved_path.stat().st_mtime
-        total_ranges = len(ranges)
+        slice_metas = _probe_game_slices_metadata(resolved_path, ranges, file_mtime)
 
         for idx, (start_off, end_off) in enumerate(ranges):
-            base_ts = file_mtime - max(0, (total_ranges - 1 - idx) * 420)
-            mid = _make_match_id(base_ts)
+            content_hash, base_ts, slice_end_ts, has_wall_clock = slice_metas[idx]
+            if not evaluate_strategy:
+                existing_mid = lib.find_match_id_by_content_hash(content_hash)
+                if existing_mid:
+                    dedup_count += 1
+                    matched_ids.append(existing_mid)
+                    continue
+
+            mid = _make_match_id(slice_end_ts if has_wall_clock else base_ts)
             buf = ActiveMatchBuffer(
                 match_id=mid,
                 session_key=f"import:{mid}",
@@ -223,10 +761,12 @@ def import_power_log_file(
             )
 
             state = LogState()
-            hasher = hashlib.sha1()
             pending_send_choice: Optional[dict[str, Any]] = None
             last_end_turn_logged = -1
             block_depth = 0
+            staging_fh = None
+            first_slice_tod: Optional[float] = None
+            current_line_ts: float = base_ts
 
             def _write_offline_step(
                 *,
@@ -236,6 +776,7 @@ def import_power_log_file(
                 played_cid: str = "",
                 precomputed: Optional[tuple[Any, dict[str, Any], set[str], set[str], int]] = None,
             ) -> None:
+                nonlocal staging_fh
                 if buf.steps_count >= lib.max_steps_per_match:
                     return
                 if precomputed is not None:
@@ -336,9 +877,14 @@ def import_power_log_file(
                             buf.max_drop_step = step_idx
                     buf.prev_winrate = wr_pct
 
+                step_ts = (
+                    max(buf.updated_at, current_line_ts)
+                    if has_wall_clock
+                    else (base_ts + step_idx * 3.0)
+                )
                 step_obj = {
                     "step_index": step_idx,
-                    "ts": round(base_ts + step_idx * 3.0, 3),
+                    "ts": round(step_ts, 3),
                     "turn": turn_no,
                     "phase": phase,
                     "channel": "offline_import",
@@ -354,11 +900,12 @@ def import_power_log_file(
                     "board": board_snap,
                 }
                 encoded = lib._serialize_step_bounded(step_obj)
-                lib.staging_dir.mkdir(parents=True, exist_ok=True)
-                with buf.staging_path.open("ab") as sfh:
-                    sfh.write(encoded + b"\n")
+                if staging_fh is None:
+                    lib.staging_dir.mkdir(parents=True, exist_ok=True)
+                    staging_fh = buf.staging_path.open("wb")
+                staging_fh.write(encoded + b"\n")
                 buf.steps_count = step_idx
-                buf.updated_at = base_ts + step_idx * 3.0
+                buf.updated_at = step_ts
 
             def _flush_pending_send_choice() -> None:
                 nonlocal pending_send_choice
@@ -393,7 +940,17 @@ def import_power_log_file(
                         if not raw_line:
                             break
                         remaining -= len(raw_line)
-                        hasher.update(raw_line[:256])
+                        if has_wall_clock:
+                            ltod = _parse_tod_bytes(raw_line)
+                            if ltod is not None:
+                                if first_slice_tod is None:
+                                    first_slice_tod = ltod
+                                delta_s = (
+                                    (ltod - first_slice_tod)
+                                    if ltod >= first_slice_tod
+                                    else (ltod + 86400.0 - first_slice_tod)
+                                )
+                                current_line_ts = min(slice_end_ts, base_ts + max(0.0, delta_s))
                         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
 
                         # Accumulate local player's chosen cards right after `GameState.SendChoices()`
@@ -513,10 +1070,18 @@ def import_power_log_file(
                         update_state(state, rec)
                     _flush_pending_send_choice()
 
+                if staging_fh is not None:
+                    staging_fh.flush()
+                    staging_fh.close()
+                    staging_fh = None
+
                 if buf.steps_count <= 0:
                     skipped_empty += 1
                     buf.staging_path.unlink(missing_ok=True)
                     continue
+
+                if has_wall_clock and slice_end_ts > buf.updated_at:
+                    buf.updated_at = slice_end_ts
 
                 # Harvest all revealed cards & observed player names before freeing `state`
                 for p_name in state.player_names.values():
@@ -551,16 +1116,22 @@ def import_power_log_file(
                     elif state.is_end:
                         result_str = "LOST"
 
-                content_hash = hasher.hexdigest()
                 # Explicitly release `state` before archiving (lock-safe public entry point)
                 del state
                 archived = lib.archive_external_buffer(buf, result=result_str, content_hash=content_hash)
                 if archived is not None:
+                    arch_mid = str(archived["match_id"])
+                    matched_ids.append(arch_mid)
                     if archived.get("deduplicated"):
                         dedup_count += 1
                     else:
-                        imported_ids.append(str(archived["match_id"]))
+                        imported_ids.append(arch_mid)
             finally:
+                if staging_fh is not None:
+                    try:
+                        staging_fh.close()
+                    except OSError:
+                        pass
                 buf.staging_path.unlink(missing_ok=True)
                 buf.meta_staging_path.unlink(missing_ok=True)
     finally:
@@ -574,6 +1145,7 @@ def import_power_log_file(
         "deduplicated_count": dedup_count,
         "skipped_empty_count": skipped_empty,
         "imported_match_ids": imported_ids,
+        "matched_match_ids": matched_ids,
         "stats": lib.storage_stats(),
         "message": (
             f"已从 {resolved_path.name} 导入 {len(imported_ids)} 局样本"

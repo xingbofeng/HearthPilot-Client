@@ -55,6 +55,12 @@ def api_advisor(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     body = body or {}
     with state.CTRL.lock:
         if body.get("enabled") is False:
+            try:
+                from . import agent as agent_mod
+
+                agent_mod.stop_managed_mcp_agent()
+            except Exception:
+                pass
             if state.CTRL.advisor is not None:
                 state.CTRL.advisor.stop()
                 state.CTRL.advisor = None
@@ -83,8 +89,10 @@ def api_advisor(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         strategy = str(body.get("strategy") or cfg_mod.strategy_setting() or "")
         is_sdk = sdk_host.is_sdk_strategy_key(strategy)
         if not strategy.startswith("hearthpilot:") and not is_sdk:
-            return {"ok": False, "error": "请选择 HearthPilot 训练套牌或已挂载的 SDK/规则策略。"}
+            return {"ok": False, "error": "请选择 HearthPilot 训练套牌或已挂载的 MCP / SDK 策略。"}
         try:
+            if strategy == sdk_host.LIVE_AGENT_STRATEGY_KEY or strategy.startswith("agent:"):
+                sdk_host.set_live_agent_enabled(True)
             cfg_mod.save_strategy_setting(strategy)
         except KeyError:
             return {"ok": False, "error": "未知的策略或训练卡组。"}
@@ -101,6 +109,12 @@ def api_advisor(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
                 state.log("INFO", text)
 
         if is_sdk:
+            try:
+                from hpc_operator.runtime.agent_broker import get_agent_turn_broker
+
+                get_agent_turn_broker().reset()
+            except Exception:
+                pass
             advisor = sdk_host.SdkReadOnlyAdvisor(Path(root), strategy, emit)
         else:
             advisor = ReadOnlyAdvisor(Path(root), strategy, emit)
@@ -108,6 +122,10 @@ def api_advisor(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         state.CTRL.last_error = None
         try:
             threading.Thread(target=_advisor_worker, args=(advisor,), name="hs-advisor", daemon=True).start()
+            if is_sdk:
+                from . import agent as agent_mod
+
+                agent_mod.start_managed_mcp_agent()
         except Exception:
             state.CTRL.advisor = None
             raise
@@ -150,7 +168,7 @@ def _start_reserved_automation(reset_stats: bool) -> tuple[bool, str]:
         )
         if error:
             return False, error
-    elif sys.platform == "win32":
+    elif sys.platform == "win32" and str(cfg_mod.strategy_setting() or "").startswith("hearthpilot:"):
         from hpc_sim_pilot.planner import probe_hearthpilot_environment
 
         if not probe_hearthpilot_environment().get("ready"):
@@ -163,6 +181,13 @@ def _start_reserved_automation(reset_stats: bool) -> tuple[bool, str]:
             pf_ok, pf_err, _resolved_sk = training_api.apply_live_deck_preflight_before_start(cur_sk)
             if not pf_ok:
                 return False, pf_err
+        else:
+            try:
+                from hpc_operator.runtime.agent_broker import get_agent_turn_broker
+
+                get_agent_turn_broker().reset()
+            except Exception:
+                pass
     resident.note_automation_started()
     try:
         settings.stop_calibration()
@@ -214,6 +239,12 @@ def _start_reserved_automation(reset_stats: bool) -> tuple[bool, str]:
     state.CTRL.run_id += 1
     state.CTRL.automation_thread = t
     t.start()
+    try:
+        from . import agent as agent_mod
+
+        agent_mod.start_managed_mcp_agent()
+    except Exception:
+        pass
     return True, "AI 实测已启动"
 
 
@@ -242,6 +273,12 @@ def _automation_worker(fsm) -> None:
         with state.CTRL.lock:
             state.CTRL.last_error = "AI 实测运行异常：请查看页面「实时日志」中的 ERROR 详情。"
     finally:
+        try:
+            from . import agent as agent_mod
+
+            agent_mod.stop_managed_mcp_agent()
+        except Exception:
+            pass
         box_reason = getattr(fsm, "box_stop_reason", "")
         box_recover_scheduled = False
         if box_reason:
@@ -342,6 +379,10 @@ def api_start(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         req_strat = str(body.get("strategy") or "").strip()
         if req_strat:
             try:
+                from hpc_operator.runtime import sdk_host
+
+                if req_strat == sdk_host.LIVE_AGENT_STRATEGY_KEY or req_strat.startswith("agent:"):
+                    sdk_host.set_live_agent_enabled(True)
                 cfg_mod.save_strategy_setting(req_strat)
             except KeyError:
                 return {"ok": False, "error": f"未知的推荐来源或训练套牌：{req_strat}"}
@@ -473,6 +514,18 @@ def api_stop(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     # 使用 sys.modules.get 避免在后台线程导入 torch / paddleocr 持有 Python 全局
     # import lock 时阻塞「立即停止」指令（实测曾卡死 7s+ 导致前端超时强制重启后端）。
     try:
+        _ab = sys.modules.get("hpc_operator.runtime.agent_broker")
+        if _ab is not None and getattr(_ab, "_GLOBAL_BROKER", None) is not None:
+            _ab._GLOBAL_BROKER.notify_abort()
+    except Exception:
+        pass
+    try:
+        _ag = sys.modules.get("engine.agent") or sys.modules.get("desktop.engine.agent")
+        if _ag is not None:
+            _ag.stop_managed_mcp_agent()
+    except Exception:
+        pass
+    try:
         _cd = sys.modules.get("hpc_operator.actuator.click_driver")
         if _cd is not None:
             _cd.request_cancel()
@@ -494,6 +547,18 @@ def api_stop(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
 
 def api_cancel(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     _be = sys.modules.get("hpc_operator.actuator.battle_entry")
+    try:
+        _ab = sys.modules.get("hpc_operator.runtime.agent_broker")
+        if _ab is not None and getattr(_ab, "_GLOBAL_BROKER", None) is not None:
+            _ab._GLOBAL_BROKER.notify_abort()
+    except Exception:
+        pass
+    try:
+        _ag = sys.modules.get("engine.agent") or sys.modules.get("desktop.engine.agent")
+        if _ag is not None:
+            _ag.stop_managed_mcp_agent()
+    except Exception:
+        pass
 
     cancelled: list[str] = []
     notes: list[str] = []

@@ -9,10 +9,20 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from hpc_operator.paths import resolve_project_root, resolve_runtime_dir
+from hpc_operator.runtime.agent_broker import (
+    KNOWN_MCP_CLIENTS,
+    InteractiveAgentStrategyProvider,
+    get_agent_turn_broker,
+)
 from hpc_operator.runtime.bridge import ProtocolEngineBridge
-from hpc_operator.runtime.runners import MountedPluginRecord, PluginRegistryManager
+from hpc_operator.runtime.runners import (
+    MountedPluginRecord,
+    PluginRegistryManager,
+    SubprocessStrategyRunner,
+)
 
-SDK_STRATEGY_PREFIXES = ("rule:", "ext:", "http:")
+SDK_STRATEGY_PREFIXES = ("rule:", "ext:", "http:", "agent:")
+LIVE_AGENT_STRATEGY_KEY = "agent:interactive"
 
 _REGISTRY_LOCK = threading.RLock()
 _REGISTRY_SINGLETON: Optional[PluginRegistryManager] = None
@@ -58,6 +68,43 @@ def _create_builtin_rule(key: str):
     return create_builtin_strategy(key)
 
 
+def is_live_agent_enabled() -> bool:
+    return get_agent_turn_broker().is_enabled()
+
+
+def set_live_agent_enabled(enabled: bool) -> bool:
+    from hpc_operator.perception import config as cfg_mod
+
+    flag = bool(enabled)
+    cfg_mod.update_ui_config_keys({"live_agent_enabled": flag})
+    broker = get_agent_turn_broker()
+    # Clear explicit override so broker reflects persisted config (unless test explicitly overrode)
+    broker._explicit_enabled = None
+    if not flag:
+        broker.reset()
+    return broker.is_enabled()
+
+
+def get_active_mcp_client() -> str:
+    return get_agent_turn_broker().get_selected_client()
+
+
+def get_active_mcp_client_label() -> str:
+    cid = get_active_mcp_client()
+    return KNOWN_MCP_CLIENTS.get(cid, "")
+
+
+def set_active_mcp_client(client_id: str) -> str:
+    from hpc_operator.perception import config as cfg_mod
+
+    cid = str(client_id or "").strip().lower()
+    if cid and cid not in KNOWN_MCP_CLIENTS:
+        cid = ""
+    cfg_mod.update_ui_config_keys({"active_mcp_client": cid})
+    get_agent_turn_broker().set_selected_client(cid)
+    return cid
+
+
 def sdk_strategy_choices() -> dict[str, str]:
     choices: dict[str, str] = {}
     for key, label in _builtin_rule_labels().items():
@@ -73,6 +120,12 @@ def sdk_strategy_choices() -> dict[str, str]:
                 choices[rec.key] = f"外部策略 · {rec.name}{ver}"
     except Exception:
         pass
+    active_lbl = get_active_mcp_client_label()
+    choices[LIVE_AGENT_STRATEGY_KEY] = (
+        f"Coding Agent · {active_lbl} 实时接管"
+        if active_lbl
+        else "Coding Agent · 本地 MCP 实时接管"
+    )
     return choices
 
 
@@ -95,6 +148,13 @@ def sdk_strategy_metadata() -> dict[str, dict[str, Any]]:
             }
     except Exception:
         pass
+    active_lbl = get_active_mcp_client_label()
+    meta[LIVE_AGENT_STRATEGY_KEY] = {
+        "deck_code": "",
+        "deck_name": "",
+        "source_type": "live_agent",
+        "clean_name": f"MCP · {active_lbl}" if active_lbl else "本地 MCP 步进操控",
+    }
     return meta
 
 
@@ -107,15 +167,15 @@ def build_sdk_decision_engine(
     report: Callable[[str], None] = print,
 ) -> ProtocolEngineBridge:
     key = str(strategy_key or "").strip()
-    try:
-        fallback_provider = _create_builtin_rule("rule:tempo")
-    except Exception:
-        fallback_provider = None
-
     deck_name = ""
     deck_code = ""
 
-    if key.startswith("rule:"):
+    if key == LIVE_AGENT_STRATEGY_KEY or key.startswith("agent:"):
+        mode_tag = "readonly" if source_mode == "readonly" else "actuate"
+        provider = InteractiveAgentStrategyProvider(mode=mode_tag)
+        active_lbl = get_active_mcp_client_label()
+        deck_name = f"MCP · {active_lbl}" if active_lbl else "MCP 步进 Agent"
+    elif key.startswith("rule:"):
         provider = _create_builtin_rule(key)
         deck_name = _builtin_rule_labels().get(key, key)
     elif key.startswith(("ext:", "http:")):
@@ -125,7 +185,8 @@ def build_sdk_decision_engine(
             raise KeyError(f"未找到外部策略插件: {key}")
         deck_name = rec.deck_name or rec.name
         deck_code = rec.deck_code or ""
-        provider = reg.create_provider(key, fallback_provider=fallback_provider)
+        # Protocol v1.1 invariant: ZERO silent fallback_provider!
+        provider = reg.create_provider(key, fallback_provider=None)
     else:
         raise KeyError(f"不支持的 SDK 策略标识: {key}")
 
@@ -152,6 +213,58 @@ def import_zip_bytes(filename: str, raw_bytes: bytes) -> MountedPluginRecord:
         tmp_zip = Path(tmp_dir) / base_name
         tmp_zip.write_bytes(raw_bytes)
         return get_plugin_registry().import_zip_package(tmp_zip)
+
+
+def resolve_eval_strategy_provider(spec: str):
+    """Resolve `spec` (local dir / `ext:*` / `http:*` / `rule:*` / `hearthpilot:*` / `.pt` / `.pt2`) to `(StrategyProvider, canonical_id)`."""
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("缺少策略标识（支持本地目录、ext:*、rule:* 或 hearthpilot:<model_id>）")
+
+    # 1. Local directory containing hpc.toml (or direct path to hpc.toml)
+    cand_path = Path(raw).expanduser()
+    if cand_path.is_file() and cand_path.name == "hpc.toml":
+        cand_path = cand_path.parent
+    if cand_path.is_dir() and (cand_path / "hpc.toml").is_file():
+        runner = SubprocessStrategyRunner(cand_path, fallback_provider=None)
+        return runner, runner.provider_id
+
+    # 2. Built-in rule strategy
+    if raw.startswith("rule:"):
+        prov = _create_builtin_rule(raw)
+        return prov, raw
+
+    # 3. Mounted external / remote HTTP plugin
+    if raw.startswith(("ext:", "http:")):
+        reg = get_plugin_registry()
+        rec = reg.get_plugin(raw)
+        if rec is None:
+            raise KeyError(f"未找到已挂载策略插件: {raw}")
+        prov = reg.create_provider(raw, fallback_provider=None)
+        return prov, raw
+
+    # 4. HearthPilot checkpoint / model ID / official ensemble
+    if (
+        raw == "hearthpilot"
+        or raw.startswith(("hearthpilot:", "official:"))
+        or cand_path.suffix.lower() in (".pt", ".pt2")
+    ):
+        from hpc_sim_pilot.snapshot_provider import HearthPilotSnapshotProvider
+
+        model_spec = raw.split(":", 1)[1].strip() if raw.startswith("hearthpilot:") else raw
+        if model_spec in ("", "active", "auto"):
+            model_spec = "active"
+        prov = HearthPilotSnapshotProvider(model_spec=model_spec)
+        return prov, prov.provider_id
+
+    # Fallback check: maybe it's a managed training model_id (e.g. `run_...` or `imported_...`)
+    try:
+        from hpc_sim_pilot.snapshot_provider import HearthPilotSnapshotProvider
+
+        prov = HearthPilotSnapshotProvider(model_spec=raw)
+        return prov, prov.provider_id
+    except Exception as exc:
+        raise KeyError(f"无法解析策略标识 {raw!r}: {exc}") from exc
 
 
 def discover_template_dir() -> str:
@@ -232,6 +345,8 @@ class SdkReadOnlyAdvisor:
                 source_mode="readonly",
                 log_state=st,
             )
+            if result != "INCOMPLETE":
+                get_agent_turn_broker().notify_match_end(won=won, result=result)
         except Exception:
             pass
 
@@ -427,17 +542,31 @@ class SdkReadOnlyAdvisor:
         if key is None:
             if not ours and not mulligan:
                 self._decision = None
+                if self.strategy.startswith("agent:"):
+                    get_agent_turn_broker().notify_turn_progress(
+                        phase=str(state.game_step or "MAIN_ACTION"),
+                        turn=turn,
+                        is_my_turn=False,
+                    )
             return
         if not changed or self.stopped.is_set() or self._bridge is None:
             return
         self._reports.clear()
         if mulligan:
             slots = self._bridge.choose_mulligan(snap)
+            if slots is None:
+                if self._bridge.last_pending_agent and not previous.get("recommendation"):
+                    self.match = {**self.match, "recommendation": "[Agent 步进] 等待外部 Agent 提交起手换牌决策…"}
+                return
             rep = "、".join(f"{i + 1}号位" for i in slots)
             fallback = "替换 " + rep if slots else "全部保留"
         else:
             actions, _ = self._bridge.plan(snap, 0, stopped=self.stopped.is_set)
             if not actions:
+                if self._bridge.last_pending_agent:
+                    if not previous.get("recommendation"):
+                        self.match = {**self.match, "recommendation": f"[Agent 步进] T{turn} 等待外部 Agent 提交动作…"}
+                    return
                 self._decision = key
                 return
             fallback = actions[0].raw_instruction

@@ -485,6 +485,20 @@ def arena_brief_snapshot() -> dict[str, Any]:
             decision["evaluations"]
             if snap.get("draft_visible") and decision and decision["phase"] == sidebar_phase else ()
         )
+        drafted_cards_list = list(snap.get("drafted_cards") or ())
+        cards_db: dict[str, dict[str, Any]] = {}
+        if evaluated and drafted_cards_list and sidebar_phase in ("CARD_PICK", "REDRAFT_PICK"):
+            try:
+                from hpc_operator.perception.card_catalog import default_catalog
+                from hpc_strategies.arena import explain_draft_synergies
+
+                cat = default_catalog()
+                cards_db = cat.raw_cards_dict() if cat is not None else {}
+            except Exception:
+                cards_db = {}
+        else:
+            explain_draft_synergies = None  # type: ignore[assignment]
+
         draft_overlay = {
             "phase": sidebar_phase,
             "cards": [
@@ -496,6 +510,11 @@ def arena_brief_snapshot() -> dict[str, Any]:
                     "curve_delta": ev.get("curve_delta", 0.0),
                     "synergy_delta": ev.get("synergy_delta", 0.0),
                     "fit_notes": list(ev.get("fit_notes") or ()),
+                    "synergy_partners": (
+                        explain_draft_synergies(str(ev.get("card_id") or ""), drafted_cards_list, cards_db)[:3]
+                        if (explain_draft_synergies is not None and cards_db and ev.get("card_id"))
+                        else []
+                    ),
                     "class_rank": ev.get("class_rank"),
                     "package_cards": list(ev.get("package_cards") or ()),
                     "cost": ev.get("cost"),

@@ -184,6 +184,11 @@ class LogState:
     def __init__(self):
         self.session_id = "unknown-session"
         self.game_entity_id = 0
+        self.game_type = ""
+        self.format_type = ""
+        self.scenario_id = 0
+        self.build_number = ""
+        self.turn_started_at = 0.0
         self.player_id_map_dict = {}
         self.my_name = ""
         self.oppo_name = ""
@@ -214,8 +219,10 @@ class LogState:
         self.general_choice_ready = False
         self.target_choice_id = None
         self.power_options = {}
+        self.power_end_turn_error = ""
         self.current_power_option_id = None
         self._current_power_option_entry = None
+        self._current_power_suboption_entry = None
         # entity_id(str) -> (回合号, 本回合技能激活次数)。古神本体（克苏恩，
         # 帝国之眼）每回合最多激活 2 次技能，激活记录在 PLAY 块的 SubOption 里。
         self.minion_ability_uses = {}
@@ -681,8 +688,10 @@ def update_state(state, line_info_container):
         state.clear_general_choice()
         state.target_choice_id = None
         state.power_options = {}
+        state.power_end_turn_error = ""
         state.current_power_option_id = None
         state._current_power_option_entry = None
+        state._current_power_suboption_entry = None
         state.current_update_id = 0
         state._ptl_block_stack.clear()
         state._gs_anim_blocks = 0
@@ -786,17 +795,21 @@ def update_state(state, line_info_container):
 
     elif line_info_container.line_type == LOG_LINE_POWER_OPTIONS_START:
         state.power_options = {}
+        state.power_end_turn_error = ""
         state.current_power_option_id = None
         state._current_power_option_entry = None
+        state._current_power_suboption_entry = None
         state.target_choice_id = None
 
     elif line_info_container.line_type == LOG_LINE_POWER_OPTION:
         info = line_info_container.info_dict
         eid = info.get("entity_id")
         state.current_power_option_id = eid
+        state._current_power_suboption_entry = None
         if eid is not None:
             new_err = str(info.get("error") or "").strip().upper()
             new_playable = new_err in ("", "NONE")
+            record = {**info, "choices": {}, "targets": {}}
             existing = state.power_options.get(eid)
             if existing is not None:
                 old_err = str(existing.get("error") or "").strip().upper()
@@ -804,31 +817,56 @@ def update_state(state, line_info_container):
                 all_errors = list(existing.get("all_errors") or ([old_err] if old_err else []))
                 if new_err and new_err not in all_errors:
                     all_errors.append(new_err)
+                records = list(existing.get("option_records") or ())
+                records.append(record)
                 if old_playable and not new_playable:
                     # 炉石对「预备 / 可交易 / 锻造」等双选项卡牌会在同一组 DebugPrintOptions
                     # 中先输出 error=NONE 再输出 error=REQ_ENOUGH_MANA；绝不能让后者覆盖前者。
                     existing["all_errors"] = all_errors
-                    state._current_power_option_entry = None
+                    existing["option_records"] = records
+                    state._current_power_option_entry = record
                 else:
                     entry = {
                         **info,
-                        "choices": dict(existing.get("choices") or {}),
+                        "choices": record["choices"],
+                        "targets": record["targets"],
                         "all_errors": all_errors,
+                        "option_records": records,
                     }
                     state.power_options[eid] = entry
                     state._current_power_option_entry = entry
             else:
-                entry = {**info, "choices": {}, "all_errors": [new_err] if new_err else []}
+                entry = {
+                    **info,
+                    "choices": record["choices"],
+                    "targets": record["targets"],
+                    "all_errors": [new_err] if new_err else [],
+                    "option_records": [record],
+                }
                 state.power_options[eid] = entry
                 state._current_power_option_entry = entry
         else:
+            if str(info.get("option_type") or "").upper() == "END_TURN":
+                state.power_end_turn_error = str(info.get("error") or "").strip().upper()
             state._current_power_option_entry = None
 
     elif line_info_container.line_type == LOG_LINE_POWER_SUBOPTION:
         parent = getattr(state, "_current_power_option_entry", None)
         if parent is not None:
             info = line_info_container.info_dict
-            parent["choices"][info["index"]] = dict(info)
+            sub_entry = {**info, "targets": {}}
+            parent["choices"][info["index"]] = sub_entry
+            state._current_power_suboption_entry = sub_entry
+
+    elif line_info_container.line_type == LOG_LINE_POWER_TARGET:
+        info = line_info_container.info_dict
+        indent = int(info.get("indent") or 0)
+        sub_parent = getattr(state, "_current_power_suboption_entry", None)
+        opt_parent = getattr(state, "_current_power_option_entry", None)
+        if sub_parent is not None and (indent >= 6 or indent == 0):
+            sub_parent.setdefault("targets", {})[info["index"]] = dict(info)
+        elif opt_parent is not None:
+            opt_parent.setdefault("targets", {})[info["index"]] = dict(info)
 
     elif line_info_container.line_type == LOG_LINE_GENERAL_CHOICE_START:
         state.clear_general_choice()
@@ -954,9 +992,34 @@ def update_state(state, line_info_container):
         card_id = line_info_container.info_dict["card"]
         card_entity_id = line_info_container.info_dict["entity"]
 
-        card_entity = state.entity_dict[card_entity_id]
-        card_entity.update_card_id(card_id)
-        state.current_update_id = card_entity_id
+        if card_entity_id in state.entity_dict:
+            card_entity = state.entity_dict[card_entity_id]
+            card_entity.update_card_id(card_id)
+            state.current_update_id = card_entity_id
+
+    elif line_info_container.line_type == LOG_LINE_HIDE_ENTITY:
+        hide_eid = line_info_container.info_dict.get("entity")
+        hide_tag = line_info_container.info_dict.get("tag")
+        hide_val = line_info_container.info_dict.get("value")
+        if hide_eid in state.entity_dict and hide_tag:
+            entity = state.entity_dict[hide_eid]
+            _record_friendly_hand_entry(state, entity, hide_tag, hide_val)
+            entity.set_tag(hide_tag, hide_val)
+
+    elif line_info_container.line_type == LOG_LINE_GAME_INFO:
+        gkey = str(line_info_container.info_dict.get("key") or "")
+        gval = str(line_info_container.info_dict.get("value") or "").strip()
+        if gkey == "GameType":
+            state.game_type = gval.upper()
+        elif gkey == "FormatType":
+            state.format_type = gval.upper()
+        elif gkey == "ScenarioID":
+            try:
+                state.scenario_id = int(gval)
+            except ValueError:
+                pass
+        elif gkey == "BuildNumber":
+            state.build_number = gval
 
     elif line_info_container.line_type == LOG_LINE_TAG_CHANGE:
         entity_string = line_info_container.info_dict["entity"]
@@ -1002,6 +1065,8 @@ def update_state(state, line_info_container):
         value = line_info_container.info_dict["value"]
 
         entity = state.entity_dict[entity_id]
+        if entity_id == state.game_entity_id and tag == "STEP" and value == "MAIN_ACTION":
+            state.turn_started_at = time.time()
         if (tag == "ZONE" and value == "GRAVEYARD"
                 and entity.query_tag("ZONE") == "PLAY"):
             entity.set_tag("DIED_IN_PLAY", "1")

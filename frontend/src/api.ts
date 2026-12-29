@@ -32,6 +32,12 @@ import type {
   SelfCheckResult,
   StatusSnapshot,
   ThemeMode,
+  TrackerArenaHighWinsResponse,
+  TrackerConfig,
+  TrackerDashboardResponse,
+  TrackerOverlayPayload,
+  TrackerStandardMetaDecksResponse,
+  TrackerStateResponse,
   TrainingCudaUpgradeStatus,
   TrainingJobStatus,
   TrainingJobSummary,
@@ -51,6 +57,19 @@ declare global {
       updateOverlay?: (data: OverlayData | null) => void;
       onOverlay?: (receive: (data: OverlayData) => void) => () => void;
       overlayLayout?: (height: number, stopRect: DOMRectInit | null, viewportWidth: number) => void;
+      updateTrackerOverlay?: (data: TrackerOverlayPayload | null) => void;
+      onTrackerOverlay?: (receive: (data: TrackerOverlayPayload | null) => void) => () => void;
+      onTrackerCursor?: (receive: (pt: { x: number; y: number } | null) => void) => () => void;
+      trackerDragRects?: (rects: DOMRectInit[]) => void;
+      trackerCommitOffset?: (payload: Record<string, { x: number; y: number }>) => void;
+      trackerSecretExclude?: (payload: { card_id?: string; reset?: boolean }) => Promise<{
+        ok: boolean;
+        card_id?: string;
+        excluded?: boolean;
+      }>;
+      onTrackerOffsetCommitted?: (
+        callback: (payload: Record<string, { x: number; y: number }>) => void
+      ) => () => void;
       platform: string;
       softwareRenderActive?: boolean;
       initialAlwaysRunAsAdmin?: boolean;
@@ -740,7 +759,7 @@ export const api = {
       error?: string;
     }>('/api/decks/live_mode', { method: 'POST', body: JSON.stringify(payload) }, 10000),
 
-  previewDeck: (params: { name?: string; code?: string }) =>
+  previewDeck: (params: { name?: string; code?: string; card_ids?: string[]; hero_class?: string }) =>
     requestJson<{ ok: boolean; deck?: DecodedDeckDetail; error?: string }>('/api/training/deck/preview', {
       method: 'POST',
       body: JSON.stringify(params),
@@ -1224,10 +1243,177 @@ export const api = {
       10000
     ),
 
-  runSampleBenchmark: (payload: { strategy_key?: string; match_ids?: string[] }) =>
+  runSampleBenchmark: (payload: {
+    strategy_key?: string;
+    baseline?: string;
+    match_ids?: string[];
+  }) =>
     requestJson<SampleBenchmarkRunResponse>(
       '/api/samples/benchmark',
       { method: 'POST', body: JSON.stringify(payload) },
-      45000
+      90000
+    ),
+
+  getTrackerState: () => requestJson<TrackerStateResponse>('/api/tracker/state', undefined, 5000),
+
+  saveTrackerConfig: (patch: Partial<TrackerConfig>) =>
+    requestJson<{ ok: boolean; config: TrackerConfig; running: boolean; error?: string }>(
+      '/api/tracker/config',
+      { method: 'POST', body: JSON.stringify(patch) },
+      8000
+    ),
+
+  resetTrackerPositions: () =>
+    requestJson<{ ok: boolean; config: TrackerConfig }>(
+      '/api/tracker/reset-positions',
+      { method: 'POST', body: JSON.stringify({}) },
+      6000
+    ),
+
+  getTrackerDashboard: (params?: { mode?: string; deck?: string; days?: number; patch?: boolean; build?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.mode) qs.set('mode', params.mode);
+    if (params?.deck) qs.set('deck', params.deck);
+    if (params?.days) qs.set('days', String(params.days));
+    if (params?.patch) qs.set('patch', '1');
+    if (params?.build) qs.set('build', String(params.build));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<TrackerDashboardResponse>(`/api/tracker/dashboard${suffix}`, undefined, 10000);
+  },
+
+  getTrackerArenaHighWins: (params?: { hero_class?: string; limit?: number; refresh?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.hero_class) qs.set('hero_class', params.hero_class);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<TrackerArenaHighWinsResponse>(`/api/tracker/arena-high-wins${suffix}`, undefined, 15000);
+  },
+
+  getTrackerStandardMetaDecks: (params?: {
+    hero_class?: string;
+    sort_by?: 'games' | 'winrate' | string;
+    limit?: number;
+    refresh?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.hero_class) qs.set('hero_class', params.hero_class);
+    if (params?.sort_by) qs.set('sort_by', params.sort_by);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<TrackerStandardMetaDecksResponse>(
+      `/api/tracker/standard-meta-decks${suffix}`,
+      undefined,
+      15000
+    );
+  },
+
+  clearTrackerHistory: () =>
+    requestJson<{ ok: boolean; deleted_matches: number; deleted_runs: number }>(
+      '/api/tracker/history',
+      { method: 'DELETE' },
+      8000
+    ),
+
+  toggleTrackerSecretExclude: (payload: { card_id?: string; reset?: boolean }) =>
+    requestJson<{ ok: boolean; card_id?: string; excluded?: boolean; reset?: boolean; error?: string }>(
+      '/api/tracker/secret-exclude',
+      { method: 'POST', body: JSON.stringify(payload) },
+      6000
+    ),
+
+  resolveTrackerReplay: (payload: {
+    match_key: string;
+    my_class: string;
+    oppo_class: string;
+    result: string;
+    played_at: number;
+    turns?: number;
+  }) =>
+    requestJson<{ ok: boolean; sample_match_id?: string; error?: string }>(
+      '/api/tracker/resolve-replay',
+      { method: 'POST', body: JSON.stringify(payload) },
+      20000
+    ),
+
+  getAgentStatus: () =>
+    requestJson<import('./types').AgentStatusResponse>('/api/agent/status', undefined, 6000),
+
+  saveAgentConfig: (payload: { live_agent_enabled: boolean; activate_strategy?: boolean }) =>
+    requestJson<import('./types').AgentStatusResponse>(
+      '/api/agent/config',
+      { method: 'POST', body: JSON.stringify(payload) },
+      8000
+    ),
+
+  installMcpClient: (payload: { client_id: string; action?: 'install' | 'remove' | 'select' }) =>
+    requestJson<import('./types').AgentStatusResponse>(
+      '/api/agent/install_mcp',
+      { method: 'POST', body: JSON.stringify(payload) },
+      8000
+    ),
+
+  getCustomLlmConfig: () =>
+    requestJson<import('./types').CustomLlmConfigResponse>('/api/agent/llm_config', undefined, 6000),
+
+  saveCustomLlmConfig: (payload: {
+    name?: string;
+    api_base: string;
+    model: string;
+    api_key?: string;
+    clear_api_key?: boolean;
+    disable_thinking?: boolean;
+    timeout_ms?: number;
+    activate?: boolean;
+  }) =>
+    requestJson<import('./types').CustomLlmConfigResponse>(
+      '/api/agent/llm_config',
+      { method: 'POST', body: JSON.stringify(payload) },
+      10000
+    ),
+
+  dryRunPlugin: (payload: {
+    strategy: string;
+    match_id?: string;
+    step_index?: number;
+    include_card_text?: boolean;
+  }) =>
+    requestJson<import('./types').PluginDryRunResponse>(
+      '/api/plugins/dry_run',
+      { method: 'POST', body: JSON.stringify(payload) },
+      30000
+    ),
+
+  scaffoldPlugin: (payload: {
+    target_dir: string;
+    strategy_id: string;
+    name?: string;
+    template?: 'rule' | 'llm';
+    default_deck?: string;
+    mount?: boolean;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      root_dir?: string;
+      manifest_path?: string;
+      template?: string;
+      plugin?: import('./types').ExternalPluginItem;
+      error_code?: string;
+      error?: string;
+    }>('/api/plugins/scaffold', { method: 'POST', body: JSON.stringify(payload) }, 15000),
+
+  simEvalPlugin: (payload: {
+    strategy_a: string;
+    strategy_b?: string;
+    deck1?: string;
+    deck2?: string;
+    seeds?: number;
+    first_seed?: number;
+  }) =>
+    requestJson<import('./types').PluginSimEvalResponse>(
+      '/api/plugins/sim_eval',
+      { method: 'POST', body: JSON.stringify(payload) },
+      180000
     ),
 };

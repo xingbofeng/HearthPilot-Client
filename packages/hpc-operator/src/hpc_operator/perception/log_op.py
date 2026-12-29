@@ -65,8 +65,18 @@ SHOW_ENTITY_PATTERN = re.compile(r" *SHOW_ENTITY - Updating Entity=(.*) CardID=(
 # "CHANGE_ENTITY - Updating Entity=[entityName=凯恩·血蹄 id=37 zone=PLAY zonePos=3 cardId=VAN_EX1_110 player=2] CardID=hexfrog"
 CHANGE_ENTITY_PATTERN = re.compile(r" *CHANGE_ENTITY - Updating Entity=(.*) CardID=(.*) *")
 
+# HIDE_ENTITY：卡牌从公开区回到隐藏区（如洗回牌库、进入对手不可见手牌等）
+# "HIDE_ENTITY - Entity=[entityName=火球术 id=42 zone=HAND zonePos=3 cardId=CS2_029 player=2] tag=ZONE value=DECK"
+HIDE_ENTITY_PATTERN = re.compile(r" *HIDE_ENTITY - Entity=(.*?) tag=(\S+) value=(\S*)")
+
+# GameState.DebugPrintGame() 中的模式与赛制元数据
+# "GameType=GT_RANKED" / "FormatType=FT_STANDARD" / "ScenarioID=2" / "BuildNumber=204578"
+GAME_INFO_PATTERN = re.compile(r" *(GameType|FormatType|ScenarioID|BuildNumber)=(\S+)")
+
 # "BLOCK_START BlockType=DEATHS Entity=GameEntity EffectCardId=System.Collections.Generic.List`1[System.String] EffectIndex=0 Target=0 SubOption=-1 "
 BLOCK_START_PATTERN = re.compile(r" *BLOCK_START BlockType=([A-Z]+) Entity=(.*) EffectCardId=.*")
+_BLOCK_TARGET_RE = re.compile(r"\bTarget=(\[[^\]]*\]|\S+)")
+_BLOCK_TRIGGER_KW_RE = re.compile(r"\bTriggerKeyword=(\S+)")
 
 # "BLOCK_START BlockType=TRIGGER Entity=[entityName=黑暗主教本尼迪塔斯 id=5 zone=DECK zonePos=0 cardId=SW_448 player=1] EffectCardId=System.Collections.Generic.List`1[System.String] EffectIndex=0 Target=0 SubOption=-1 TriggerKeyword=START_OF_GAME_KEYWORD"
 # 用于识别"开局生效的全局卡"事件：BlockType=TRIGGER + TriggerKeyword=START_OF_GAME_KEYWORD。
@@ -117,6 +127,10 @@ GENERAL_CHOICE_RESOLVED_PATTERN = re.compile(
 CHOICE_HIDE_RESOLVED_PATTERN = re.compile(
     r"D [\d]{2}:[\d]{2}:[\d]{2}\.[\d]{7} "
     r"ChoiceCardMgr\.WaitThenHideChoicesFromPacket\(\) - id=(\d+)\s+END WAIT\b")
+CHOICE_ENTITY_CHOSEN_PATTERN = re.compile(
+    r"D [\d]{2}:[\d]{2}:[\d]{2}\.[\d]{7} "
+    r"GameState\.(?:SendChoices|DebugPrintEntitiesChosen)\(\) - +"
+    r"(?:m_chosenEntities|Entities)\[(\d+)\]=.* player=(\d+)\]$")
 MULLIGAN_CHOICE_SENT_PATTERN = re.compile(
     r"D [\d]{2}:[\d]{2}:[\d]{2}\.[\d]{7} "
     r"GameState\.SendChoices\(\) - id=(\d+) ChoiceType=MULLIGAN(?: .*)?$")
@@ -125,9 +139,11 @@ MULLIGAN_CHOICE_SENT_PATTERN = re.compile(
 POWER_OPTIONS_PATTERN = re.compile(
     r"D \d{2}:\d{2}:\d{2}\.\d{7} GameState\.DebugPrintOptions\(\) - (.*)$")
 POWER_OPTION_PATTERN = re.compile(
-    r"\s+option \d+ type=\w+ mainEntity=(.*?) error=(\S+) errorParam=.*$")
+    r"\s+option (\d+) type=(\w+) mainEntity=(.*?) error=(\S+) errorParam=.*$")
 POWER_SUBOPTION_PATTERN = re.compile(
     r"\s+subOption (\d+) entity=(.*?) error=(\S+) errorParam=.*$")
+POWER_TARGET_PATTERN = re.compile(
+    r"(\s+)target (\d+) entity=(.*?) error=(\S+) errorParam=.*$")
 OPTION_ENTITY_PATTERN = re.compile(
     r"\[entityName=(.*?) id=(\d+) zone=\w+ zonePos=\d+ cardId=(\S*) player=(\d+)\]$")
 _OPTIONS_ID_RE = re.compile(r"id=\d+")
@@ -230,6 +246,14 @@ def _parse_game_state_body(body: str):
             player_match = _PLAYER_RE.search(entity_raw)
             entity_id = (fetch_entity_id(entity_raw)
                          if entity_raw.startswith("[") else None)
+            target_match = _BLOCK_TARGET_RE.search(body)
+            target_raw = target_match.group(1) if target_match else "0"
+            target_id = (
+                fetch_entity_id(target_raw)
+                if target_raw.startswith("[")
+                else (target_raw if target_raw.isdigit() and target_raw != "0" else None)
+            )
+            kw_match = _BLOCK_TRIGGER_KW_RE.search(body)
             return LineInfoContainer(
                 LOG_LINE_BLOCK_START,
                 type=match_obj.group(1),
@@ -238,6 +262,9 @@ def _parse_game_state_body(body: str):
                 sub_option=int(sub_match.group(1)) if sub_match else -1,
                 entity_id=entity_id,
                 player=player_match.group(1) if player_match else None,
+                target_id=target_id,
+                target_raw=target_raw,
+                trigger_keyword=kw_match.group(1) if kw_match else "",
             )
         return None
 
@@ -281,6 +308,27 @@ def _parse_game_state_body(body: str):
                 LOG_LINE_CHANGE_ENTITY,
                 entity=fetch_entity_id(match_obj.group(1)),
                 card=match_obj.group(2),
+            )
+        return None
+
+    if stripped.startswith("HIDE_ENTITY "):
+        match_obj = HIDE_ENTITY_PATTERN.match(body)
+        if match_obj is not None:
+            return LineInfoContainer(
+                LOG_LINE_HIDE_ENTITY,
+                entity=fetch_entity_id(match_obj.group(1)),
+                tag=match_obj.group(2),
+                value=match_obj.group(3),
+            )
+        return None
+
+    if stripped.startswith(("GameType=", "FormatType=", "ScenarioID=", "BuildNumber=")):
+        match_obj = GAME_INFO_PATTERN.match(body)
+        if match_obj is not None:
+            return LineInfoContainer(
+                LOG_LINE_GAME_INFO,
+                key=match_obj.group(1),
+                value=match_obj.group(2),
             )
         return None
 
@@ -377,16 +425,46 @@ def parse_line(line_str):
                 return LineInfoContainer(LOG_LINE_POWER_OPTIONS_START)
             main = POWER_OPTION_PATTERN.fullmatch(body)
             sub = POWER_SUBOPTION_PATTERN.fullmatch(body) if not main else None
-            if main or sub:
-                descriptor = main.group(1) if main else sub.group(2)
+            tgt = POWER_TARGET_PATTERN.fullmatch(body) if (not main and not sub) else None
+            if main:
+                descriptor = main.group(3)
                 entity = OPTION_ENTITY_PATTERN.fullmatch(descriptor)
                 fields = (dict(name=entity.group(1), entity_id=entity.group(2),
                                card_id=entity.group(3), player=entity.group(4))
                           if entity else {})
                 return LineInfoContainer(
-                    LOG_LINE_POWER_OPTION if main else LOG_LINE_POWER_SUBOPTION,
-                    index=None if main else int(sub.group(1)),
-                    error=main.group(2) if main else sub.group(3), **fields)
+                    LOG_LINE_POWER_OPTION,
+                    index=None,
+                    option_index=int(main.group(1)),
+                    option_type=main.group(2),
+                    error=main.group(4),
+                    **fields,
+                )
+            if sub:
+                descriptor = sub.group(2)
+                entity = OPTION_ENTITY_PATTERN.fullmatch(descriptor)
+                fields = (dict(name=entity.group(1), entity_id=entity.group(2),
+                               card_id=entity.group(3), player=entity.group(4))
+                          if entity else {})
+                return LineInfoContainer(
+                    LOG_LINE_POWER_SUBOPTION,
+                    index=int(sub.group(1)),
+                    error=sub.group(3),
+                    **fields,
+                )
+            if tgt:
+                descriptor = tgt.group(3)
+                entity = OPTION_ENTITY_PATTERN.fullmatch(descriptor)
+                fields = (dict(name=entity.group(1), entity_id=entity.group(2),
+                               card_id=entity.group(3), player=entity.group(4))
+                          if entity else {})
+                return LineInfoContainer(
+                    LOG_LINE_POWER_TARGET,
+                    indent=len(tgt.group(1)),
+                    index=int(tgt.group(2)),
+                    error=tgt.group(4),
+                    **fields,
+                )
         return None
 
     if "DebugPrintEntityChoices()" in line_str:
@@ -466,6 +544,17 @@ def parse_line(line_str):
             return LineInfoContainer(
                 LOG_LINE_GENERAL_CHOICE_RESOLVED,
                 choice_id=match_obj.group(1),
+            )
+        match_obj = CHOICE_ENTITY_CHOSEN_PATTERN.match(line_str)
+        if match_obj is not None:
+            card_match = _CHOICE_CARD_RE.search(line_str)
+            entity_match = _CHOICE_ENTITY_ID_RE.search(line_str)
+            return LineInfoContainer(
+                LOG_LINE_CHOICE_ENTITY_CHOSEN,
+                index=int(match_obj.group(1)),
+                player=match_obj.group(2),
+                card_id=card_match.group(1) if card_match else None,
+                entity_id=entity_match.group(1) if entity_match else None,
             )
         return None
 

@@ -51,6 +51,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_worker = sub.add_parser("run-worker", help="Run isolated StrategyProvider JSON-Lines stdio worker")
     p_worker.add_argument("--strategy-dir", type=str, required=True)
 
+    p_mcp = sub.add_parser("mcp", help="Run portless stdio MCP JSON-RPC 2.0 server for Coding Agents")
+
     p_play = sub.add_parser("play", help="Run a strategy on live Power.log (advise / actuate / record)")
     p_play.add_argument("--strategy", type=str, required=True, help="Strategy dir containing hpc.toml or built-in key like rule:tempo")
     p_play.add_argument("--mode", choices=["advise", "actuate", "record"], default="advise")
@@ -73,6 +75,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if args.cmd == "run-worker":
         return worker_main(["--strategy-dir", args.strategy_dir])
+    if args.cmd == "mcp":
+        from .mcp.server import run_mcp_stdio_server
+
+        return run_mcp_stdio_server()
     if args.cmd == "ctl":
         return int(hsctl_cli.main(args.ctl_args) or 0)
     if args.cmd == "play":

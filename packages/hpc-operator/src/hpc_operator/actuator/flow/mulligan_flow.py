@@ -154,6 +154,9 @@ class MulliganFlow:
                 return MulliganResult(MulliganStatus.CONCEDE,
                                       diagnostics="mulligan_slot_invalid")
             selected = self._local_selection(chooser, fresh)
+            if selected is None:
+                return MulliganResult(MulliganStatus.CONCEDE,
+                                      diagnostics="waiting_agent_mulligan")
             clickable_count = CLICKABLE_STARTING_CARDS[count]
             if any(index < 0 or index >= clickable_count
                    for index in selected):
@@ -262,7 +265,10 @@ class MulliganFlow:
                 print("[本地留牌] 没有可用的卡组策略 choose()，本局全部保留。")
             return ()
         try:
-            chosen = chooser(state) or ()
+            raw_chosen = chooser(state)
+            if raw_chosen is None:
+                return None
+            chosen = raw_chosen or ()
         except Exception as exc:
             # 策略抛异常不能把整局卡在换牌界面：退化为“全部保留”，下轮再试。
             print(f"[ERROR] [本地留牌] 卡组策略 choose() 执行失败，本局全部保留：{type(exc).__name__}: {exc}")

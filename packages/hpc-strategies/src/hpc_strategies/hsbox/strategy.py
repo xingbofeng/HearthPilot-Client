@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from hpc_protocol import (
     DecisionTrace,
@@ -15,7 +15,9 @@ from hpc_protocol import (
 
 from .box_api.dom_text import clean_dom_text
 from .box_api.fields import parse_ai_win_rate
-from .box_api.reader import BoxApiRecommendationReader
+
+if TYPE_CHECKING:
+    from .box_api.reader import BoxApiRecommendationReader
 
 _RE_END_TURN = re.compile(r"(结束回合|回合结束|跳过回合|end\s*turn)", re.IGNORECASE)
 _RE_HERO_POWER = re.compile(r"(英雄技能|技能)")
@@ -178,6 +180,8 @@ class HsBoxStrategy(StrategyProvider):
         if self._text_reader is not None:
             return str(self._text_reader(obs) or "")
         if self._dom_reader is None:
+            from .box_api.reader import BoxApiRecommendationReader
+
             self._dom_reader = BoxApiRecommendationReader()
         try:
             ev = self._dom_reader.read()

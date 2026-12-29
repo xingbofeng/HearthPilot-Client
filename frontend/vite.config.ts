@@ -13,6 +13,11 @@ export default defineConfig({
         target: 'http://127.0.0.1:8765',
         changeOrigin: true,
       },
+      '/hs-art': {
+        target: 'https://art.hearthstonejson.com/v1',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/hs-art/, ''),
+      },
     },
   },
   build: {

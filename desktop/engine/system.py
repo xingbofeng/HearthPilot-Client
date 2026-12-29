@@ -411,7 +411,7 @@ def game_window_bounds() -> Optional[dict[str, Any]]:
             from hpc_operator.core.adapters.platform import macos
 
             win = macos.find_hearthstone_window()
-            if win and macos.is_window_frontmost(win.window_id):
+            if win and macos.is_window_visible_for_overlay(win.window_id):
                 bar = macos._estimate_titlebar_height(win.left, win.top, win.width, win.height)
                 return dict(x=win.left, y=win.top + bar, width=win.width, height=win.height - bar)
         elif sys.platform == "win32":
@@ -429,7 +429,7 @@ def game_window_bounds() -> Optional[dict[str, Any]]:
                     fg_title = str(win32gui.GetWindowText(fg) or "")
                 except Exception:
                     fg_title = ""
-                if fg_title in ("HPC · 对局", "HearthPilot-Client · 对局"):
+                if fg_title in ("HPC · 对局", "HearthPilot-Client · 对局", "HPC · 记牌器"):
                     allow = True
                 elif _win_window_process_name(fg) in ("hsang.exe", "hearthstone.exe"):
                     allow = True
@@ -459,6 +459,15 @@ def hearthstone_client_size() -> dict[str, int] | None:
     if size is None or min(size) <= 0:
         return None
     return {"width": size[0], "height": size[1]}
+
+
+def _tracker_brief_safe() -> dict[str, Any]:
+    try:
+        from . import tracker as _tracker_mod
+
+        return _tracker_mod.brief_status()
+    except Exception:
+        return {"enabled": False, "running": False, "in_game": False, "is_arena": False, "mode_label": ""}
 
 
 def status_snapshot() -> dict[str, Any]:
@@ -552,9 +561,11 @@ def status_snapshot() -> dict[str, Any]:
             t_begin = float(getattr(arena_fsm, "time_begin", 0.0) or 0.0)
             if t_begin > 0:
                 elapsed = max(0, int(time.time() - t_begin))
+    tracker_brief = _tracker_brief_safe()
     if (
         not (running or starting or advisor or arena_status["running"] or arena_status["starting"])
         and not (state.ENTER_STATE.get("running") or state.RESTART_STATE.get("running") or resident.is_arm_running())
+        and not tracker_brief.get("in_game")
     ):
         window = game_window_bounds()
         if phase_hint := arena.idle_draft_preview.poll(window):
@@ -629,6 +640,7 @@ def status_snapshot() -> dict[str, Any]:
         "enter_battle": dict(state.ENTER_STATE),
         "restart_hs": state.restart_snapshot(),
         "arena": arena_status,
+        "tracker": tracker_brief,
     }
 
 
@@ -684,6 +696,12 @@ def terminate_child_inference_processes() -> None:
 
 
 def self_shutdown(keep_intent: bool = False) -> None:
+    try:
+        from . import tracker as _tracker_mod
+
+        _tracker_mod.stop_tracker()
+    except Exception:
+        pass
     try:
         arena.cancel_arena_if_running(reason="shutdown")
     except Exception:

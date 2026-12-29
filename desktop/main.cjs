@@ -8,6 +8,7 @@ const {
   ipcMain,
   nativeImage,
   nativeTheme,
+  session,
   shell,
   systemPreferences,
 } = require('electron');
@@ -32,6 +33,7 @@ const {
   buildFallbackDiagnosticHtml,
 } = require('./render-guard.cjs');
 const { bindMatchOverlay } = require('./match-overlay.cjs');
+const { bindTrackerOverlay } = require('./tracker-overlay.cjs');
 const {
   isWindowsStorePythonAlias,
   findWindowsUv,
@@ -500,6 +502,7 @@ function ensureSeededRuntimeWorkspace(seedDir) {
         : '0';
       const coreStamp = [
         'desktop/engine/rpc_server.py',
+        'desktop/engine/agent.py',
         'desktop/engine/arena.py',
         'desktop/engine/automation.py',
         'desktop/engine/resident.py',
@@ -507,6 +510,26 @@ function ensureSeededRuntimeWorkspace(seedDir) {
         'desktop/engine/settings.py',
         'desktop/engine/state.py',
         'desktop/engine/system.py',
+        'desktop/engine/tracker.py',
+        'desktop/engine/training.py',
+        'desktop/match-overlay.cjs',
+        'desktop/tracker-overlay.cjs',
+        'packages/hpc-operator/src/hpc_operator/actuator/constants/constants.py',
+        'packages/hpc-operator/src/hpc_operator/core/adapters/legacy/recommendation.py',
+        'packages/hpc-operator/src/hpc_operator/core/adapters/legacy/recommendation_parser.py',
+        'packages/hpc-operator/src/hpc_operator/perception/log_op.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/__init__.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/archetype.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/counters.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/engine.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/lethal.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/opponent_hand.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/related_cards.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/secrets.py',
+        'packages/hpc-operator/src/hpc_operator/perception/tracker/stats_store.py',
+        'packages/hpc-strategies/src/hpc_strategies/arena/ingame_discover.py',
+        'packages/hpc-strategies/src/hpc_strategies/arena/mulligan_advisor.py',
+        'packages/hpc-strategies/src/hpc_strategies/arena/threat_watch.py',
         'packages/hpc-operator/src/hpc_operator/telemetry/sample_library/__init__.py',
         'packages/hpc-operator/src/hpc_operator/telemetry/sample_library/store.py',
         'packages/hpc-operator/src/hpc_operator/telemetry/sample_library/importer.py',
@@ -534,10 +557,19 @@ function ensureSeededRuntimeWorkspace(seedDir) {
         'packages/hpc-operator/src/hpc_operator/perception/log_state.py',
         'packages/hpc-operator/src/hpc_operator/perception/observation_adapter.py',
         'packages/hpc-operator/src/hpc_operator/perception/strategy.py',
+        'packages/hpc-operator/src/hpc_operator/cli.py',
+        'packages/hpc-operator/src/hpc_operator/actuator/flow/mulligan_flow.py',
+        'packages/hpc-operator/src/hpc_operator/mcp/__init__.py',
+        'packages/hpc-operator/src/hpc_operator/mcp/scaffold.py',
+        'packages/hpc-operator/src/hpc_operator/mcp/server.py',
+        'packages/hpc-operator/src/hpc_operator/mcp/tools.py',
+        'packages/hpc-operator/src/hpc_operator/runtime/agent_broker.py',
         'packages/hpc-operator/src/hpc_operator/runtime/bridge.py',
+        'packages/hpc-operator/src/hpc_operator/runtime/local_ipc.py',
         'packages/hpc-operator/src/hpc_operator/runtime/runners.py',
         'packages/hpc-operator/src/hpc_operator/runtime/sdk_host.py',
         'packages/hpc-strategies/src/hpc_strategies/hsbox/box_api/launcher.py',
+        'packages/hpc-strategies/src/hpc_strategies/hsbox/box_api/reader.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/_training_metadata.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/advisor.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/custom_pilot.py',
@@ -545,6 +577,7 @@ function ensureSeededRuntimeWorkspace(seedDir) {
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/planner.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/portable_model.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/portable_advisor_bridge.py',
+        'packages/hpc-sim-pilot/src/hpc_sim_pilot/snapshot_provider.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/training_service.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/advisor_bridge.py',
         'packages/hpc-sim-pilot/src/hpc_sim_pilot/official_bundle.py',
@@ -1070,15 +1103,16 @@ async function stopManagedBackend(keepIntent = false) {
 async function isManagedBackendBusy() {
   if (!rpcBridge.isRunning()) return false;
   try {
-    const resp = await rpcBridge.request({ method: 'GET', path: '/api/status', timeoutMs: 800 });
+    const resp = await rpcBridge.request({ method: 'GET', path: '/api/status', timeoutMs: 3000 });
     const st = resp && resp.data;
     const arenaBusy = Boolean(st && st.arena && (st.arena.running || st.arena.starting));
     return Boolean(
       st &&
-        (st.running || st.starting || st.advising || arenaBusy || st.training_running)
+        (st.running || st.starting || st.advising || st.in_game || arenaBusy || st.training_running)
     );
   } catch {
-    return false;
+    // Never treat a timeout/IPC hiccup on a running backend as idle — reloading would kill an active match.
+    return true;
   }
 }
 
@@ -1369,7 +1403,23 @@ async function createMainWindow() {
     },
   });
 
-  bindMatchOverlay(mainWindow, () => resolveBundledReactIndex(activeProjectRoot));
+  let trackerOverlayCtrl = null;
+  const matchOverlayCtrl = bindMatchOverlay(
+    mainWindow,
+    () => DEV_SERVER_URL || resolveBundledReactIndex(activeProjectRoot),
+    {
+      onBoundsChange: () => {
+        trackerOverlayCtrl?.refreshLayout?.();
+      },
+    },
+  );
+  trackerOverlayCtrl = bindTrackerOverlay(
+    mainWindow,
+    () => DEV_SERVER_URL || resolveBundledReactIndex(activeProjectRoot),
+    {
+      getMatchOverlayBounds: () => matchOverlayCtrl?.getActiveSidebarBounds?.() || null,
+    },
+  );
 
   const win = mainWindow;
   const contents = win.webContents;
@@ -2129,6 +2179,18 @@ if (startupDecision.action === 'quit-elevating') {
   });
 
   app.whenReady().then(async () => {
+    try {
+      session.defaultSession.webRequest.onHeadersReceived(
+        { urls: ['https://art.hearthstonejson.com/*'] },
+        (details, callback) => {
+          const responseHeaders = { ...(details.responseHeaders || {}) };
+          responseHeaders['Access-Control-Allow-Origin'] = ['*'];
+          callback({ responseHeaders });
+        },
+      );
+    } catch (err) {
+      console.warn('[HearthPilot-Client] Failed to install art CORS header hook:', err);
+    }
     buildAppMenu();
     createWindowsTray();
     await createMainWindow();

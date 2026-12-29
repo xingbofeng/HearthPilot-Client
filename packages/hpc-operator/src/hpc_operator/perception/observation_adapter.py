@@ -7,6 +7,7 @@ Provides:
 
 from __future__ import annotations
 
+import itertools
 from typing import Any, Optional
 
 from hpc_protocol import (
@@ -15,14 +16,24 @@ from hpc_protocol import (
     ChoiceKind,
     ChoiceOptionView,
     DecisionPhase,
+    DecisionSubmission,
     EntityRef,
     GameAction,
+    GameFormat,
     GameObservation,
+    LegalActionsSource,
     PlayerSideView,
+    ProtocolActionError,
 )
 
-from hpc_operator.core.adapters.legacy.card_queries import card_name, card_text
+from hpc_operator.core.adapters.legacy.card_queries import (
+    card_name,
+    card_text,
+    is_old_god_card,
+    is_starship_card,
+)
 from hpc_operator.core.adapters.legacy.recommendation import ordered_board
+from hpc_operator.core.application.recommendation_flow import _is_assemble_choice_state
 from hpc_operator.core.domain.recommendation import ActionKind, ProposedAction, SlotRef
 
 
@@ -269,20 +280,474 @@ def _hero_power_view(
     )
 
 
+def _resolve_game_format(state: Any) -> GameFormat:
+    gtype = str(getattr(state, "game_type", "") or "").upper()
+    ftype = str(getattr(state, "format_type", "") or "").upper()
+    if "ARENA" in gtype:
+        return "ARENA"
+    if "WILD" in ftype:
+        return "WILD"
+    if "TWIST" in ftype or "CLASSIC" in ftype:
+        return "TWIST"
+    if "STANDARD" in ftype:
+        return "STANDARD"
+    return "STANDARD"
+
+
+def _is_old_god_skill_choices(
+    source_card_id: str,
+    choice_options: list[ChoiceOptionView],
+) -> bool:
+    if source_card_id and is_old_god_card(source_card_id):
+        return True
+    if not choice_options:
+        return False
+    cids = [str(c.card_id or "") for c in choice_options if c.card_id]
+    if not cids:
+        return False
+    old_god_prefixes = ("BE_013t", "BE_009t", "BE_015t", "BE_017t")
+    return all(cid.startswith(old_god_prefixes) for cid in cids)
+
+
+def _enumerate_mulligan_actions(obs: GameObservation) -> tuple[GameAction, ...]:
+    hand = obs.me.hand if obs.me else ()
+    all_slots = tuple(c.slot for c in hand)
+    by_slot = {c.slot: c for c in hand}
+    replaceable = [c.slot for c in hand if not c.is_coin][:5]
+    out: list[GameAction] = []
+    for r in range(len(replaceable) + 1):
+        for comb in itertools.combinations(replaceable, r):
+            rep_tuple = tuple(comb)
+            rep_set = set(rep_tuple)
+            keep_tuple = tuple(s for s in all_slots if s not in rep_set)
+            if not rep_tuple:
+                lbl = "换牌: 全部保留"
+            else:
+                names = [
+                    by_slot[s].name_zh or by_slot[s].card_id or f"#{s + 1}"
+                    for s in rep_tuple
+                ]
+                lbl = f"换牌: 替换 [{', '.join(names)}]"
+            out.append(
+                GameAction.keep_mulligan(
+                    keep_tuple,
+                    replace_slots=rep_tuple,
+                    label=lbl,
+                )
+            )
+    return tuple(out)
+
+
+def _has_authoritative_power_options(power_options: Any) -> bool:
+    if not isinstance(power_options, dict) or not power_options:
+        return False
+    return any(
+        isinstance(v, dict) and bool(v.get("option_type"))
+        for v in power_options.values()
+    )
+
+
+def _build_entity_lookup(
+    obs: GameObservation,
+) -> dict[int, tuple[EntityRef, CardEntityView]]:
+    lookup: dict[int, tuple[EntityRef, CardEntityView]] = {}
+    me = obs.me
+    opp = obs.opponent
+    if me is not None:
+        if me.hero.entity_id is not None:
+            lookup[int(me.hero.entity_id)] = (
+                EntityRef(
+                    zone="OWN_HERO",
+                    slot=0,
+                    entity_id=me.hero.entity_id,
+                    card_id=me.hero.card_id,
+                    name=me.hero.name_zh or "己方英雄",
+                ),
+                me.hero,
+            )
+        if me.hero_power is not None and me.hero_power.entity_id is not None:
+            lookup[int(me.hero_power.entity_id)] = (
+                EntityRef(
+                    zone="OWN_HERO_POWER",
+                    slot=0,
+                    entity_id=me.hero_power.entity_id,
+                    card_id=me.hero_power.card_id,
+                    name=me.hero_power.name_zh or "英雄技能",
+                ),
+                me.hero_power,
+            )
+        for c in me.hand:
+            if c.entity_id is not None:
+                lookup[int(c.entity_id)] = (
+                    EntityRef(
+                        zone="HAND",
+                        slot=c.slot,
+                        entity_id=c.entity_id,
+                        card_id=c.card_id,
+                        name=c.name_zh,
+                    ),
+                    c,
+                )
+        for m in me.board:
+            if m.entity_id is not None:
+                lookup[int(m.entity_id)] = (
+                    EntityRef(
+                        zone="OWN_BOARD",
+                        slot=m.slot,
+                        entity_id=m.entity_id,
+                        card_id=m.card_id,
+                        name=m.name_zh,
+                    ),
+                    m,
+                )
+    if opp is not None:
+        if opp.hero.entity_id is not None:
+            lookup[int(opp.hero.entity_id)] = (
+                EntityRef(
+                    zone="ENEMY_HERO",
+                    slot=0,
+                    entity_id=opp.hero.entity_id,
+                    card_id=opp.hero.card_id,
+                    name=opp.hero.name_zh or "敌方英雄",
+                ),
+                opp.hero,
+            )
+        for em in opp.board:
+            if em.entity_id is not None:
+                lookup[int(em.entity_id)] = (
+                    EntityRef(
+                        zone="ENEMY_BOARD",
+                        slot=em.slot,
+                        entity_id=em.entity_id,
+                        card_id=em.card_id,
+                        name=em.name_zh,
+                    ),
+                    em,
+                )
+    return lookup
+
+
+def _playable_target_refs(
+    targets_map: Any,
+    lookup: dict[int, tuple[EntityRef, CardEntityView]],
+) -> list[EntityRef]:
+    if not isinstance(targets_map, dict) or not targets_map:
+        return []
+    refs: list[EntityRef] = []
+    for idx in sorted(targets_map.keys()):
+        t_info = targets_map[idx]
+        if not isinstance(t_info, dict):
+            continue
+        err = str(t_info.get("error") or "").strip().upper()
+        if err not in ("", "NONE"):
+            continue
+        t_eid = _parse_entity_id(t_info.get("entity_id"))
+        if t_eid is None:
+            continue
+        hit = lookup.get(t_eid)
+        if hit is not None:
+            refs.append(hit[0])
+    return refs
+
+
+def _enumerate_from_power_options(
+    obs: GameObservation,
+    power_options: dict[str, Any],
+) -> tuple[GameAction, ...]:
+    me = obs.me
+    opp = obs.opponent
+    if me is None or opp is None:
+        return (GameAction.end_turn(),)
+
+    lookup = _build_entity_lookup(obs)
+    board_full = len(me.board) >= 7
+    actions: list[GameAction] = []
+    seen_dicts: set[str] = set()
+
+    def _emit(act: GameAction) -> None:
+        sig = repr((
+            act.type,
+            act.source,
+            act.target,
+            act.board_position,
+            act.choose_one_index,
+            act.choice_slot,
+            act.choice_card_id,
+        ))
+        if sig not in seen_dicts:
+            seen_dicts.add(sig)
+            actions.append(act)
+
+    def _deck_action_for_hand(src_ref: EntityRef, card: CardEntityView) -> Optional[GameAction]:
+        if card.prepareable and me.mana >= card.cost:
+            return GameAction(
+                type="PREPARE_CARD",
+                source=src_ref,
+                label=f"预备 {card.name_zh or card.card_id}",
+            )
+        if card.forgeable and me.mana >= 2:
+            return GameAction(
+                type="FORGE_CARD",
+                source=src_ref,
+                label=f"锻造 {card.name_zh or card.card_id}",
+            )
+        if card.tradeable and me.mana >= 1 and me.deck_count > 0:
+            return GameAction(
+                type="TRADE_CARD",
+                source=src_ref,
+                label=f"交易 {card.name_zh or card.card_id}",
+            )
+        return None
+
+    for raw_eid, opt_root in power_options.items():
+        if not isinstance(opt_root, dict):
+            continue
+        eid = _parse_entity_id(raw_eid)
+        if eid is None or eid not in lookup:
+            continue
+        src_ref, src_view = lookup[eid]
+        raw_records = opt_root.get("option_records") or [opt_root]
+        playable_records = [
+            rec
+            for rec in raw_records
+            if isinstance(rec, dict)
+            and str(rec.get("error") or "").strip().upper() in ("", "NONE")
+        ]
+        if not playable_records:
+            continue
+
+        if src_ref.zone == "HAND":
+            can_play_normally = not (
+                src_view.cost > me.mana
+                or (src_view.card_type in ("MINION", "LOCATION") and board_full)
+            )
+            deck_act = _deck_action_for_hand(src_ref, src_view)
+            if len(playable_records) >= 2 and deck_act is not None:
+                _emit(deck_act)
+            elif len(playable_records) == 1 and not can_play_normally and deck_act is not None:
+                # Only the Trade / Forge secondary option was playable (e.g. 6-cost Tradeable at 2 mana)
+                _emit(deck_act)
+                continue
+
+            play_rec = playable_records[0]
+            pos = len(me.board) if src_view.card_type in ("MINION", "LOCATION") else None
+            choices_map = play_rec.get("choices") or {}
+            if isinstance(choices_map, dict) and choices_map:
+                for sub_idx in sorted(choices_map.keys()):
+                    sub_info = choices_map[sub_idx]
+                    if not isinstance(sub_info, dict):
+                        continue
+                    sub_err = str(sub_info.get("error") or "").strip().upper()
+                    if sub_err not in ("", "NONE"):
+                        continue
+                    sub_cid = str(sub_info.get("card_id") or "")
+                    sub_name = _safe_card_name(sub_cid, str(sub_info.get("name") or ""))
+                    sub_targets = _playable_target_refs(sub_info.get("targets"), lookup)
+                    sub_tag = f"[{sub_name or sub_cid}]" if (sub_name or sub_cid) else f"[#{int(sub_idx) + 1}]"
+                    if sub_targets:
+                        for tgt_ref in sub_targets:
+                            _emit(
+                                GameAction.play_card(
+                                    src_view.slot,
+                                    entity_id=src_view.entity_id,
+                                    card_id=src_view.card_id,
+                                    name=src_view.name_zh,
+                                    target=tgt_ref,
+                                    board_position=pos,
+                                    choose_one_index=int(sub_idx),
+                                    choice_card_id=sub_cid,
+                                    label=f"打出 {src_view.name_zh or src_view.card_id}{sub_tag} -> {tgt_ref.name or tgt_ref.card_id}",
+                                )
+                            )
+                    elif not isinstance(sub_info.get("targets"), dict) or not sub_info.get("targets"):
+                        _emit(
+                            GameAction.play_card(
+                                src_view.slot,
+                                entity_id=src_view.entity_id,
+                                card_id=src_view.card_id,
+                                name=src_view.name_zh,
+                                board_position=pos,
+                                choose_one_index=int(sub_idx),
+                                choice_card_id=sub_cid,
+                                label=f"打出 {src_view.name_zh or src_view.card_id}{sub_tag}",
+                            )
+                        )
+            else:
+                raw_targets = play_rec.get("targets")
+                opt_targets = _playable_target_refs(raw_targets, lookup)
+                if opt_targets:
+                    for tgt_ref in opt_targets:
+                        _emit(
+                            GameAction.play_card(
+                                src_view.slot,
+                                entity_id=src_view.entity_id,
+                                card_id=src_view.card_id,
+                                name=src_view.name_zh,
+                                target=tgt_ref,
+                                board_position=pos,
+                                label=f"打出 {src_view.name_zh or src_view.card_id} -> {tgt_ref.name or tgt_ref.card_id}",
+                            )
+                        )
+                elif not isinstance(raw_targets, dict) or not raw_targets:
+                    _emit(
+                        GameAction.play_card(
+                            src_view.slot,
+                            entity_id=src_view.entity_id,
+                            card_id=src_view.card_id,
+                            name=src_view.name_zh,
+                            board_position=pos,
+                            label=f"打出 {src_view.name_zh or src_view.card_id}",
+                        )
+                    )
+
+        elif src_ref.zone == "OWN_BOARD":
+            for rec in playable_records:
+                choices_map = rec.get("choices") or {}
+                raw_targets = rec.get("targets")
+                opt_targets = _playable_target_refs(raw_targets, lookup)
+                if isinstance(choices_map, dict) and choices_map:
+                    # Old God / Titan / Choose-skill minion abilities: MUST identify by sub-ability `card_id`!
+                    for sub_idx in sorted(choices_map.keys()):
+                        sub_info = choices_map[sub_idx]
+                        if not isinstance(sub_info, dict):
+                            continue
+                        sub_err = str(sub_info.get("error") or "").strip().upper()
+                        if sub_err not in ("", "NONE"):
+                            continue
+                        sub_cid = str(sub_info.get("card_id") or "")
+                        sub_name = _safe_card_name(sub_cid, str(sub_info.get("name") or ""))
+                        raw_sub_targets = sub_info.get("targets")
+                        sub_targets = _playable_target_refs(raw_sub_targets, lookup)
+                        if sub_targets:
+                            for tgt_ref in sub_targets:
+                                _emit(
+                                    GameAction.activate_object(
+                                        src_ref,
+                                        choice_card_id=sub_cid,
+                                        choose_one_index=int(sub_idx),
+                                        target=tgt_ref,
+                                        label=f"激活 {src_view.name_zh or src_view.card_id}[{sub_name or sub_cid}] -> {tgt_ref.name or tgt_ref.card_id}",
+                                    )
+                                )
+                        elif not isinstance(raw_sub_targets, dict) or not raw_sub_targets:
+                            _emit(
+                                GameAction.activate_object(
+                                    src_ref,
+                                    choice_card_id=sub_cid,
+                                    choose_one_index=int(sub_idx),
+                                    label=f"激活 {src_view.name_zh or src_view.card_id}[{sub_name or sub_cid}]",
+                                )
+                            )
+                elif src_view.is_location:
+                    if opt_targets:
+                        for tgt_ref in opt_targets:
+                            _emit(
+                                GameAction.activate_object(
+                                    src_ref,
+                                    target=tgt_ref,
+                                    label=f"激活地标 {src_view.name_zh or src_view.card_id} -> {tgt_ref.name or tgt_ref.card_id}",
+                                )
+                            )
+                    elif not isinstance(raw_targets, dict) or not raw_targets:
+                        _emit(
+                            GameAction.activate_object(
+                                src_ref,
+                                label=f"激活地标 {src_view.name_zh or src_view.card_id}",
+                            )
+                        )
+                elif is_starship_card(src_view.card_id) and (not isinstance(raw_targets, dict) or not raw_targets):
+                    _emit(
+                        GameAction.launch_starship(
+                            src_ref,
+                            label=f"发射星舰 {src_view.name_zh or src_view.card_id}",
+                        )
+                    )
+                else:
+                    for tgt_ref in opt_targets:
+                        if tgt_ref.zone in ("ENEMY_BOARD", "ENEMY_HERO"):
+                            _emit(
+                                GameAction.attack(
+                                    src_ref,
+                                    tgt_ref,
+                                    label=f"{src_view.name_zh or src_view.card_id} -> {tgt_ref.name or tgt_ref.card_id}",
+                                )
+                            )
+
+        elif src_ref.zone == "OWN_HERO":
+            for rec in playable_records:
+                for tgt_ref in _playable_target_refs(rec.get("targets"), lookup):
+                    if tgt_ref.zone in ("ENEMY_BOARD", "ENEMY_HERO"):
+                        _emit(
+                            GameAction.attack(
+                                src_ref,
+                                tgt_ref,
+                                label=f"己方英雄 -> {tgt_ref.name or tgt_ref.card_id}",
+                            )
+                        )
+
+        elif src_ref.zone == "OWN_HERO_POWER":
+            for rec in playable_records:
+                choices_map = rec.get("choices") or {}
+                raw_targets = rec.get("targets")
+                opt_targets = _playable_target_refs(raw_targets, lookup)
+                if isinstance(choices_map, dict) and choices_map:
+                    for sub_idx in sorted(choices_map.keys()):
+                        sub_info = choices_map[sub_idx]
+                        if not isinstance(sub_info, dict):
+                            continue
+                        if str(sub_info.get("error") or "").strip().upper() not in ("", "NONE"):
+                            continue
+                        sub_cid = str(sub_info.get("card_id") or "")
+                        sub_name = _safe_card_name(sub_cid, str(sub_info.get("name") or ""))
+                        sub_targets = _playable_target_refs(sub_info.get("targets"), lookup)
+                        if sub_targets:
+                            for tgt_ref in sub_targets:
+                                _emit(
+                                    GameAction.use_hero_power(
+                                        source=src_ref,
+                                        target=tgt_ref,
+                                        choose_one_index=int(sub_idx),
+                                        choice_card_id=sub_cid,
+                                        label=f"英雄技能[{sub_name or sub_cid}] -> {tgt_ref.name or tgt_ref.card_id}",
+                                    )
+                                )
+                        else:
+                            _emit(
+                                GameAction.use_hero_power(
+                                    source=src_ref,
+                                    choose_one_index=int(sub_idx),
+                                    choice_card_id=sub_cid,
+                                    label=f"英雄技能[{sub_name or sub_cid}]",
+                                )
+                            )
+                elif opt_targets:
+                    for tgt_ref in opt_targets:
+                        _emit(
+                            GameAction.use_hero_power(
+                                source=src_ref,
+                                target=tgt_ref,
+                                label=f"英雄技能 -> {tgt_ref.name or tgt_ref.card_id}",
+                            )
+                        )
+                elif not isinstance(raw_targets, dict) or not raw_targets:
+                    _emit(
+                        GameAction.use_hero_power(
+                            source=src_ref,
+                            label=f"英雄技能 {src_view.name_zh or ''}".strip(),
+                        )
+                    )
+
+    _emit(GameAction.end_turn())
+    return tuple(actions)
+
+
 def enumerate_legal_actions(obs: GameObservation) -> tuple[GameAction, ...]:
     """Enumerate standard pixel-free legal actions for `obs`."""
     if obs.phase == "GAME_OVER" or not obs.is_my_turn:
         return ()
 
     if obs.phase == "MULLIGAN":
-        hand = obs.me.hand if obs.me else ()
-        all_slots = tuple(c.slot for c in hand)
-        keep_low = tuple(c.slot for c in hand if c.is_coin or c.cost <= 3)
-        rep_high = tuple(c.slot for c in hand if not c.is_coin and c.cost > 3)
-        out = [GameAction.keep_mulligan(all_slots, replace_slots=())]
-        if rep_high:
-            out.append(GameAction.keep_mulligan(keep_low, replace_slots=rep_high))
-        return tuple(out)
+        return _enumerate_mulligan_actions(obs)
 
     if obs.phase == "TIMELINE":
         return (
@@ -472,6 +937,8 @@ def observation_from_strategy_state(
             choice_kind = "DISCOVER"
             if isinstance(choice_cards_map, dict) and set(choice_cards_map.values()) == {"TIME_000ta", "TIME_000tb"}:
                 choice_kind = "REWIND"
+            elif _is_assemble_choice_state(state):
+                choice_kind = "ASSEMBLE"
             if raw_choices:
                 for idx, ch in enumerate(raw_choices):
                     cid = str(getattr(ch, "card_id", "") or "")
@@ -513,6 +980,10 @@ def observation_from_strategy_state(
             elif disc_count:
                 for idx in range(int(disc_count)):
                     choice_options.append(ChoiceOptionView(slot=idx))
+            if choice_kind == "DISCOVER":
+                source_cid = str(getattr(state, "general_choice_source_card_id", "") or "")
+                if _is_old_god_skill_choices(source_cid, choice_options):
+                    choice_kind = "OLD_GOD"
 
     total_mana = int(getattr(state, "my_total_mana", 0) or 0)
     used_mana = int(getattr(state, "my_used_mana", 0) or 0)
@@ -596,18 +1067,44 @@ def observation_from_strategy_state(
     )
 
     blocked_raw = set(getattr(state, "blocked_action_keys", ()) or ())
+    blocked_tuples = tuple(
+        tuple(str(part) for part in key)
+        for key in sorted(blocked_raw, key=lambda item: tuple(str(x) for x in item))
+    )
     obs_meta: dict[str, Any] = {"legacy_strategy_state": state}
-    if blocked_raw:
-        obs_meta["blocked_action_keys"] = [
-            [str(part) for part in key]
-            for key in sorted(blocked_raw, key=lambda item: tuple(str(x) for x in item))
-        ]
+    if blocked_tuples:
+        obs_meta["blocked_action_keys"] = [list(k) for k in blocked_tuples]
+
+    gen = int(getattr(state, "game_generation", 0) or 0)
+    rev = int(getattr(state, "log_revision", 0) or 0)
+    turn_val = int(getattr(state, "game_num_turns_in_play", 1) or 1)
+    choice_seq = int(getattr(state, "general_choice_seq", 0) or 0)
+    eff_match_id = match_id or f"gen-{gen}"
+    if phase == "MULLIGAN":
+        hand_sig = ",".join(
+            f"{c.entity_id if c.entity_id is not None else c.slot}:{c.card_id}"
+            for c in my_hand
+        )
+        fingerprint = f"g{gen}:MULLIGAN:{hand_sig}"
+    else:
+        fingerprint = f"g{gen}:t{turn_val}:r{rev}:c{choice_seq}:{phase}"
+
+    power_opts = getattr(state, "power_options", None)
+    use_power_opts = (
+        phase == "MAIN_ACTION"
+        and is_my_turn
+        and _has_authoritative_power_options(power_opts)
+    )
+    legal_source: LegalActionsSource = "power_options" if use_power_opts else "heuristic"
 
     obs = GameObservation(
-        match_id=match_id or f"gen-{getattr(state, 'game_generation', 0)}",
-        log_revision=int(getattr(state, "log_revision", 0) or 0),
+        state_fingerprint=fingerprint,
+        match_id=eff_match_id,
+        log_revision=rev,
+        choice_seq=choice_seq,
+        game_format=_resolve_game_format(state),
         phase=phase,
-        turn=int(getattr(state, "game_num_turns_in_play", 1) or 1),
+        turn=turn_val,
         is_my_turn=is_my_turn,
         rope_remaining_sec=rope_remaining_sec,
         rope_burning=rope_burning,
@@ -617,9 +1114,31 @@ def observation_from_strategy_state(
         opponent=opp_side,
         choice_kind=choice_kind,
         choice_options=tuple(choice_options),
+        legal_actions_source=legal_source,
+        blocked_action_keys=blocked_tuples,
         metadata=obs_meta,
     )
-    legal = enumerate_legal_actions(obs)
+    if use_power_opts and isinstance(power_opts, dict):
+        legal = _enumerate_from_power_options(obs, power_opts)
+    else:
+        legal = enumerate_legal_actions(obs)
+        # Even in heuristic mode, filter out specific entities explicitly marked unplayable in partial mocks
+        if isinstance(power_opts, dict) and power_opts and legal:
+            unplayable_eids = {
+                _parse_entity_id(k)
+                for k, v in power_opts.items()
+                if isinstance(v, dict)
+                and str(v.get("error") or "").strip().upper() not in ("", "NONE")
+            } - {None}
+            if unplayable_eids:
+                legal = tuple(
+                    act
+                    for act in legal
+                    if act.type in ("END_TURN", "CONCEDE", "KEEP_MULLIGAN")
+                    or act.source is None
+                    or act.source.entity_id not in unplayable_eids
+                )
+
     if blocked_raw and legal:
         filtered_legal: list[GameAction] = []
         for act in legal:
@@ -824,6 +1343,19 @@ def game_action_to_proposed_action(action: GameAction, state: Any) -> Optional[P
             target_entity_id=_parse_entity_id(action.target.entity_id) if action.target else None,
         )
 
+    if action.type == "LAUNCH_STARSHIP":
+        src = _entity_ref_to_slot_ref(action.source, state)
+        if src is None:
+            return None
+        return _make_proposed(
+            state,
+            ActionKind.LAUNCH_STARSHIP,
+            raw,
+            source=src,
+            source_name=action.source.name if action.source else None,
+            entity_id=_parse_entity_id(action.source.entity_id) if action.source else None,
+        )
+
     if action.type == "ACTIVATE_OBJECT":
         src = _entity_ref_to_slot_ref(action.source, state)
         if src is None:
@@ -833,10 +1365,16 @@ def game_action_to_proposed_action(action: GameAction, state: Any) -> Optional[P
             return None
         choice_cid = _choice_card_id_of(action)
         kind = ActionKind.USE_LOCATION
-        if choice_cid and src.index is not None:
+        if src.index is not None:
             board = ordered_board(state, "friendly")
-            if 1 <= src.index <= len(board) and getattr(board[src.index - 1], "kind", "") == "minion":
-                kind = ActionKind.USE_MINION_ABILITY
+            if 1 <= src.index <= len(board):
+                b_entry = board[src.index - 1]
+                b_kind = getattr(b_entry, "kind", "")
+                b_cid = str(getattr(getattr(b_entry, "entity", b_entry), "card_id", "") or "")
+                if choice_cid and b_kind == "minion":
+                    kind = ActionKind.USE_MINION_ABILITY
+                elif not choice_cid and action.target is None and b_kind == "minion" and is_starship_card(b_cid):
+                    kind = ActionKind.LAUNCH_STARSHIP
         return _make_proposed(
             state,
             kind,
@@ -877,6 +1415,19 @@ def game_action_to_proposed_action(action: GameAction, state: Any) -> Optional[P
         resolved_cid = str(action.choice_card_id or "")
         if not resolved_cid and isinstance(choice_cards_map, dict):
             resolved_cid = str(choice_cards_map.get(idx) or choice_cards_map.get(str(idx)) or "")
+        if _is_assemble_choice_state(state):
+            asm_name = _safe_card_name(resolved_cid) if resolved_cid else ""
+            asm_raw = f"拼装选 {idx + 1}号位「{asm_name}」" if asm_name else (raw or f"拼装选 {idx + 1}号位")
+            return _make_proposed(
+                state,
+                ActionKind.ASSEMBLE_CHOICE,
+                asm_raw,
+                source=SlotRef("assemble_slot", owner="friendly", index=idx + 1),
+                target=tgt,
+                choice_card_id=resolved_cid or None,
+                target_name=action.target.name if action.target else None,
+                target_entity_id=_parse_entity_id(action.target.entity_id) if action.target else None,
+            )
         display_raw = raw
         if resolved_cid == "TIME_000tb":
             display_raw = "时间线：回溯（点左侧「回溯」）"
@@ -898,3 +1449,41 @@ def game_action_to_proposed_action(action: GameAction, state: Any) -> Optional[P
         )
 
     return None
+
+
+def validate_and_adapt_game_action(
+    action: GameAction,
+    obs: GameObservation,
+    state: Any,
+) -> ProposedAction:
+    """Validate `action` against `obs` and live `state`, raising `ProtocolActionError` on drift or illegality."""
+    for role_label, ref in (("源实体", action.source), ("目标实体", action.target)):
+        if ref is None:
+            continue
+        if ref.entity_id is not None and ref.zone in ("HAND", "OWN_BOARD", "ENEMY_BOARD"):
+            if _entity_ref_to_slot_ref(ref, state) is None:
+                raise ProtocolActionError(
+                    "ENTITY_DRIFTED",
+                    f"{role_label} id={ref.entity_id} 已不在 {ref.zone} 区域，拒绝盲点旧槽位",
+                )
+
+    DecisionSubmission(action=action).resolve_trace(obs)
+
+    if action.type in ("CONCEDE", "KEEP_MULLIGAN"):
+        # Handled outside `RecommendationFlow` (`ClickConcede` / `MulliganFlow`)
+        return _make_proposed(state, ActionKind.END_TURN, action.summary())
+
+    proposed = game_action_to_proposed_action(action, state)
+    if proposed is None:
+        raise ProtocolActionError(
+            "ENTITY_DRIFTED",
+            f"动作实体槽位无法映射到实时盘面: {action.summary()}",
+        )
+
+    blocked = set(getattr(state, "blocked_action_keys", ()) or ())
+    if blocked and proposed.action != ActionKind.END_TURN and proposed_action_identity_key(proposed) in blocked:
+        raise ProtocolActionError(
+            "ILLEGAL_ACTION",
+            f"该动作在本回合已被操作层失败拉黑，禁止重复提交: {action.summary()}",
+        )
+    return proposed

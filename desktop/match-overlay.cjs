@@ -208,7 +208,7 @@ function windowsArenaOverlayLayout(client, frame, gameDisplay, displays, dockRig
   };
 }
 
-function bindMatchOverlay(main, getOverlayIndexPath) {
+function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
   const { BrowserWindow, ipcMain, screen } = require('electron');
   let panel = null;
   let latest = null;
@@ -218,6 +218,24 @@ function bindMatchOverlay(main, getOverlayIndexPath) {
   let pointerTimer = null;
   let interactive = false;
   let expiry = null;
+  let activeSidebarBounds = null;
+
+  function notifySidebarBounds(nextBounds) {
+    const prev = activeSidebarBounds;
+    const changed =
+      Boolean(prev) !== Boolean(nextBounds) ||
+      (prev &&
+        nextBounds &&
+        (prev.x !== nextBounds.x ||
+          prev.y !== nextBounds.y ||
+          prev.width !== nextBounds.width ||
+          prev.height !== nextBounds.height ||
+          prev.dockRight !== nextBounds.dockRight));
+    activeSidebarBounds = nextBounds;
+    if (changed && typeof options.onBoundsChange === 'function') {
+      options.onBoundsChange(nextBounds);
+    }
+  }
 
   // A transparent Electron window still consumes clicks. Only the physical
   // rectangle of the Ant Design stop button should ever receive them.
@@ -262,6 +280,7 @@ function bindMatchOverlay(main, getOverlayIndexPath) {
     latest = null;
     interactive = false;
     stopRect = null;
+    notifySidebarBounds(null);
     if (panel && !panel.isDestroyed()) {
       panel.setIgnoreMouseEvents(true, { forward: true });
       if (process.platform === 'darwin') {
@@ -366,6 +385,24 @@ function bindMatchOverlay(main, getOverlayIndexPath) {
     } else if (process.platform === 'win32') {
       panel.setAlwaysOnTop(true, 'screen-saver');
     }
+    const dockRight = Boolean(latest?.dockRight);
+    if (latest.kind === 'arena' && layout.sidebar) {
+      notifySidebarBounds({
+        x: Math.round(bounds.x + layout.sidebar.left),
+        y: Math.round(bounds.y + layout.sidebar.top),
+        width: Math.round(layout.sidebar.width),
+        height: Math.max(80, Math.min(Math.round(height || layout.sidebar.maxHeight), Math.round(layout.sidebar.maxHeight))),
+        dockRight,
+      });
+    } else {
+      notifySidebarBounds({
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        dockRight,
+      });
+    }
     if (stopRect && latest.automatic) {
       hitTest();
       if (!pointerTimer) {
@@ -400,7 +437,7 @@ function bindMatchOverlay(main, getOverlayIndexPath) {
     position(layout);
   }
 
-  function create(indexHtmlPath) {
+  function create(targetPathOrUrl) {
     ready = false;
     height = 0;
     stopRect = null;
@@ -428,7 +465,10 @@ function bindMatchOverlay(main, getOverlayIndexPath) {
       hide();
     });
     win.webContents.on('render-process-gone', () => win.destroy());
-    win.loadFile(indexHtmlPath).catch(err => {
+    const loadPromise = /^https?:\/\//i.test(String(targetPathOrUrl || ''))
+      ? win.loadURL(targetPathOrUrl)
+      : win.loadFile(targetPathOrUrl);
+    loadPromise.catch(err => {
       console.error('对局浮窗加载失败', err);
       if (!win.isDestroyed()) win.destroy();
     });
@@ -485,6 +525,10 @@ function bindMatchOverlay(main, getOverlayIndexPath) {
     ipcMain.off('hs:match-ready', onReady);
     ipcMain.off('hs:match-layout', onLayout);
   });
+
+  return {
+    getActiveSidebarBounds: () => activeSidebarBounds,
+  };
 }
 
 module.exports = {

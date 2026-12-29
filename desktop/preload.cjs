@@ -8,7 +8,8 @@ const softwareRenderActive = (process.argv || []).includes('--hs-software-render
 const initialAlwaysRunAsAdmin = (process.argv || []).includes('--hs-always-admin=1');
 
 const isOverlay = process.argv.includes('--hs-match-overlay');
-if (process.platform === 'win32' && !isOverlay && location.pathname.endsWith('/splash.html')) {
+const isTrackerOverlay = process.argv.includes('--hs-tracker-overlay');
+if (process.platform === 'win32' && !isOverlay && !isTrackerOverlay && location.pathname.endsWith('/splash.html')) {
   const observer = new PerformanceObserver((list) => {
     if (!list.getEntriesByName('first-contentful-paint').length) return;
     observer.disconnect();
@@ -30,9 +31,38 @@ contextBridge.exposeInMainWorld('hsDesktop', isOverlay ? {
   overlayLayout: (height, stopRect, viewportWidth) =>
     ipcRenderer.send('hs:match-layout', height, stopRect, viewportWidth),
   forceStopBackend: () => ipcRenderer.invoke('hs:force-stop-backend'),
+} : isTrackerOverlay ? {
+  isElectron: true,
+  platform: process.platform,
+  softwareRenderActive,
+  onTrackerOverlay: (receive) => {
+    const handler = (_event, data) => receive(data);
+    ipcRenderer.on('hs:tracker-data', handler);
+    ipcRenderer.send('hs:tracker-ready');
+    return () => ipcRenderer.removeListener('hs:tracker-data', handler);
+  },
+  onTrackerCursor: (receive) => {
+    const handler = (_event, pt) => receive(pt);
+    ipcRenderer.on('hs:tracker-cursor', handler);
+    return () => ipcRenderer.removeListener('hs:tracker-cursor', handler);
+  },
+  trackerDragRects: (rects) => ipcRenderer.send('hs:tracker-drag-rects', rects),
+  trackerCommitOffset: (payload) => ipcRenderer.send('hs:tracker-offset-commit', payload),
+  trackerSecretExclude: (payload) =>
+    ipcRenderer.invoke('hs:rpc', {
+      method: 'POST',
+      path: '/api/tracker/secret-exclude',
+      body: payload || {},
+    }),
 } : {
   isElectron: true,
   updateOverlay: (data) => ipcRenderer.send('hs:match-update', data),
+  updateTrackerOverlay: (data) => ipcRenderer.send('hs:tracker-update', data),
+  onTrackerOffsetCommitted: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('hs:tracker-offset-committed', handler);
+    return () => ipcRenderer.removeListener('hs:tracker-offset-committed', handler);
+  },
   platform: process.platform,
   softwareRenderActive,
   initialAlwaysRunAsAdmin,

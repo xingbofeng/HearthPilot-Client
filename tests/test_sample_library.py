@@ -748,3 +748,133 @@ def test_clear_all_matches_protects_starred_by_default_and_clears_all_when_reque
     assert body2["stats"]["total_matches"] == 0
     assert store.get_match_detail(m_star) is None
     assert store.get_match_detail(m_bench) is None
+
+
+def _make_ongoing_midgame_power_log(src_fixture: Path, dst_log: Path) -> tuple[int, str, str]:
+    """Build an ongoing mid-game `Power.log` with Mulligan (T0) + PLAY blocks (T3, T5) stopping at T7."""
+    from hpc_operator.telemetry.sample_library.importer import (
+        find_create_game_offsets,
+        parse_power_log_game_slice,
+    )
+
+    lines_out: list[str] = []
+    injected = False
+    for raw in src_fixture.read_text(encoding="utf-8").splitlines():
+        if not injected and "TAG_CHANGE Entity=GameEntity tag=TURN value=7" in raw:
+            lines_out.extend(
+                [
+                    "D 23:00:12.0000000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=3 ",
+                    "D 23:00:12.0000001 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=[entityName=激活 id=31 zone=HAND zonePos=1 cardId=CORE_EX1_169 player=1] EffectCardId=System.Collections.Generic.List`1[System.String] EffectIndex=0 Target=0 SubOption=-1 ",
+                    "D 23:00:12.0000002 GameState.DebugPrintPower() - BLOCK_END",
+                    "D 23:00:18.0000000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=5 ",
+                    "D 23:00:18.0000001 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=[entityName=野性成长 id=32 zone=HAND zonePos=2 cardId=EDR_270 player=1] EffectCardId=System.Collections.Generic.List`1[System.String] EffectIndex=0 Target=0 SubOption=-1 ",
+                    "D 23:00:18.0000002 GameState.DebugPrintPower() - BLOCK_END",
+                ]
+            )
+            injected = True
+        lines_out.append(raw)
+    dst_log.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+    offs = find_create_game_offsets(dst_log, max_games=1)
+    assert offs
+    parsed = parse_power_log_game_slice(dst_log, offs[0][0], offs[0][1])
+    assert parsed["is_end"] is False
+    assert len(parsed["steps"]) >= 3
+    return int(parsed["cur_turn"] or 7), str(parsed["my_class"]), str(parsed["opp_class"])
+
+
+def test_mid_game_live_join_backfills_early_turns_from_ongoing_power_log(tmp_path: Path) -> None:
+    """Starting live capture mid-match automatically backfills Mulligan & Turn-1+ prefix from active Power.log."""
+    fixture_log = REPO_ROOT / "tests" / "fixtures" / "standard_cthun_druid_match.power.log"
+    ongoing_log = tmp_path / "ongoing_midgame.power.log"
+    cur_turn, my_cls, opp_cls = _make_ongoing_midgame_power_log(fixture_log, ongoing_log)
+    join_turn = max(5, cur_turn)
+
+    store = SampleLibraryStore(root_dir=tmp_path / "bf_lib", power_log_path=ongoing_log)
+    st = _make_fake_strategy_state(gen=1, turn=join_turn, rev=88)
+    st.my_hero.hero_class = my_cls
+    st.my_hero.card_id = ""
+    st.oppo_hero.hero_class = opp_cls
+    st.oppo_hero.card_id = ""
+
+    mid = record_pilot_step(
+        state=st,
+        strategy_key="hearthpilot:主厨德",
+        deck_name="主厨德",
+        action_text="使用英雄技能",
+        winrate=61.5,
+        store=store,
+    )
+    assert mid is not None
+    summary = finalize_live_match(won=True, source_mode="auto", store=store)
+    assert summary is not None
+    assert "backfilled_prefix" in summary["quality_tags"]
+    assert "mid_game_join" not in summary["quality_tags"]
+
+    det = store.get_match_detail(mid)
+    assert det is not None
+    steps = det["steps"]
+    assert len(steps) >= 4
+    # Step 1 is the backfilled Mulligan / Turn-1 action rather than jumping directly to join_turn!
+    assert steps[0]["step_index"] == 1
+    assert steps[0]["phase"] == "MULLIGAN" or steps[0]["turn"] <= 2
+    assert steps[-1]["action_text"] == "使用英雄技能"
+    assert steps[-1]["winrate"] == 61.5
+    assert [s["step_index"] for s in steps] == list(range(1, len(steps) + 1))
+
+
+def test_hot_restart_resumes_incomplete_first_half_into_single_complete_match(tmp_path: Path) -> None:
+    """When a session stops/restarts mid-match, resuming merges the INCOMPLETE first half without splitting."""
+    fixture_log = REPO_ROOT / "tests" / "fixtures" / "standard_cthun_druid_match.power.log"
+    ongoing_log = tmp_path / "ongoing_resume.power.log"
+    cur_turn, my_cls, opp_cls = _make_ongoing_midgame_power_log(fixture_log, ongoing_log)
+    resume_turn = max(5, cur_turn)
+
+    store = SampleLibraryStore(root_dir=tmp_path / "resume_lib", power_log_path=ongoing_log)
+
+    # First half: live recording at T1, then interrupted/restarted as INCOMPLETE
+    st_t1 = _make_fake_strategy_state(gen=1, turn=1, rev=10)
+    st_t1.my_hero.hero_class = my_cls
+    st_t1.my_hero.card_id = ""
+    st_t1.oppo_hero.hero_class = opp_cls
+    st_t1.oppo_hero.card_id = ""
+    mid_first = record_pilot_step(
+        state=st_t1,
+        strategy_key="hearthpilot:主厨德",
+        deck_name="主厨德",
+        action_text="打出激活",
+        winrate=57.2,
+        store=store,
+    )
+    assert mid_first is not None
+    finalize_live_match(result="INCOMPLETE", source_mode="auto", store=store)
+    assert store.storage_stats()["total_matches"] == 1
+
+    # Second half (e.g. after backend hot-reload): resumes on `resume_turn` with new gen=1 session
+    st_resume = _make_fake_strategy_state(gen=2, turn=resume_turn, rev=99)
+    st_resume.my_hero.hero_class = my_cls
+    st_resume.my_hero.card_id = ""
+    st_resume.oppo_hero.hero_class = opp_cls
+    st_resume.oppo_hero.card_id = ""
+    mid_second = record_pilot_step(
+        state=st_resume,
+        strategy_key="hearthpilot:主厨德",
+        deck_name="主厨德",
+        action_text="结束回合",
+        winrate=66.4,
+        store=store,
+    )
+    assert mid_second is not None
+    summary = finalize_live_match(won=True, source_mode="auto", store=store)
+    assert summary is not None
+
+    # The temporary INCOMPLETE split fragment must be superseded into 1 unified WON match
+    assert store.storage_stats()["total_matches"] == 1
+    assert store.get_match_detail(mid_first) is None
+
+    det = store.get_match_detail(mid_second)
+    assert det is not None
+    assert det["result"] == "WON"
+    assert "resumed_session" in det["quality_tags"]
+    assert any(s.get("winrate") == 57.2 for s in det["steps"])
+    assert det["steps"][-1]["winrate"] == 66.4
+    assert det["steps"][0]["turn"] <= 1

@@ -26,7 +26,10 @@ from .hsbox_draft import (
     HsBoxCardRec,
     HsBoxHeroStat,
 )
+from .ingame_discover import explain_draft_synergies, score_ingame_discover
+from .mulligan_advisor import advise_deck_mulligan, classify_hero_power_threat
 from .scorer import PublicArenaDraftStrategy
+from .threat_watch import predict_arena_next_turn_threats
 
 __all__ = [
     "ARENA_CLASSES",
@@ -46,8 +49,13 @@ __all__ = [
     "HsBoxHeroStat",
     "HsReplayArenaStatsFeed",
     "PublicArenaDraftStrategy",
+    "advise_deck_mulligan",
+    "classify_hero_power_threat",
     "default_arena_stats_feed",
     "default_firestone_arena_feed",
+    "explain_draft_synergies",
     "parse_firestone_arena_payload",
     "parse_hsreplay_arena_payload",
+    "predict_arena_next_turn_threats",
+    "score_ingame_discover",
 ]

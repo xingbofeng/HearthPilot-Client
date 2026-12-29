@@ -184,12 +184,12 @@ def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("varint_truncated")
 
 
-def decode_hearthstone_deckstring(
+def decode_hearthstone_deckstring_full(
     deckstring: str,
     *,
     dbf_to_card_id: Optional[dict[int, str]] = None,
-) -> Optional[tuple[str, list[str]]]:
-    """Decode a Hearthstone Base64 Deckstring (`AAE...`) into `(hero_card_id, expanded_card_ids)`."""
+) -> Optional[dict[str, Any]]:
+    """Decode a Hearthstone Base64 Deckstring (`AAE...`) including optional Sideboards (E.T.C. / Zilliax 3000)."""
     raw_code = str(deckstring or "").strip()
     if not raw_code:
         return None
@@ -202,7 +202,7 @@ def decode_hearthstone_deckstring(
         version, pos = _read_varint(buf, pos)
         if version != 1:
             return None
-        _fmt, pos = _read_varint(buf, pos)
+        fmt_code, pos = _read_varint(buf, pos)
         num_heroes, pos = _read_varint(buf, pos)
         hero_dbfs: list[int] = []
         for _ in range(num_heroes):
@@ -218,8 +218,28 @@ def decode_hearthstone_deckstring(
         for _ in range(num_multi):
             c_dbf, pos = _read_varint(buf, pos)
             c_num, pos = _read_varint(buf, pos)
-            if 0 < c_num <= 30:
+            if 0 < c_num <= 40:
                 card_entries.append((c_dbf, c_num))
+        sideboard_entries: list[tuple[int, int, int]] = []
+        if pos < len(buf):
+            has_sb, pos = _read_varint(buf, pos)
+            if has_sb == 1:
+                for fixed_sb in (1, 2):
+                    if pos >= len(buf):
+                        break
+                    sb_cnt, pos = _read_varint(buf, pos)
+                    for _ in range(sb_cnt):
+                        s_dbf, pos = _read_varint(buf, pos)
+                        owner_dbf, pos = _read_varint(buf, pos)
+                        sideboard_entries.append((s_dbf, owner_dbf, fixed_sb))
+                if pos < len(buf):
+                    sb_multi, pos = _read_varint(buf, pos)
+                    for _ in range(sb_multi):
+                        s_dbf, pos = _read_varint(buf, pos)
+                        s_num, pos = _read_varint(buf, pos)
+                        owner_dbf, pos = _read_varint(buf, pos)
+                        if 0 < s_num <= 10:
+                            sideboard_entries.append((s_dbf, owner_dbf, s_num))
     except Exception:
         return None
 
@@ -244,7 +264,36 @@ def decode_hearthstone_deckstring(
             cards_out.extend([cid] * count)
     if not cards_out:
         return None
-    return hero_card_id, cards_out
+
+    sideboards_out: list[dict[str, Any]] = []
+    for s_dbf, owner_dbf, s_cnt in sideboard_entries:
+        s_cid = lookup.get(s_dbf, "")
+        o_cid = lookup.get(owner_dbf, "")
+        if s_cid:
+            sideboards_out.append({
+                "card_id": s_cid,
+                "owner_card_id": o_cid,
+                "count": int(s_cnt),
+            })
+
+    return {
+        "hero_card_id": hero_card_id,
+        "format_code": int(fmt_code),
+        "cards": cards_out,
+        "sideboards": sideboards_out,
+    }
+
+
+def decode_hearthstone_deckstring(
+    deckstring: str,
+    *,
+    dbf_to_card_id: Optional[dict[int, str]] = None,
+) -> Optional[tuple[str, list[str]]]:
+    """Decode a Hearthstone Base64 Deckstring (`AAE...`) into `(hero_card_id, expanded_card_ids)`."""
+    full = decode_hearthstone_deckstring_full(deckstring, dbf_to_card_id=dbf_to_card_id)
+    if full is None:
+        return None
+    return str(full["hero_card_id"]), list(full["cards"])
 
 
 def read_arena_deck_from_decks_log(

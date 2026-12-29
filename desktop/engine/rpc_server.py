@@ -63,8 +63,11 @@ if os.name == "nt" and os.getenv("HPC_RUNTIME"):
         sys.stderr.write(f"[WARN] CUDA overlay activation failed, falling back to CPU: {_cuda_exc}\n")
 
 from hpc_operator.perception import hs_logging, version
+from hpc_operator.runtime.local_ipc import LocalEngineIpcServer
 
-from engine import arena, automation, plugins, resident, samples, schedule, settings, state, system, training
+from engine import agent, arena, automation, plugins, resident, samples, schedule, settings, state, system, tracker, training
+
+_LOCAL_IPC_SERVER: Optional[LocalEngineIpcServer] = None
 
 
 def _q_first(query: dict[str, Any], key: str, default: str = "") -> str:
@@ -135,6 +138,10 @@ def dispatch_request(
                 return system.api_macos_permissions(), 200
             if path == "/api/plugins":
                 return plugins.api_plugins_overview(), 200
+            if path == "/api/agent/status":
+                return agent.api_agent_status(), 200
+            if path == "/api/agent/llm_config":
+                return agent.api_agent_get_llm_config(), 200
             if path == "/api/arena/status":
                 return arena.api_arena_status(warm_ocr=_q_first(q, "warm_ocr") == "1"), 200
             if path == "/api/training/overview":
@@ -187,6 +194,14 @@ def dispatch_request(
                 return samples.api_sample_detail(_q_first(q, "id"), max_steps=max_st)
             if path == "/api/samples/handoff":
                 return samples.api_sample_training_handoff(_q_first(q, "id"))
+            if path == "/api/tracker/state":
+                return tracker.api_tracker_state(), 200
+            if path == "/api/tracker/dashboard":
+                return tracker.api_tracker_dashboard(q), 200
+            if path == "/api/tracker/arena-high-wins":
+                return tracker.api_tracker_arena_high_wins(q), 200
+            if path == "/api/tracker/standard-meta-decks":
+                return tracker.api_tracker_standard_meta_decks(q), 200
             if path == "/api/release/latest":
                 return system.api_check_release_update()
             return {"ok": False, "error": f"未知接口: GET {path}"}, 404
@@ -201,6 +216,8 @@ def dispatch_request(
                 return settings.api_custom_pilots_delete(_q_first(q, "id") or str(payload.get("id") or ""))
             if path == "/api/samples":
                 return samples.api_samples_delete(payload, q)
+            if path == "/api/tracker/history":
+                return tracker.api_tracker_clear_history(), 200
             return {"ok": False, "error": f"未知接口: DELETE {path}"}, 404
 
         if verb == "POST":
@@ -342,6 +359,24 @@ def dispatch_request(
                 return plugins.api_plugins_reload(payload)
             if path == "/api/plugins/remove":
                 return plugins.api_plugins_remove(payload)
+            if path == "/api/plugins/dry_run":
+                return agent.api_plugins_dry_run(payload)
+            if path == "/api/plugins/scaffold":
+                return agent.api_plugins_scaffold(payload)
+            if path == "/api/plugins/sim_eval":
+                return agent.api_plugins_sim_eval(payload)
+            if path == "/api/agent/config":
+                return agent.api_agent_save_config(payload)
+            if path == "/api/agent/install_mcp":
+                return agent.api_agent_install_mcp(payload)
+            if path == "/api/agent/llm_config":
+                return agent.api_agent_save_llm_config(payload)
+            if path == "/api/agent/wait_turn":
+                return agent.api_agent_wait_turn(payload)
+            if path == "/api/agent/submit_action":
+                return agent.api_agent_submit_action(payload)
+            if path == "/api/agent/sync_plugin":
+                return agent.api_agent_sync_plugin(payload)
             if path == "/api/arena/config":
                 return arena.api_arena_save_config(payload), 200
             if path == "/api/arena/stats/refresh":
@@ -368,6 +403,14 @@ def dispatch_request(
                 return samples.api_samples_import_power_log(payload)
             if path == "/api/samples/benchmark":
                 return samples.api_samples_benchmark_run(payload)
+            if path == "/api/tracker/config":
+                return tracker.api_tracker_config(payload), 200
+            if path == "/api/tracker/reset-positions":
+                return tracker.api_tracker_reset_positions(), 200
+            if path == "/api/tracker/secret-exclude":
+                return tracker.api_tracker_secret_exclude(payload), 200
+            if path == "/api/tracker/resolve-replay":
+                return tracker.api_tracker_resolve_replay(payload), 200
             return {"ok": False, "error": f"未知接口: POST {path}"}, 404
 
         return {"ok": False, "error": f"不支持的方法: {verb}"}, 405
@@ -377,8 +420,14 @@ def dispatch_request(
 
 
 def _start_background_services() -> None:
+    global _LOCAL_IPC_SERVER
     os.chdir(state.ROOT)
     state.SERVER_STARTED_AT = time.time()
+    try:
+        _LOCAL_IPC_SERVER = LocalEngineIpcServer(dispatch_request)
+        _LOCAL_IPC_SERVER.start()
+    except Exception as _ipc_exc:
+        state.log("WARN", f"启动本地私有 Agent IPC 通道失败（不影响桌面主功能）：{_ipc_exc}")
     if sys.platform == "win32":
         try:
             from hpc_operator.viewport import display_mapping
@@ -541,6 +590,11 @@ def serve_stdio() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if _LOCAL_IPC_SERVER is not None:
+            try:
+                _LOCAL_IPC_SERVER.close()
+            except Exception:
+                pass
         pool.shutdown(wait=False, cancel_futures=True)
         system.self_shutdown(keep_intent=False)
     return 0

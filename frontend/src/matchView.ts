@@ -151,7 +151,7 @@ export function matchView(status: StatusSnapshot | null, logs: LogEntry[]) {
     ? String(match.combat_strategy || status.arena?.combat_strategy || status.strategy?.key || 'rule:midrange')
     : status.strategy.key;
   const isBoxMode = effectiveStrategyKey === 'hsbox';
-  const isSdkStrategy = /^(?:rule|ext|http):/.test(effectiveStrategyKey);
+  const isSdkStrategy = /^(?:rule|ext|http|agent):/.test(effectiveStrategyKey);
   const arenaHero = status.arena?.hero_class_zh ? `竞技场 · ${status.arena.hero_class_zh}` : '竞技场对战';
   const boxModeSuffix = status.box_dom?.enabled === false ? '盒子 OCR' : '盒子 DOM';
   const deckLabel = isArenaMatch
@@ -162,10 +162,12 @@ export function matchView(status: StatusSnapshot | null, logs: LogEntry[]) {
       ? boxModeSuffix
       : isSdkStrategy && status.strategy?.label
         ? status.strategy.label
-            .replace(/^(?:外部策略|内置规则|远程策略)\s*·\s*/, '')
+            .replace(/^(?:外部策略|内置规则|远程策略|Coding\s*Agent)\s*·\s*/i, '')
             .replace(/\s+v\d[\w.-]*$/, '')
-            .trim() || effectiveStrategyKey
-        : effectiveStrategyKey.replace(/^hearthpilot:/, '');
+            .trim() || (effectiveStrategyKey.startsWith('agent:') ? '本地 MCP 实时接管' : effectiveStrategyKey)
+        : effectiveStrategyKey.startsWith('agent:')
+          ? '本地 MCP 实时接管'
+          : effectiveStrategyKey.replace(/^hearthpilot:/, '');
   const stopAfterGame = Boolean(
     isArenaMatch ? (match.stop_after_game ?? status.arena?.stop_after_game) : status.stop_after_game
   );

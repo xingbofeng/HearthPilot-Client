@@ -495,6 +495,50 @@ def is_window_frontmost(window_id: int) -> bool:
     return False
 
 
+_OVERLAY_VIS_CACHE: dict[int, tuple[float, bool]] = {}
+
+
+def is_window_visible_for_overlay(window_id: int) -> bool:
+    """Return True when Hearthstone is frontmost OR visible on the active Space while our host app is frontmost."""
+    if not is_macos() or not window_id:
+        return False
+    if is_window_frontmost(window_id):
+        return True
+    wid = int(window_id)
+    now = time.monotonic()
+    cached = _OVERLAY_VIS_CACHE.get(wid)
+    if cached is not None and (now - cached[0]) < 0.25:
+        return cached[1]
+    res = False
+    try:
+        import Quartz  # type: ignore[import-not-found]
+
+        raw_list = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        ) or []
+        top_owner = ""
+        hs_on_active_space = False
+        for info in raw_list:
+            if int(info.get("kCGWindowLayer", -1)) != 0:
+                continue
+            if float(info.get("kCGWindowAlpha", 1.0)) <= 0.01:
+                continue
+            b = info.get("kCGWindowBounds") or {}
+            if float(b.get("Width", 0.0)) < 200.0 or float(b.get("Height", 0.0)) < 200.0:
+                continue
+            if not top_owner:
+                top_owner = str(info.get("kCGWindowOwnerName") or "").strip().lower()
+            if int(info.get("kCGWindowNumber", 0)) == wid and info.get("kCGWindowIsOnscreen") is not False:
+                hs_on_active_space = True
+        if hs_on_active_space and any(k in top_owner for k in ("electron", "hearthpilot")):
+            res = True
+    except Exception:
+        res = False
+    _OVERLAY_VIS_CACHE[wid] = (now, res)
+    return res
+
+
 def activate_window(window_id: int, *, settle_seconds: float = 0.12) -> bool:
     """Bring Hearthstone to front reliably on macOS 14/15+, waiting for Fullscreen Space slide transitions."""
     if not is_macos() or not window_id:

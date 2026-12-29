@@ -274,6 +274,13 @@ export interface StatusSnapshot {
     message?: string;
   };
   arena?: ArenaBriefStatus;
+  tracker?: {
+    enabled: boolean;
+    running: boolean;
+    in_game: boolean;
+    is_arena: boolean;
+    mode_label: string;
+  };
 }
 
 export type ArenaMode = 'underground' | 'normal';
@@ -341,7 +348,9 @@ export interface ArenaBriefStatus {
           Pick<
             ArenaCandidateEvalItem,
             'base_score' | 'curve_delta' | 'synergy_delta' | 'fit_notes' | 'class_rank' | 'package_cards' | 'cost' | 'source' | 'source_scores' | 'win_rate_metric' | 'data_source_note'
-          >
+          > & {
+            synergy_partners?: Array<{ card_id: string; name_zh: string; cost: number; reason: string }>;
+          }
         >
     >;
   } | null;
@@ -1290,6 +1299,16 @@ export interface SampleHandCard {
   name_zh: string;
   card_type?: string;
   cost: number;
+  atk?: number;
+  hp?: number;
+  durability?: number;
+  taunt?: boolean;
+  divine_shield?: boolean;
+  reborn?: boolean;
+  poisonous?: boolean;
+  windfury?: boolean;
+  rush?: boolean;
+  charge?: boolean;
   can_use?: boolean;
   is_coin?: boolean;
 }
@@ -1389,10 +1408,15 @@ export interface SampleTrainingHandoff {
 
 export interface SampleBenchmarkRunResponse {
   ok: boolean;
+  strategy?: string;
   strategy_key?: string;
+  baseline?: string;
   total_cases?: number;
   same_count?: number;
+  same_as_recorded_count?: number;
+  same_as_baseline_count?: number;
   changed_count?: number;
+  avg_latency_ms?: number;
   cases?: Array<{
     match_id: string;
     turn: number;
@@ -1402,10 +1426,752 @@ export interface SampleBenchmarkRunResponse {
     recorded_winrate: number | null;
     benchmark_action: string;
     benchmark_winrate: number | null;
+    baseline_action?: string;
+    baseline_winrate?: number | null;
+    same_as_baseline?: boolean;
     reason: string;
     same_action: boolean;
     changed_from_blunder: boolean;
     latency_ms: number;
   }>;
+  error_code?: string;
+  error?: string;
+}
+
+// ============================================================
+// Pure-Log Deck Tracker, Matchup Analytics & Arena Reference
+// ============================================================
+
+export interface TrackerConfig {
+  enabled: boolean;
+  show_player_deck: boolean;
+  show_opponent_deck: boolean;
+  show_opponent_hand: boolean;
+  show_secrets: boolean;
+  show_counters: boolean;
+  show_graveyard: boolean;
+  show_lethal: boolean;
+  show_turn_timer: boolean;
+  show_arena_discover: boolean;
+  show_mulligan_advisor: boolean;
+  show_arena_threats: boolean;
+  show_archetype: boolean;
+  show_drawn_cards: boolean;
+  show_hover_preview: boolean;
+  auto_archive_replay: boolean;
+  compact: boolean;
+  opacity: number;
+  scale: number;
+  unlocked: boolean;
+  left_offset: { x: number; y: number };
+  right_offset: { x: number; y: number };
+}
+
+export interface TrackerRelatedCard {
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  status: 'taken' | 'used' | 'ready' | 'info' | string;
+  status_label: string;
+}
+
+export interface TrackerCardRow {
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  count: number;
+  initial_count?: number;
+  rarity: string;
+  card_class?: string;
+  card_type?: string;
+  drawn_out?: boolean;
+  created_in_deck?: boolean;
+  created?: boolean;
+  races?: string[];
+  spell_school?: string;
+  mechanics?: string[];
+  referenced_tags?: string[];
+  has_deathrattle?: boolean;
+  text_hint?: string;
+  is_hazard?: boolean;
+  predicted_unseen?: boolean;
+  expected_count?: number;
+  related_cards?: TrackerRelatedCard[];
+}
+
+export interface TrackerOpponentHandSlot {
+  slot: number;
+  zone_pos: number;
+  entity_id: string;
+  short_label: string;
+  turn_entered: number;
+  mulligan_kept: boolean;
+  is_coin: boolean;
+  created: boolean;
+  created_by_card_id: string;
+  created_by_name: string;
+  returned_to_hand: boolean;
+  forged: boolean;
+  traded: boolean;
+  dredged: boolean;
+  card_id: string;
+  name_zh: string;
+  base_cost?: number | null;
+  cost: number | null;
+  cost_delta?: number;
+  atk_buff?: number;
+  hp_buff?: number;
+  buff_summary?: string;
+  tags: string[];
+}
+
+export interface TrackerOpponentHazards {
+  total: number;
+  draw_1_pct: number;
+  items: Array<{ name_zh: string; count: number }>;
+  summary: string;
+}
+
+export interface TrackerOpponentLethalThreat {
+  danger_level: 'safe' | 'critical' | 'lethal' | string;
+  total_threat: number;
+  board_attack_raw: number;
+  board_net_face: number;
+  known_hand_burst: number;
+  hero_power_damage: number;
+  known_burst_cards: string[];
+  taunt_count: number;
+  taunt_absorbed: number;
+  my_effective_hp: number;
+  net_hp_after: number;
+  my_protected: boolean;
+  oppo_next_mana: number;
+  summary: string;
+}
+
+export interface TrackerSecretCandidate {
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  secret_class: string;
+  eliminated: boolean;
+  manual_excluded?: boolean;
+  reason: string;
+  trigger_hint?: string;
+  prob_pct?: number;
+}
+
+export interface TrackerSecretSlot {
+  slot: number;
+  entity_id: string;
+  secret_class: string;
+  turn_played: number;
+  possible_count: number;
+  total_pool: number;
+  candidates: TrackerSecretCandidate[];
+  test_advice?: string;
+}
+
+export interface TrackerArenaThreat {
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  rarity: string;
+  threat_tag: string;
+  pick_rate: number;
+  drawn_win_rate: number;
+  oppo_next_mana: number;
+}
+
+export interface TrackerTutorPool {
+  label: string;
+  total_matches: number;
+  items: Array<{
+    card_id: string;
+    name_zh: string;
+    cost: number;
+    count: number;
+    prob_pct: number;
+  }>;
+}
+
+export interface TrackerDiscoverCard {
+  slot: number;
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  rarity?: string;
+  base_score: number;
+  final_score: number;
+  base_winrate: number | null;
+  inclusion_rate?: number | null;
+  sample_games?: number;
+  curve_delta: number;
+  synergy_delta: number;
+  tactical_delta?: number;
+  fit_notes?: string[];
+  fact_tags: Array<{ label: string; tone: string }>;
+  tutor_pool?: TrackerTutorPool | null;
+  chosen: boolean;
+}
+
+export interface TrackerGraveyardMinion {
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  atk?: number;
+  hp?: number;
+  rarity?: string;
+  card_class?: string;
+  count: number;
+  resurrect_pct?: number;
+  has_deathrattle?: boolean;
+  has_reborn?: boolean;
+  races?: string[];
+  races_zh?: string[];
+}
+
+export interface TrackerGraveyardSpell {
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  rarity?: string;
+  card_class?: string;
+  spell_school?: string;
+  spell_school_zh?: string;
+  count: number;
+  pool_pct?: number;
+}
+
+export interface TrackerBurnedDiscardedItem {
+  entity_id: string;
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  rarity?: string;
+  card_class?: string;
+  kind: 'burned' | 'discarded' | string;
+  kind_zh: string;
+  turn: number;
+}
+
+export interface TrackerLethalSnapshot {
+  is_my_turn: boolean;
+  my_board_attack: number;
+  my_rush_attack: number;
+  my_next_turn_board_attack: number;
+  oppo_board_attack: number;
+  my_effective_hp: number;
+  enemy_hp: number;
+  enemy_armor: number;
+  enemy_effective_hp: number;
+  enemy_immune: boolean;
+  enemy_taunt_count: number;
+  enemy_taunt_hp: number;
+  enemy_taunts_summary: string;
+  available_mana: number;
+  coin_count: number;
+  spell_power: number;
+  hand_burst: number;
+  hero_power_burst: number;
+  max_total_damage: number;
+  missing_damage: number;
+  is_lethal: boolean;
+  steps: string[];
+}
+
+export interface TrackerMulliganCard {
+  slot: number;
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  verdict: string;
+  verdict_zh: string;
+  tone: string;
+  reason: string;
+}
+
+export interface TrackerOrderedDeckCard {
+  card_id: string;
+  name_zh: string;
+  cost: number;
+  rarity: string;
+  card_class?: string;
+  position: number;
+}
+
+export interface TrackerSnapshot {
+  in_game: boolean;
+  game_generation: number;
+  game_type?: string;
+  format_type?: string;
+  mode_label?: string;
+  is_arena?: boolean;
+  turn?: number;
+  is_my_turn?: boolean;
+  going_first?: boolean | null;
+  player: {
+    hero_class: string;
+    hero_class_zh: string;
+    deck_name: string;
+    deck_code: string;
+    deck_resolved: boolean;
+    deck_inferred?: boolean;
+    deck_size: number;
+    cards: TrackerCardRow[];
+    sideboards?: Array<{
+      card_id: string;
+      owner_card_id: string;
+      count: number;
+      name_zh: string;
+      cost: number;
+      rarity: string;
+      taken?: boolean;
+    }>;
+    odds: {
+      deck_size: number;
+      hand_count?: number;
+      overdraw_risk?: boolean;
+      hazard_count?: number;
+      hazard_draw_1_pct?: number;
+      draw_1_pct: number;
+      draw_2_pct: number;
+      minions_left: number;
+      spells_left: number;
+      weapons_left: number;
+      locations_left: number;
+      highlander_active: boolean;
+      duplicate_names: string[];
+      next_fatigue: number;
+      my_board_attack: number;
+      oppo_board_attack: number;
+      mana_curve: Record<string, number>;
+      top_cards?: TrackerOrderedDeckCard[];
+      bottom_cards?: TrackerOrderedDeckCard[];
+    };
+  };
+  opponent: {
+    hero_class: string;
+    hero_class_zh: string;
+    hand_count: number;
+    deck_size: number;
+    has_coin?: boolean;
+    coin_count?: number;
+    hand_slots: TrackerOpponentHandSlot[];
+    cards: TrackerCardRow[];
+    hazards?: TrackerOpponentHazards;
+    lethal_threat?: TrackerOpponentLethalThreat;
+    secrets: {
+      active_count: number;
+      secrets?: TrackerSecretSlot[];
+      merged_candidates: TrackerSecretCandidate[];
+      test_advice?: string;
+      has_manual_excludes?: boolean;
+    };
+    archetype: {
+      name: string;
+      confidence_pct: number;
+      matched_cards: number;
+      seen_cards: number;
+      is_highlander?: boolean;
+      sample_games: number;
+      winrate: number;
+      source: string;
+      deck_code?: string;
+      key_cards: Array<{ card_id: string; name_zh: string; cost: number }>;
+      predicted_deck?: Array<{
+        card_id: string;
+        name_zh: string;
+        cost: number;
+        rarity: string;
+        card_class?: string;
+        expected_count: number;
+        seen_count: number;
+        remaining_count: number;
+        related_cards?: TrackerRelatedCard[];
+      }>;
+    } | null;
+    arena_wins: number | null;
+    arena_losses: number | null;
+    arena_threats: TrackerArenaThreat[];
+  };
+  counters: Array<{
+    key: string;
+    label: string;
+    value: string;
+    detail: string;
+    tone: string;
+  }>;
+  graveyard: {
+    my_minions: TrackerGraveyardMinion[];
+    my_minion_total: number;
+    oppo_minions: TrackerGraveyardMinion[];
+    oppo_minion_total: number;
+    my_spells?: TrackerGraveyardSpell[];
+    oppo_spells?: TrackerGraveyardSpell[];
+    my_spells_total: number;
+    oppo_spells_total: number;
+    my_spell_schools: string[];
+    oppo_spell_schools: string[];
+    my_burned_discarded?: TrackerBurnedDiscardedItem[];
+    oppo_burned_discarded?: TrackerBurnedDiscardedItem[];
+    my_loss_total?: number;
+    oppo_loss_total?: number;
+  };
+  lethal?: TrackerLethalSnapshot;
+  turn_timer: {
+    active: boolean;
+    is_my_turn: boolean;
+    turn: number;
+    limit_sec: number;
+    elapsed_sec: number;
+    remaining_sec: number;
+    rope_warning: boolean;
+    my_total_sec: number;
+    oppo_total_sec: number;
+  };
+  discover: {
+    active: boolean;
+    is_arena?: boolean;
+    mode_badge?: string;
+    available_mana?: number;
+    source_card_id?: string;
+    tactical_note?: string;
+    tutor_pool?: TrackerTutorPool | null;
+    cards: TrackerDiscoverCard[];
+  } | null;
+  mulligan: {
+    active: boolean;
+    going_first: boolean;
+    oppo_hero_power_threat?: { kind: string; damage: number; label: string };
+    cards: TrackerMulliganCard[];
+  } | null;
+}
+
+export interface TrackerOverlayLayout {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  compact: boolean;
+  scale: number;
+  leftDockedOutside?: boolean;
+  rightDockedOutside?: boolean;
+  leftPanel: {
+    left: number;
+    top: number;
+    bottom?: number;
+    anchorBottom?: boolean;
+    aiMeasured?: boolean;
+    width: number;
+    maxHeight: number;
+  };
+  rightPanel: {
+    left: number;
+    top: number;
+    bottom?: number;
+    anchorBottom?: boolean;
+    aiMeasured?: boolean;
+    width: number;
+    maxHeight: number;
+  };
+  oppoHandBand: { left: number; top: number; width: number };
+  discover: {
+    top: number;
+    plaqueWidth: number;
+    centers2: number[];
+    centers3: number[];
+    centers4: number[];
+  };
+  mulligan: {
+    top: number;
+    badgeWidth: number;
+    centers3: number[];
+    centers4: number[];
+  };
+}
+
+export interface TrackerOverlayPayload {
+  config: TrackerConfig;
+  snapshot: TrackerSnapshot;
+  window: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    frame?: { x: number; y: number; width: number; height: number };
+  } | null;
+  cursor?: { x: number; y: number } | null;
+  aiOverlayOnLeft?: boolean;
+  aiOverlayOnRight?: boolean;
+  automationActive?: boolean;
+  boxOcrActive?: boolean;
+  layout?: TrackerOverlayLayout;
+}
+
+export interface TrackerStateResponse {
+  ok: boolean;
+  config: TrackerConfig;
+  running: boolean;
+  active: boolean;
+  in_game: boolean;
+  snapshot: TrackerSnapshot;
+  window: TrackerOverlayPayload['window'];
+  cursor?: { x: number; y: number } | null;
+  ai_overlay_active: boolean;
+  automation_running?: boolean;
+  box_ocr_active?: boolean;
+  last_error?: string;
+}
+
+export interface TrackerDashboardResponse {
+  ok: boolean;
+  config: TrackerConfig;
+  running: boolean;
+  current_build?: number;
+  active_build_filter?: number;
+  available_builds?: number[];
+  kpis: {
+    total_matches: number;
+    constructed_matches: number;
+    arena_matches: number;
+    constructed_win_rate: number | null;
+    going_first_win_rate: number | null;
+    going_second_win_rate: number | null;
+    arena_avg_wins: number | null;
+    arena_best_wins: number;
+    arena_runs_count: number;
+    archived_samples: number;
+    hard_samples: number;
+  };
+  deck_options: string[];
+  matrix_classes: Array<{ code: string; label: string; label_full: string }>;
+  matrix_rows: Array<{
+    row_key: string;
+    my_class: string;
+    wins: number;
+    losses: number;
+    total: number;
+    win_rate: number | null;
+    vs: Record<string, { wins: number; losses: number; total: number; win_rate: number | null }>;
+  }>;
+  arena_runs: Array<{
+    draft_deck_id: string;
+    updated_at: number;
+    created_at: number;
+    arena_mode: string;
+    hero_class: string;
+    hero_class_zh: string;
+    wins: number;
+    losses: number;
+    avg_score: number;
+    deck_code: string;
+    drafted_count: number;
+    drafted_cards: string[];
+    mana_curve: Record<string, number>;
+  }>;
+  recent_matches: Array<{
+    match_key: string;
+    played_at: number;
+    game_mode: string;
+    format_type: string;
+    my_class: string;
+    my_class_zh: string;
+    oppo_class: string;
+    oppo_class_zh: string;
+    deck_name: string;
+    oppo_archetype: string;
+    result: string;
+    going_first: boolean | null;
+    turns: number;
+    duration_sec: number;
+    sample_match_id?: string;
+  }>;
+}
+
+export interface TrackerArenaHighWinRun {
+  id: string;
+  created_at: string;
+  hero_class: string;
+  hero_class_zh: string;
+  wins: number;
+  losses: number;
+  deck_score: number;
+  deck_code: string;
+  card_count?: number;
+  dust_cost?: number;
+  mana_curve?: Record<string, number>;
+  composition?: { minion: number; spell: number; weapon_location: number };
+  notable_cards: Array<{ card_id: string; name_zh: string; cost: number; rarity: string }>;
+  cards_preview?: DeckCardRow[];
+}
+
+export interface TrackerArenaHighWinsResponse {
+  ok: boolean;
+  source: string;
+  last_updated: string | null;
+  time_period?: string;
+  total_available?: number;
+  runs: TrackerArenaHighWinRun[];
+  error?: string;
+}
+
+export interface TrackerStandardMetaDeck {
+  id: string;
+  name: string;
+  name_en?: string;
+  archetype_key?: string;
+  builtin_name?: string;
+  v7_matched?: boolean;
+  tier?: 'T1' | 'T2' | 'T3' | string;
+  hero_class: string;
+  hero_class_zh: string;
+  games: number;
+  wins: number;
+  winrate: number | null;
+  meta_share?: number;
+  dust_cost?: number;
+  deck_code: string;
+  card_count: number;
+  source: 'firestone' | 'builtin' | string;
+  mana_curve: Record<string, number>;
+  composition?: { minion: number; spell: number; weapon_location: number };
+  notable_cards: Array<{ card_id: string; name_zh: string; cost: number; rarity: string }>;
+  cards_preview?: DeckCardRow[];
+}
+
+export interface TrackerStandardMetaDecksResponse {
+  ok: boolean;
+  source: string;
+  last_updated: string | null;
+  time_period?: string;
+  total_available?: number;
+  decks: TrackerStandardMetaDeck[];
+  error?: string;
+}
+
+// ============================================================
+// Open Ecosystem & Coding Agent Protocol v1.1
+// ============================================================
+
+export interface AgentBrokerSnapshot {
+  enabled: boolean;
+  status: string;
+  mode: string;
+  match_id: string;
+  selected_client?: string;
+  connected_client?: string;
+  decision_pending: boolean;
+  decision_token: string;
+  state_fingerprint: string;
+  phase: string;
+  turn: number;
+  is_my_turn: boolean;
+  match_result: string | null;
+}
+
+export interface McpClientDetectItem {
+  id: 'codex' | 'claude_code' | 'cursor' | 'antigravity' | string;
+  name: string;
+  detected: boolean;
+  configured: boolean;
+  needs_update: boolean;
+  selected?: boolean;
+  config_path: string;
+}
+
+export interface CustomLlmConfigResponse {
+  ok: boolean;
+  configured: boolean;
+  plugin_key: string;
+  name: string;
+  api_base: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  disable_thinking: boolean;
+  timeout_ms: number;
+  active_strategy?: string;
+  plugin?: ExternalPluginItem;
+  message?: string;
+  error?: string;
+}
+
+export interface AgentStatusResponse {
+  ok: boolean;
+  protocol_version: string;
+  live_agent_enabled: boolean;
+  live_agent_strategy_key: string;
+  active_strategy: string;
+  active_mcp_client?: string;
+  active_mcp_client_name?: string;
+  phase: string;
+  ipc_family: string;
+  ipc_endpoint: string;
+  broker: AgentBrokerSnapshot;
+  mcp_snippets: {
+    python_executable: string;
+    project_root: string;
+    mcp_servers_json: string;
+    claude_code_cli: string;
+    codex_toml?: string;
+    play_prompt_zh?: string;
+  };
+  mcp_clients?: McpClientDetectItem[];
+  custom_llm?: CustomLlmConfigResponse;
+  message?: string;
+  error?: string;
+}
+
+export interface PluginDryRunResponse {
+  ok: boolean;
+  obs_source?: string;
+  manifest?: Record<string, unknown> | null;
+  obs_summary?: {
+    schema_version?: string;
+    state_fingerprint?: string;
+    phase?: string;
+    turn?: number;
+    legal_actions_source?: string;
+    me?: Record<string, unknown>;
+    opponent?: Record<string, unknown>;
+    legal_actions_menu?: Array<{ index: number; summary: string; action: Record<string, unknown> }>;
+  };
+  legal_actions_count?: number;
+  trace?: {
+    action: Record<string, unknown>;
+    winrate?: number | null;
+    reason?: string;
+    provider_id?: string;
+  };
+  mapped_action_preview?: string;
+  action_is_legal?: boolean;
+  legality_error?: string;
+  latency_ms?: number;
+  stderr_tail?: string[];
+  error_code?: string;
+  error?: string;
+}
+
+export interface PluginSimEvalResponse {
+  ok: boolean;
+  engine?: string;
+  strategy_a?: string;
+  strategy_b?: string;
+  deck1?: string;
+  deck2?: string;
+  games?: number;
+  wins?: number;
+  losses?: number;
+  draws?: number;
+  win_rate?: number;
+  wilson_95_ci?: [number, number];
+  first_seat_win_rate?: number;
+  second_seat_win_rate?: number;
+  mcnemar_p_value?: number;
+  avg_turns?: number;
+  elapsed_sec?: number;
+  games_per_sec?: number;
+  error_code?: string;
   error?: string;
 }

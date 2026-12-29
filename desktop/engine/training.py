@@ -128,9 +128,51 @@ def api_training_deck_validate(body: Optional[dict[str, Any]] = None) -> dict[st
 
 
 def api_training_deck_preview(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    from collections import Counter
+    from hpc_operator.perception.card_catalog import default_catalog
+    from hpc_operator.perception.tracker.archetype import CLASS_ZH_MAP
     from hpc_sim_pilot.deck_utils import preview_builtin_or_custom_deck
 
     body = body or {}
+    raw_cids = body.get("card_ids")
+    if isinstance(raw_cids, list) and raw_cids and not str(body.get("code") or "").strip():
+        cat = default_catalog()
+        db = cat.raw_cards_dict() if cat is not None else {}
+        counts = Counter(str(c).strip() for c in raw_cids if str(c).strip())
+        rows = []
+        hcls = str(body.get("hero_class") or "").strip().upper()
+        for cid, cnt in counts.items():
+            meta = db.get(cid) or {}
+            cc = str(meta.get("cardClass") or "NEUTRAL").upper()
+            if not hcls and cc != "NEUTRAL":
+                hcls = cc
+            rows.append({
+                "id": cid,
+                "dbf_id": int(meta.get("dbfId") or 0),
+                "name": str(meta.get("name") or cid),
+                "cost": int(meta.get("cost") or 0),
+                "count": int(cnt),
+                "rarity": str(meta.get("rarity") or "COMMON").upper(),
+                "type": str(meta.get("type") or "MINION").upper(),
+                "card_class": cc,
+            })
+        rows.sort(key=lambda r: (r["cost"], r["name"]))
+        return {
+            "ok": True,
+            "deck": {
+                "ok": True,
+                "name": str(body.get("name") or "已选套牌"),
+                "code": "",
+                "hero_class": hcls or "NEUTRAL",
+                "hero_class_zh": CLASS_ZH_MAP.get(hcls, hcls or "竞技场"),
+                "format_code": 0,
+                "format_zh": "竞技场",
+                "total_cards": sum(counts.values()),
+                "unique_cards": len(rows),
+                "cards": rows,
+                "sideboards": [],
+            },
+        }
     try:
         deck = preview_builtin_or_custom_deck(
             deck_name=str(body.get("name") or ""),

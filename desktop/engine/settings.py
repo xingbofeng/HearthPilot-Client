@@ -470,6 +470,10 @@ def api_save_strategy(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         ):
             return {"ok": False, "error": "请先停止 AI 实测后再切换策略来源。"}
         try:
+            from hpc_operator.runtime import sdk_host
+
+            if key == sdk_host.LIVE_AGENT_STRATEGY_KEY or key.startswith("agent:"):
+                sdk_host.set_live_agent_enabled(True)
             saved = cfg_mod.save_strategy_setting(key)
         except KeyError:
             return {"ok": False, "error": f"未知策略：{key}"}

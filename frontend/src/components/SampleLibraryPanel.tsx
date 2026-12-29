@@ -9,6 +9,7 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Segmented,
   Select,
   Space,
   Spin,
@@ -39,6 +40,13 @@ import {
 } from '@phosphor-icons/react';
 import dayjs from 'dayjs';
 import { api } from '../api';
+import { ReplayBoard2D } from './ReplayBoard2D';
+import {
+  formatPlayerRoundLong,
+  formatPlayerRoundShort,
+  formatPlayerRoundTooltip,
+  toPlayerRoundCount,
+} from '../utils/replayTrajectory';
 import { HS_CLASSES } from '../types';
 import type {
   SampleBenchmarkRunResponse,
@@ -216,6 +224,7 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [selectedStepIdx, setSelectedStepIdx] = useState<number>(0);
   const [onlyKeySteps, setOnlyKeySteps] = useState<boolean>(false);
+  const [detailViewMode, setDetailViewMode] = useState<'replay2d' | 'inspector'>('replay2d');
 
   // Detail annotation & AI review state
   const [promptTemplate, setPromptTemplate] = useState<string>('lethal_and_order');
@@ -244,6 +253,12 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
 
   const [benchmarkModalOpen, setBenchmarkModalOpen] = useState<boolean>(false);
   const [benchmarkStrategy, setBenchmarkStrategy] = useState<string>('rule:tempo');
+  const [benchmarkBaseline, setBenchmarkBaseline] = useState<string>('');
+  const [benchmarkOptions, setBenchmarkOptions] = useState<Array<{ value: string; label: string }>>([
+    { value: 'rule:tempo', label: '内置规则 · 节奏中速' },
+    { value: 'rule:aggro', label: '内置规则 · 快攻抢血' },
+    { value: 'rule:control', label: '内置规则 · 控制解场' },
+  ]);
   const [runningBenchmark, setRunningBenchmark] = useState<boolean>(false);
   const [benchmarkResult, setBenchmarkResult] = useState<SampleBenchmarkRunResponse | null>(null);
 
@@ -632,10 +647,41 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
     }
   };
 
+  const loadBenchmarkStrategyOptions = useCallback(async () => {
+    const opts: Array<{ value: string; label: string }> = [
+      { value: 'rule:tempo', label: '内置规则 · 节奏中速' },
+      { value: 'rule:aggro', label: '内置规则 · 快攻抢血' },
+      { value: 'rule:control', label: '内置规则 · 控制解场' },
+      { value: 'hearthpilot:active', label: 'HearthPilot · 当前激活模型' },
+    ];
+    try {
+      const [plugRes, modRes] = await Promise.all([
+        api.getPlugins().catch(() => null),
+        api.listModels().catch(() => null),
+      ]);
+      if (plugRes?.ok && Array.isArray(plugRes.plugins)) {
+        for (const p of plugRes.plugins) {
+          opts.push({ value: p.key, label: `外部策略 · ${p.name}` });
+        }
+      }
+      if (modRes?.ok && Array.isArray(modRes.models)) {
+        for (const m of modRes.models) {
+          opts.push({ value: `hearthpilot:${m.id}`, label: `模型 · ${m.display_name}` });
+        }
+      }
+    } catch {
+      // keep default built-ins
+    }
+    setBenchmarkOptions(opts);
+  }, []);
+
   const handleRunBenchmark = async () => {
     setRunningBenchmark(true);
     try {
-      const res = await api.runSampleBenchmark({ strategy_key: benchmarkStrategy });
+      const res = await api.runSampleBenchmark({
+        strategy_key: benchmarkStrategy,
+        baseline: benchmarkBaseline || undefined,
+      });
       if (!res.ok) {
         message.error(res.error || '执行错题基准回归失败');
         return;
@@ -711,8 +757,17 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
     };
     const resBadge = RESULT_BADGES[activeDetail.result] || RESULT_BADGES.UNKNOWN;
     const stepsWithWr = activeDetail.steps
-      .map((s, idx) => ({ idx, wr: s.winrate, turn: s.turn, delta: s.winrate_delta }))
-      .filter((p): p is { idx: number; wr: number; turn: number; delta: number | null } => typeof p.wr === 'number');
+      .map((s, idx) => ({
+        idx,
+        wr: s.winrate,
+        turn: s.turn,
+        phase: s.phase,
+        delta: s.winrate_delta,
+      }))
+      .filter(
+        (p): p is { idx: number; wr: number; turn: number; phase: string; delta: number | null } =>
+          typeof p.wr === 'number',
+      );
 
     return (
       <div className="hs-sample-detail-wrap">
@@ -744,8 +799,8 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                 {activeDetail.opp_archetype ? `（推断：${activeDetail.opp_archetype}）` : ''}
               </Text>
               <Text type="secondary" style={{ fontSize: 12 }}>
-                {dayjs.unix(activeDetail.created_at).format('MM-DD HH:mm')} · {activeDetail.turns} 回合 /{' '}
-                {activeDetail.steps_count} 决策步
+                {dayjs.unix(activeDetail.created_at).format('MM-DD HH:mm')} ·{' '}
+                {toPlayerRoundCount(activeDetail.turns)} 回合 / {activeDetail.steps_count} 决策步
                 {activeDetail.going_first !== null
                   ? ` · ${activeDetail.going_first ? '先手' : '后手'}`
                   : ''}
@@ -753,6 +808,15 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
             </Space>
 
             <Space size={8} wrap>
+              <Segmented
+                size="small"
+                value={detailViewMode}
+                onChange={(v) => setDetailViewMode(v as 'replay2d' | 'inspector')}
+                options={[
+                  { value: 'replay2d', label: '牌桌实战回放' },
+                  { value: 'inspector', label: '三栏轨迹详情' },
+                ]}
+              />
               <Button
                 size="small"
                 type={activeDetail.starred ? 'primary' : 'default'}
@@ -802,8 +866,8 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
             </Space>
           </div>
 
-          {/* Interactive Winrate Trajectory Sparkline */}
-          {stepsWithWr.length >= 2 && (
+          {/* Interactive Winrate Trajectory Sparkline (Inspector Mode only; Replay2D renders its own full timeline) */}
+          {detailViewMode === 'inspector' && stepsWithWr.length >= 2 && (
             <div className="hs-sample-sparkline-box">
               <div className="hs-sample-sparkline-meta">
                 <Text type="secondary" style={{ fontSize: 11.5 }}>
@@ -812,8 +876,9 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                 <Space size={12}>
                   {activeDetail.max_winrate_drop > 0 && (
                     <Text style={{ fontSize: 11.5, color: '#ef4444', fontWeight: 600 }}>
-                      最大胜率滑坡 -{activeDetail.max_winrate_drop.toFixed(1)}%（T
-                      {activeDetail.max_drop_turn} · 第 {activeDetail.max_drop_step} 步）
+                      最大胜率滑坡 -{activeDetail.max_winrate_drop.toFixed(1)}%（
+                      {formatPlayerRoundShort(activeDetail.max_drop_turn)} · 第{' '}
+                      {activeDetail.max_drop_step} 步）
                     </Text>
                   )}
                   <Text type="secondary" style={{ fontSize: 11.5 }}>
@@ -874,7 +939,7 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                       onClick={() => setSelectedStepIdx(pt.idx)}
                     >
                       <title>
-                        {`第 ${pt.idx + 1} 步 (T${pt.turn}) · 胜率 ${pt.wr.toFixed(1)}%${
+                        {`第 ${pt.idx + 1} 步 (${formatPlayerRoundShort(pt.turn, pt.phase)}) · 胜率 ${pt.wr.toFixed(1)}%${
                           pt.delta ? ` (${pt.delta > 0 ? '+' : ''}${pt.delta.toFixed(1)}%)` : ''
                         }`}
                       </title>
@@ -886,7 +951,14 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
           )}
         </div>
 
-        {/* 3-Column Inspector Body */}
+        {/* 2D Visual Tabletop Replay Mode OR 3-Column Inspector Body */}
+        {detailViewMode === 'replay2d' ? (
+          <ReplayBoard2D
+            detail={activeDetail}
+            selectedStepIdx={selectedStepIdx}
+            onSelectStep={setSelectedStepIdx}
+          />
+        ) : (
         <div className="hs-sample-inspector-grid">
           {/* Column 1: Step Timeline */}
           <div className="hs-bezel hs-sample-col hs-sample-steps-col">
@@ -916,7 +988,14 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                   >
                     <div className="hs-sample-step-top">
                       <Space size={5}>
-                        <span className="hs-step-turn-pill">T{step.turn}</span>
+                        <Tooltip
+                          title={formatPlayerRoundTooltip(step.turn, step.phase)}
+                          mouseEnterDelay={0.25}
+                        >
+                          <span className="hs-step-turn-pill">
+                            {formatPlayerRoundShort(step.turn, step.phase)}
+                          </span>
+                        </Tooltip>
                         <span className="hs-step-phase-lbl">
                           {PHASE_LABELS[step.phase] || step.phase}
                         </span>
@@ -957,9 +1036,15 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
               <>
                 <div className="hs-sample-col-head">
                   <Space size={8} wrap>
-                    <Tag bordered={false} color="processing" style={{ margin: 0 }}>
-                      第 {currentStep.step_index} 步 · T{currentStep.turn}
-                    </Tag>
+                    <Tooltip
+                      title={formatPlayerRoundTooltip(currentStep.turn, currentStep.phase)}
+                      mouseEnterDelay={0.25}
+                    >
+                      <Tag bordered={false} color="processing" style={{ margin: 0, cursor: 'help' }}>
+                        第 {currentStep.step_index} 步 ·{' '}
+                        {formatPlayerRoundLong(currentStep.turn, currentStep.phase)}
+                      </Tag>
+                    </Tooltip>
                     <Text strong style={{ fontSize: 13.5 }}>
                       {currentStep.action_text}
                     </Text>
@@ -1145,7 +1230,7 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                       </Text>
                       {activeDetail.anomalies.slice(0, 4).map((an, i) => (
                         <div key={i} className="hs-sample-anomaly-item">
-                          [T{an.turn}] {an.detail}
+                          [{formatPlayerRoundShort(an.turn)}] {an.detail}
                         </div>
                       ))}
                     </div>
@@ -1292,6 +1377,7 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
             </div>
           </div>
         </div>
+        )}
 
         {/* AI Conclusion Import Modal also usable from Detail View */}
         <Modal
@@ -1383,6 +1469,7 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
             icon={<Sword size={14} />}
             onClick={() => {
               setBenchmarkResult(null);
+              void loadBenchmarkStrategyOptions();
               setBenchmarkModalOpen(true);
             }}
           >
@@ -1688,7 +1775,7 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                         <span>{dayjs.unix(item.created_at).format('YYYY-MM-DD HH:mm')}</span>
                         <span>·</span>
                         <span>
-                          {item.turns} 回合 / {item.steps_count} 步
+                          {toPlayerRoundCount(item.turns)} 回合 / {item.steps_count} 步
                         </span>
                         {item.model_name && (
                           <>
@@ -1912,26 +1999,41 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
         title="实战错题基准集（Hard-Case Benchmark）策略回归检验"
       >
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              提取「实战错题基准集」中每局最大胜率滑坡处的关键盘面快照，交由目标策略重新推理，检验是否已修正历史失误动作：
+              提取「实战错题基准集」中每局最大胜率滑坡处的关键盘面快照，交由目标策略或 HearthPilot 模型重新推理，并可选并排对照基线策略：
             </Text>
-            <Select
-              size="small"
-              style={{ width: 200, flexShrink: 0 }}
-              value={benchmarkStrategy}
-              onChange={setBenchmarkStrategy}
-              options={[
-                { value: 'rule:tempo', label: '内置规则 · 节奏中速' },
-                { value: 'rule:aggro', label: '内置规则 · 快攻抢血' },
-                { value: 'rule:control', label: '内置规则 · 控制解场' },
-              ]}
-            />
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              <Space size={6}>
+                <Text style={{ fontSize: 12 }}>待测策略</Text>
+                <Select
+                  size="small"
+                  style={{ width: 220 }}
+                  value={benchmarkStrategy}
+                  onChange={setBenchmarkStrategy}
+                  options={benchmarkOptions}
+                />
+              </Space>
+              <Space size={6}>
+                <Text style={{ fontSize: 12 }} type="secondary">
+                  对照基线（可选）
+                </Text>
+                <Select
+                  size="small"
+                  allowClear
+                  placeholder="不设对照基线"
+                  style={{ width: 220 }}
+                  value={benchmarkBaseline || undefined}
+                  onChange={(val) => setBenchmarkBaseline(val || '')}
+                  options={benchmarkOptions}
+                />
+              </Space>
+            </div>
           </div>
 
           {benchmarkResult && (
             <div className="hs-sample-bench-result">
-              <Space size={12} style={{ marginBottom: 8 }}>
+              <Space size={10} wrap style={{ marginBottom: 8 }}>
                 <Tag bordered={false} color="processing">
                   测试错题数：{benchmarkResult.total_cases ?? 0}
                 </Tag>
@@ -1939,15 +2041,25 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                   给出新改进路线：{benchmarkResult.changed_count ?? 0} 局
                 </Tag>
                 <Tag bordered={false}>
-                  维持原动作：{benchmarkResult.same_count ?? 0} 局
+                  维持原记录动作：{benchmarkResult.same_count ?? 0} 局
                 </Tag>
+                {typeof benchmarkResult.same_as_baseline_count === 'number' && (
+                  <Tag bordered={false} color="purple">
+                    与基线动作一致：{benchmarkResult.same_as_baseline_count}/{benchmarkResult.total_cases ?? 0}
+                  </Tag>
+                )}
+                {typeof benchmarkResult.avg_latency_ms === 'number' && (
+                  <Tag bordered={false}>
+                    均耗时：{benchmarkResult.avg_latency_ms}ms
+                  </Tag>
+                )}
               </Space>
               <div className="hs-sample-bench-scroll">
                 {(benchmarkResult.cases || []).map((c) => (
                   <div key={c.match_id} className="hs-sample-bench-case">
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <Text strong style={{ fontSize: 12.5 }}>
-                        {c.matchup} · T{c.turn} (第 {c.step_index} 步)
+                        {c.matchup} · {formatPlayerRoundShort(c.turn)} (第 {c.step_index} 步)
                       </Text>
                       <Tag
                         bordered={false}
@@ -1962,8 +2074,18 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
                       <span>{c.recorded_action || '无'}</span>
                       <span style={{ margin: '0 8px', opacity: 0.4 }}>→</span>
                       <span style={{ color: 'var(--hs-accent)', fontWeight: 600 }}>
-                        回归建议：{c.benchmark_action}
+                        待测建议：{c.benchmark_action}
+                        {c.benchmark_winrate != null ? ` (${c.benchmark_winrate.toFixed(1)}%)` : ''}
                       </span>
+                      {c.baseline_action && (
+                        <>
+                          <span style={{ margin: '0 8px', opacity: 0.4 }}>｜</span>
+                          <span style={{ color: 'var(--hs-text-muted)' }}>
+                            基线：{c.baseline_action}
+                            {c.baseline_winrate != null ? ` (${c.baseline_winrate.toFixed(1)}%)` : ''}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
                 ))}

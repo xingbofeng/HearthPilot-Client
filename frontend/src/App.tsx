@@ -17,6 +17,7 @@ import 'dayjs/locale/zh-cn';
 import {
   Brain,
   CalendarCheck,
+  Cards,
   Compass,
   Desktop,
   FolderOpen,
@@ -39,6 +40,7 @@ import type {
   ThemeMode,
 } from './types';
 import { RunCockpit } from './components/RunCockpit';
+import { TrackerDashboardPanel } from './components/TrackerDashboardPanel';
 import { SampleLibraryPanel } from './components/SampleLibraryPanel';
 import { ModelTrainingPanel, type TrainingSubTab } from './components/ModelTrainingPanel';
 import { SurrenderPanel } from './components/SurrenderPanel';
@@ -55,7 +57,7 @@ import {
 
 dayjs.locale('zh-cn');
 
-type NavTab = 'cockpit' | 'samples' | 'training' | 'surrender' | 'human' | 'system' | 'about';
+type NavTab = 'cockpit' | 'tracker' | 'samples' | 'training' | 'surrender' | 'human' | 'system' | 'about';
 
 const THEME_STORAGE_KEY = 'hs_mac_pilot_theme_mode';
 const THEME_COOLDOWN_MS = 1000;
@@ -296,6 +298,7 @@ function InnerShell({
       const target = (e as CustomEvent<string>).detail;
       if (
         target === 'cockpit' ||
+        target === 'tracker' ||
         target === 'samples' ||
         target === 'training' ||
         target === 'surrender' ||
@@ -320,6 +323,69 @@ function InnerShell({
     const visible = connected && agreementAccepted && !showInitPage && view?.window;
     window.hsDesktop?.updateOverlay?.(visible && view ? { ...view, dark: resolvedDark } : null);
   }, [agreementAccepted, connected, showInitPage, view, resolvedDark]);
+
+  // Independent Pure-Log Deck Tracker HUD overlay sync
+  const trackerEnabled = Boolean(status?.tracker?.enabled);
+  const trackerInGame = Boolean(status?.tracker?.in_game);
+  const aiOverlayOnLeft = Boolean(view?.window && !view.dockRight);
+  const aiOverlayOnRight = Boolean(view?.window && view.dockRight);
+  const automationActive = Boolean(
+    isRunning || (isArenaActive && !status?.arena?.advising_only)
+  );
+  useEffect(() => {
+    if (!agreementAccepted || showInitPage || !trackerEnabled) {
+      window.hsDesktop?.updateTrackerOverlay?.(null);
+      return;
+    }
+    let alive = true;
+    let timer: number | undefined;
+    let consecutiveFailures = 0;
+    const syncTracker = async () => {
+      try {
+        const res = await api.getTrackerState();
+        if (!alive) return;
+        consecutiveFailures = 0;
+        if (res?.ok && res.config?.enabled && res.snapshot?.in_game && res.window) {
+          window.hsDesktop?.updateTrackerOverlay?.({
+            config: res.config,
+            snapshot: res.snapshot,
+            window: res.window,
+            cursor: res.cursor || null,
+            aiOverlayOnLeft,
+            aiOverlayOnRight,
+            automationActive: Boolean(automationActive || res.automation_running),
+            boxOcrActive: Boolean(res.box_ocr_active),
+          });
+        } else {
+          window.hsDesktop?.updateTrackerOverlay?.(null);
+        }
+      } catch {
+        consecutiveFailures += 1;
+        if (alive && consecutiveFailures >= 3) {
+          window.hsDesktop?.updateTrackerOverlay?.(null);
+        }
+      }
+      if (alive) {
+        timer = window.setTimeout(syncTracker, trackerInGame ? 380 : 1200);
+      }
+    };
+    void syncTracker();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [agreementAccepted, aiOverlayOnLeft, aiOverlayOnRight, automationActive, showInitPage, trackerEnabled, trackerInGame]);
+
+  useEffect(() => {
+    const unsub = window.hsDesktop?.onTrackerOffsetCommitted?.((patch) => {
+      if (patch && typeof patch === 'object') {
+        void api.saveTrackerConfig(patch).catch(() => {});
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, []);
 
   return (
     <div
@@ -499,6 +565,14 @@ function InnerShell({
               </button>
               <button
                 type="button"
+                className={`hs-sidebar-item ${activeTab === 'tracker' ? 'is-active' : ''}`}
+                onClick={() => setActiveTab('tracker')}
+              >
+                <Cards size={17} weight={activeTab === 'tracker' ? 'fill' : 'regular'} />
+                <span className="hs-sidebar-item-label">记牌器与数据</span>
+              </button>
+              <button
+                type="button"
                 className={`hs-sidebar-item ${activeTab === 'samples' ? 'is-active' : ''}`}
                 onClick={() => setActiveTab('samples')}
               >
@@ -608,6 +682,20 @@ function InnerShell({
                     <span>正在启动本地服务，请稍候…</span>
                   </div>
                 ))}
+                {activeTab === 'tracker' && (
+                  <TrackerDashboardPanel
+                    onConfigChanged={() => void fetchStatus()}
+                    onOpenSampleReplay={(matchId) => {
+                      if (matchId) setPendingOpenSampleId(matchId);
+                      setActiveTab('samples');
+                    }}
+                    onTrainWithHandoff={(handoff) => {
+                      setPendingSampleHandoff(handoff);
+                      setTrainingSubTab('train');
+                      setActiveTab('training');
+                    }}
+                  />
+                )}
                 {activeTab === 'samples' && (
                   <SampleLibraryPanel
                     initialMatchId={pendingOpenSampleId}

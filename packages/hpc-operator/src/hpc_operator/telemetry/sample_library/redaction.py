@@ -90,18 +90,43 @@ def _load_public_deck_names() -> frozenset[str]:
             "离线回放",
         }
         loaded_ok = True
+        loaded_builtin_decks = False
         try:
-            from hpc_sim_pilot.deck_utils import list_builtin_decks
+            import json as _json
+            from hpc_sim_pilot.paths import resolve_workspace_roots
 
-            for item in list_builtin_decks():
-                n = str(item.get("name") or "").strip()
-                if n:
-                    names.add(n)
-                    names.add(f"HearthPilot · {n}")
+            _, _, pilot_root = resolve_workspace_roots()
+            exp_dir = pilot_root / "exp"
+            decks_file = exp_dir / "standard-decks-v3722.json"
+            if not decks_file.is_file() and exp_dir.is_dir():
+                cands = sorted(exp_dir.glob("standard-decks*.json"), reverse=True)
+                if cands:
+                    decks_file = cands[0]
+            if decks_file.is_file():
+                raw_decks = _json.loads(decks_file.read_text(encoding="utf-8"))
+                if isinstance(raw_decks, dict) and raw_decks:
+                    for key in raw_decks.keys():
+                        n = str(key or "").strip()
+                        if n:
+                            names.add(n)
+                            names.add(f"HearthPilot · {n}")
+                    loaded_builtin_decks = True
         except Exception:
-            loaded_ok = False
+            loaded_builtin_decks = False
+
+        if not loaded_builtin_decks:
+            try:
+                from hpc_sim_pilot.deck_utils import list_builtin_decks
+
+                for item in list_builtin_decks():
+                    n = str(item.get("name") or "").strip()
+                    if n:
+                        names.add(n)
+                        names.add(f"HearthPilot · {n}")
+            except Exception:
+                loaded_ok = False
         try:
-            from hpc_strategies import list_builtin_rule_strategies
+            from hpc_strategies.rules import list_builtin_rule_strategies
 
             for _, label in list_builtin_rule_strategies().items():
                 if label:

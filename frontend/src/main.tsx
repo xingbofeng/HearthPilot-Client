@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { MatchOverlay } from './components/MatchOverlay';
+import { TrackerOverlay } from './components/TrackerOverlay';
 import './styles.css';
 
 interface RootErrorBoundaryState {
@@ -149,12 +150,20 @@ class RootErrorBoundary extends React.Component<
   }
 }
 
-if (window.hsDesktop?.onOverlay) document.documentElement.dataset.overlay = 'true';
+if (window.hsDesktop?.onOverlay || window.hsDesktop?.onTrackerOverlay) {
+  document.documentElement.dataset.overlay = 'true';
+}
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <RootErrorBoundary>
-      {window.hsDesktop?.onOverlay ? <MatchOverlay /> : <App />}
+      {window.hsDesktop?.onTrackerOverlay ? (
+        <TrackerOverlay />
+      ) : window.hsDesktop?.onOverlay ? (
+        <MatchOverlay />
+      ) : (
+        <App />
+      )}
     </RootErrorBoundary>
   </React.StrictMode>
 );

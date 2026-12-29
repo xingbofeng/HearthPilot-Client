@@ -210,9 +210,17 @@ def api_sample_training_handoff(match_id: str) -> tuple[dict[str, Any], int]:
 
 def api_samples_benchmark_run(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
     payload = body or {}
-    strategy_key = str(payload.get("strategy_key") or "rule:tempo").strip()
+    strategy_key = str(payload.get("strategy_key") or payload.get("strategy") or "rule:tempo").strip()
+    baseline_key = str(payload.get("baseline") or payload.get("baseline_key") or "").strip()
     raw_ids = payload.get("match_ids")
     mids = [str(x).strip() for x in raw_ids if str(x).strip()] if isinstance(raw_ids, list) else None
     lib = get_sample_library()
-    res = lib.run_benchmark_check(strategy_key=strategy_key, match_ids=mids)
-    return res, (200 if res.get("ok") else 400)
+    try:
+        res = lib.run_benchmark_check(
+            strategy_key=strategy_key,
+            baseline_key=baseline_key,
+            match_ids=mids,
+        )
+        return res, (200 if res.get("ok") else 400)
+    except Exception as exc:
+        return {"ok": False, "error_code": "PLUGIN_ERROR", "error": str(exc)}, 400

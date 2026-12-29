@@ -393,6 +393,16 @@ class _StateView:
 def adapt_action(proposed, state):
     if proposed.turn_number != state.game_num_turns_in_play:
         raise RecommendationStateError("turn_changed")
+    if (
+        getattr(state, "discover_choice_count", None) in (1, 2, 3, 4)
+        and proposed.action not in (
+            ActionKind.CHOOSE_DISCOVER,
+            ActionKind.ASSEMBLE_CHOICE,
+            ActionKind.TIMELINE_UNDO,
+            ActionKind.TIMELINE_KEEP,
+        )
+    ):
+        raise RecommendationStateError("choice_panel_open")
     if proposed.action == ActionKind.PLAY_CARD:
         adapted = _adapt_play_card(proposed, state)
         card = state.my_hand_cards[proposed.source.index - 1]
@@ -517,19 +527,48 @@ def adapt_action(proposed, state):
             # 让你选自己的随从/手牌（对方版本由 SELECT_TARGET 处理）。只有能
             # 靠卡名唯一确认才点，判不出就明确报错重试，绝不乱点一个随从。
             return _adapt_choice_target_only(proposed, state)
-        if (proposed.source is None
-                or proposed.source.kind != "discover_slot"
+        choices = getattr(state, "general_choice_cards", {})
+        resolved_slot = None
+        if proposed.source is not None:
+            if (
+                proposed.source.kind != "discover_slot"
                 or proposed.source.owner != "friendly"
-                or not 1 <= proposed.source.index <= choice_count):
+                or not 1 <= proposed.source.index <= choice_count
+            ):
+                raise RecommendationStateError("discover_slot_out_of_range")
+            resolved_slot = proposed.source.index
+        else:
+            wanted_name = (
+                getattr(proposed, "choice_name", None)
+                or getattr(proposed, "target_name", None)
+            )
+            if wanted_name:
+                exact_slots = [
+                    idx + 1
+                    for idx in range(choice_count)
+                    if _name_matches(wanted_name, _card_name_of(state, choices.get(idx)))
+                ]
+                if len(exact_slots) != 1:
+                    norm_wanted = _normalize_choice_name(wanted_name)
+                    exact_slots = [
+                        idx + 1
+                        for idx in range(choice_count)
+                        if _names_close(
+                            norm_wanted,
+                            _normalize_choice_name(_card_name_of(state, choices.get(idx)) or ""),
+                        )
+                    ]
+                if len(exact_slots) == 1:
+                    resolved_slot = exact_slots[0]
+        if resolved_slot is None or not 1 <= resolved_slot <= choice_count:
             raise RecommendationStateError("discover_slot_out_of_range")
         # 盒子只写「选择我方1/2号位卡牌」时，光看编号分不出这是发现还是时间线，
         # 得看日志里的选项卡牌 ID：正好是回溯/维持那两张就走时间线按钮。
-        choices = getattr(state, "general_choice_cards", {})
         timeline_card_id = None
         if (choice_count == 2 and set(choices) == {0, 1}
                 and set(choices.values()) == {"TIME_000ta", "TIME_000tb"}):
-            timeline_card_id = choices[proposed.source.index - 1]
-        choice_index = proposed.source.index - 1
+            timeline_card_id = choices[resolved_slot - 1]
+        choice_index = resolved_slot - 1
         target, target_id = _discover_target(proposed, state)
         parent_entity_id, choice_entity_id = _discover_choice_identity(
             proposed, state, choice_index)

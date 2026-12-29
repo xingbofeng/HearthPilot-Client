@@ -66,6 +66,7 @@ import {
 import {
   HS_CLASSES,
   inferDeckClass,
+  type AgentStatusResponse,
   type DecodedDeckDetail,
   type HearthPilotEndpointInfo,
   type LiveDeckPreflightResult,
@@ -275,7 +276,14 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   const supportsBox = Boolean(
     !isMac && status?.strategy_options?.some((item) => item.key === 'hsbox')
   );
-  const isExternalSdkKey = (k: string) => k.startsWith('ext:') || k.startsWith('http:');
+  const LIVE_AGENT_KEY = 'agent:interactive';
+  const CUSTOM_LLM_KEY = 'ext:custom.llm-api';
+  const isExternalSdkKey = (k: string) =>
+    k === LIVE_AGENT_KEY ||
+    k.startsWith('agent:') ||
+    k.startsWith('ext:') ||
+    k.startsWith('http:') ||
+    k.startsWith('rule:');
   const sdkServerSelected = isExternalSdkKey(serverKey);
   const [decisionMode, setDecisionMode] = useState<'box_ocr' | 'box_dom' | 'hearthpilot' | 'sdk'>(
     sdkServerSelected
@@ -287,8 +295,22 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       : 'box_dom'
   );
   const [selectedSdkKey, setSelectedSdkKey] = useState<string>(
-    sdkServerSelected ? serverKey : ''
+    sdkServerSelected ? serverKey : LIVE_AGENT_KEY
   );
+  const [agentSubMode, setAgentSubMode] = useState<'mcp' | 'llm'>(() =>
+    sdkServerSelected && serverKey !== LIVE_AGENT_KEY && !serverKey.startsWith('agent:')
+      ? 'llm'
+      : 'mcp'
+  );
+  const [agentStatus, setAgentStatus] = useState<AgentStatusResponse | null>(null);
+  const [mcpInstallBusyId, setMcpInstallBusyId] = useState<string | null>(null);
+  const [llmName, setLlmName] = useState<string>('');
+  const [llmApiBase, setLlmApiBase] = useState<string>('');
+  const [llmModel, setLlmModel] = useState<string>('');
+  const [llmApiKey, setLlmApiKey] = useState<string>('');
+  const [llmDisableThinking, setLlmDisableThinking] = useState<boolean>(true);
+  const [llmSaving, setLlmSaving] = useState<boolean>(false);
+  const llmHydratedRef = useRef<boolean>(false);
   const [extModalOpen, setExtModalOpen] = useState<boolean>(false);
   const [regionModalOpen, setRegionModalOpen] = useState(false);
   const [regionLoading, setRegionLoading] = useState(false);
@@ -484,11 +506,41 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
     });
   };
 
+  const refreshAgentStatus = useCallback(async (forceHydrateLlm = false) => {
+    try {
+      const res = await api.getAgentStatus();
+      if (!res?.ok) return;
+      setAgentStatus(res);
+      if (res.custom_llm && (!llmHydratedRef.current || forceHydrateLlm)) {
+        llmHydratedRef.current = true;
+        setLlmName(res.custom_llm.name || '');
+        setLlmApiBase(res.custom_llm.api_base || '');
+        setLlmModel(res.custom_llm.model || '');
+        setLlmDisableThinking(res.custom_llm.disable_thinking ?? true);
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!connected || !sdkSelected) return;
+    void refreshAgentStatus(false);
+    if (!isCockpitRunning && !advising) return;
+    const timer = window.setInterval(() => {
+      void refreshAgentStatus(false);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [connected, sdkSelected, isCockpitRunning, advising, refreshAgentStatus]);
+
   useEffect(() => {
     if (!isMac && serverKey === 'hsbox') {
       setDecisionMode(status?.box_dom?.enabled === false ? 'box_ocr' : 'box_dom');
     } else if (isExternalSdkKey(serverKey)) {
       setSelectedSdkKey(serverKey);
+      setAgentSubMode(
+        serverKey === LIVE_AGENT_KEY || serverKey.startsWith('agent:') ? 'mcp' : 'llm'
+      );
       setDecisionMode('sdk');
     } else if (serverKey.startsWith('hearthpilot:')) {
       setSelectedDeck(serverKey);
@@ -506,6 +558,15 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
     return (status?.strategy_options || []).filter((o) => isExternalSdkKey(o.key));
   }, [status?.strategy_options]);
 
+  const nonMcpSdkOptions = useMemo(() => {
+    return sdkStrategyOptions.filter(
+      (o) =>
+        o.key !== LIVE_AGENT_KEY &&
+        !o.key.startsWith('agent:') &&
+        !o.key.startsWith('rule:')
+    );
+  }, [sdkStrategyOptions]);
+
   const currentSdkOption = useMemo(() => {
     return sdkStrategyOptions.find((o) => o.key === selectedSdkKey) || null;
   }, [sdkStrategyOptions, selectedSdkKey]);
@@ -521,7 +582,16 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
 
   const currentDeckCleanName = useMemo(() => {
     if (sdkSelected) {
-      return currentSdkOption?.label || selectedSdkKey || '开放 SDK 策略';
+      if (agentSubMode === 'mcp' || selectedSdkKey === LIVE_AGENT_KEY) {
+        return agentStatus?.active_mcp_client_name
+          ? `${agentStatus.active_mcp_client_name} 实时接管`
+          : 'MCP 实时接管';
+      }
+      return (
+        currentSdkOption?.label?.replace(/^(?:外部策略|远程策略|内置规则)\s*·\s*/, '') ||
+        selectedSdkKey ||
+        '大模型 API 策略'
+      );
     }
     if (!boxSelected && (deckMatchMode === 'auto' || deckMatchMode === 'custom')) {
       if (livePreflight?.deck_name) {
@@ -533,7 +603,17 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
     }
     if (!currentDeckOption) return '未选择套牌';
     return currentDeckOption.label.replace(/^HearthPilot\s*·\s*/, '').trim();
-  }, [sdkSelected, currentSdkOption, selectedSdkKey, boxSelected, deckMatchMode, livePreflight, currentDeckOption]);
+  }, [
+    sdkSelected,
+    agentSubMode,
+    agentStatus?.active_mcp_client_name,
+    currentSdkOption,
+    selectedSdkKey,
+    boxSelected,
+    deckMatchMode,
+    livePreflight,
+    currentDeckOption,
+  ]);
 
   const handleSelectDeck = async (nextKey: string) => {
     if (advising) return;
@@ -547,6 +627,9 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
         } else if (isExternalSdkKey(nextKey)) {
           setDecisionMode('sdk');
           setSelectedSdkKey(nextKey);
+          setAgentSubMode(
+            nextKey === LIVE_AGENT_KEY || nextKey.startsWith('agent:') ? 'mcp' : 'llm'
+          );
         } else {
           setDecisionMode('hearthpilot');
           setSelectedDeck(nextKey);
@@ -582,26 +665,33 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
         );
         await onRefreshStatus();
       } else if (nextMode === 'sdk') {
-        const targetSdk =
-          (isExternalSdkKey(selectedSdkKey) &&
-          sdkStrategyOptions.some((o) => o.key === selectedSdkKey)
-            ? selectedSdkKey
-            : '') ||
-          sdkStrategyOptions[0]?.key ||
-          '';
+        void refreshAgentStatus(false);
+        const wantMcp = agentSubMode === 'mcp';
+        const targetSdk = wantMcp
+          ? LIVE_AGENT_KEY
+          : (selectedSdkKey &&
+            selectedSdkKey !== LIVE_AGENT_KEY &&
+            nonMcpSdkOptions.some((o) => o.key === selectedSdkKey)
+              ? selectedSdkKey
+              : '') ||
+            nonMcpSdkOptions[0]?.key ||
+            '';
         if (!targetSdk) {
-          setExtModalOpen(true);
-          message.info('请先挂载外部策略插件（本地目录 / .zip / 远程 HTTP）');
+          // User switched directly to LLM API mode before configuring an endpoint: open the inline form cleanly
+          setSelectedSdkKey('');
+          setDecisionMode('sdk');
           return;
         }
         const res = await api.saveStrategy(targetSdk);
         if (!res.ok) {
-          message.error(res.error || '切换到外部策略模式失败');
+          message.error(res.error || '切换到 MCP / Agent 模式失败');
           return;
         }
         setSelectedSdkKey(targetSdk);
         setDecisionMode('sdk');
-        message.success('已切换至「外部策略」模式');
+        message.success(
+          wantMcp ? '已切换至「MCP 客户端接管」模式' : '已切换至「大模型 API / SDK」模式'
+        );
         await onRefreshStatus();
       } else {
         setDecisionMode('hearthpilot');
@@ -621,6 +711,88 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       message.error(err instanceof Error ? err.message : '切换模式异常');
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleSwitchAgentSubMode = async (nextSub: 'mcp' | 'llm') => {
+    if (isRunning || advising || busyAction) return;
+    setAgentSubMode(nextSub);
+    if (nextSub === 'mcp') {
+      await handleSelectDeck(LIVE_AGENT_KEY);
+      void refreshAgentStatus(false);
+      return;
+    }
+    const candidate =
+      (agentStatus?.custom_llm?.configured ? CUSTOM_LLM_KEY : '') ||
+      (selectedSdkKey &&
+      selectedSdkKey !== LIVE_AGENT_KEY &&
+      nonMcpSdkOptions.some((o) => o.key === selectedSdkKey)
+        ? selectedSdkKey
+        : '') ||
+      nonMcpSdkOptions[0]?.key ||
+      '';
+    if (candidate) {
+      await handleSelectDeck(candidate);
+    } else {
+      setDecisionMode('sdk');
+      setSelectedSdkKey('');
+    }
+  };
+
+  const handleInstallMcpClient = async (
+    clientId: string,
+    action: 'install' | 'remove' | 'select' = 'install'
+  ) => {
+    setMcpInstallBusyId(`${clientId}:${action}`);
+    try {
+      const res = await api.installMcpClient({ client_id: clientId, action });
+      if (!res.ok) {
+        message.error(res.error || '更新 MCP 客户端配置失败');
+        return;
+      }
+      setAgentStatus(res);
+      message.success(res.message || 'MCP 配置已更新');
+      await onRefreshStatus();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '写入 MCP 配置异常');
+    } finally {
+      setMcpInstallBusyId(null);
+    }
+  };
+
+  const handleSaveCustomLlm = async () => {
+    if (!llmApiBase.trim()) {
+      message.warning('请填写接口 Base URL');
+      return;
+    }
+    if (!llmModel.trim()) {
+      message.warning('请填写模型 ID（Model）');
+      return;
+    }
+    setLlmSaving(true);
+    try {
+      const res = await api.saveCustomLlmConfig({
+        name: llmName.trim() || undefined,
+        api_base: llmApiBase.trim(),
+        model: llmModel.trim(),
+        api_key: llmApiKey.trim() || undefined,
+        disable_thinking: llmDisableThinking,
+        activate: true,
+      });
+      if (!res.ok) {
+        message.error(res.error || '保存大模型 API 配置失败');
+        return;
+      }
+      setLlmApiKey('');
+      setSelectedSdkKey(res.plugin_key || CUSTOM_LLM_KEY);
+      setAgentSubMode('llm');
+      setDecisionMode('sdk');
+      message.success(res.message || '大模型 API 配置已保存并启用');
+      await Promise.all([onRefreshStatus(), refreshAgentStatus(true)]);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '保存大模型 API 异常');
+    } finally {
+      setLlmSaving(false);
     }
   };
 
@@ -809,7 +981,11 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       return;
     }
     if (sdkSelected && !selectedSdkKey) {
-      message.warning('请先选择一套开放 SDK / 外部策略');
+      message.warning(
+        agentSubMode === 'llm'
+          ? '请先填写 Base URL、Model 与 API Key 并点击「保存并启用」'
+          : '请先选择 MCP 或外部策略'
+      );
       return;
     }
     const curClients = readGameClientStatus(status);
@@ -1532,14 +1708,14 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
         ? '盒子 OCR'
         : '盒子 DOM'
       : sdkSelected
-        ? `SDK · ${currentDeckCleanName}`
+        ? `${agentSubMode === 'mcp' ? 'MCP' : 'SDK'} · ${currentDeckCleanName}`
         : `HearthPilot · ${currentDeckCleanName}`;
     const rhythmLabel = status?.human_like?.enabled ? '平滑节拍' : '标准直驱';
     const concedeLabel = status?.concede?.enabled
       ? `早停 <${status.concede.threshold}%`
       : '早停关';
     return `${modeLabel} → ${rhythmLabel} → ${concedeLabel}`;
-  }, [boxSelected, boxOcrSelected, sdkSelected, currentDeckCleanName, status?.human_like?.enabled, status?.concede?.enabled, status?.concede?.threshold]);
+  }, [boxSelected, boxOcrSelected, sdkSelected, agentSubMode, currentDeckCleanName, status?.human_like?.enabled, status?.concede?.enabled, status?.concede?.threshold]);
 
   return (
     <div className="hs-deck-root">
@@ -1975,16 +2151,16 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                     <span>评测策略与推理引擎配置</span>
                   </div>
                   <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 11 }}>
-                    {isMac ? 'macOS · HearthPilot' : 'Win · 教师参考 / HearthPilot'}
+                    {isMac ? 'macOS · HearthPilot / MCP' : 'Win · 盒子 / HearthPilot / MCP'}
                   </Tag>
                 </div>
 
-                {/* 1. 决策模式（对齐方案 A+C 高亮单选卡片） */}
+                {/* 1. 决策模式（三卡并列：网易炉石盒子 / HearthPilot / MCP & Agent） */}
                 <div>
                   <div className="hs-config-step-label">
                     <span>1. 评测推理源</span>
                   </div>
-                  <div className="hs-radio-card-grid" role="radiogroup" aria-label="决策模式">
+                  <div className="hs-radio-card-grid is-cols-3" role="radiogroup" aria-label="决策模式">
                     <button
                       type="button"
                       role="radio"
@@ -2013,8 +2189,8 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                         {isMac
                           ? '仅支持 Windows'
                           : boxOcrSelected
-                            ? '教师参考源 · OCR 采集对照'
-                            : '教师参考源 · DOM 采集对照'}
+                            ? '教师参考 · OCR 采集'
+                            : '教师参考 · DOM 直读'}
                       </span>
                     </button>
 
@@ -2044,16 +2220,13 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                         内置 {strategyOptions.length || 52} 套模型 · 支持只读
                       </span>
                     </button>
-                  </div>
 
-                  {(sdkStrategyOptions.length > 0 || decisionMode === 'sdk') && (
                     <button
                       type="button"
                       role="radio"
                       aria-checked={sdkSelected}
                       disabled={isRunning || advising || Boolean(busyAction)}
                       className={`hs-radio-card${sdkSelected ? ' is-selected' : ''}`}
-                      style={{ marginTop: 8 }}
                       onClick={() => {
                         if (!sdkSelected) {
                           void handleSelectDecisionMode('sdk');
@@ -2061,7 +2234,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                       }}
                     >
                       <div className="hs-radio-card-top">
-                        <span className="hs-radio-card-title">外部策略 (SDK)</span>
+                        <span className="hs-radio-card-title">MCP / Agent</span>
                         <span className="hs-radio-card-check">
                           {sdkSelected ? (
                             <CheckCircle size={16} weight="fill" />
@@ -2071,45 +2244,372 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                         </span>
                       </div>
                       <span className="hs-radio-card-sub">
-                        已挂载 {sdkStrategyOptions.length} 套自定义子进程 / HTTP 策略插件
+                        {sdkSelected && agentSubMode === 'llm'
+                          ? '大模型 API / SDK 策略'
+                          : 'Coding Agent 一键接入'}
                       </span>
                     </button>
-                  )}
+                  </div>
 
                   {sdkSelected ? (
-                    <div className="hs-radio-subpanel">
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <Space size={6}>
-                          <Text strong style={{ fontSize: 12.5 }}>当前外部策略</Text>
-                          <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 11 }}>
-                            子进程 / HTTP
-                          </Tag>
+                    <div className="hs-radio-subpanel" style={{ gap: 8 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 6,
+                        }}
+                        role="radiogroup"
+                        aria-label="MCP 与外部策略子模式"
+                      >
+                        <Space size={6} wrap>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={agentSubMode === 'mcp'}
+                            disabled={isRunning || advising || Boolean(busyAction)}
+                            className={`hs-mode-chip${agentSubMode === 'mcp' ? ' is-selected' : ''}`}
+                            onClick={() => {
+                              if (agentSubMode !== 'mcp') {
+                                void handleSwitchAgentSubMode('mcp');
+                              }
+                            }}
+                          >
+                            {agentSubMode === 'mcp' && <Check size={12} weight="bold" />}
+                            <span>MCP 客户端接管</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={agentSubMode === 'llm'}
+                            disabled={isRunning || advising || Boolean(busyAction)}
+                            className={`hs-mode-chip${agentSubMode === 'llm' ? ' is-selected' : ''}`}
+                            onClick={() => {
+                              if (agentSubMode !== 'llm') {
+                                void handleSwitchAgentSubMode('llm');
+                              }
+                            }}
+                          >
+                            {agentSubMode === 'llm' && <Check size={12} weight="bold" />}
+                            <span>大模型 API / SDK</span>
+                          </button>
                         </Space>
+
                         <Button
                           size="small"
+                          type="text"
                           icon={<PlugsConnected size={13} weight="bold" />}
+                          style={{ fontSize: 11.5, paddingInline: 6 }}
                           onClick={() => setExtModalOpen(true)}
                         >
-                          管理插件
+                          高级 / 沙盒
                         </Button>
                       </div>
-                      {sdkStrategyOptions.length > 0 ? (
-                        <Select
-                          style={{ width: '100%' }}
-                          disabled={isRunning || advising}
-                          value={selectedSdkKey || undefined}
-                          placeholder="选择已挂载的外部策略"
-                          options={sdkStrategyOptions.map((o) => ({ value: o.key, label: o.label }))}
-                          onChange={(k) => void handleSelectDeck(k)}
-                        />
+
+                      {agentSubMode === 'mcp' ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                          {(() => {
+                            const mcpList = agentStatus?.mcp_clients || [
+                              { id: 'codex', name: 'Codex', detected: false, configured: false, needs_update: false, selected: false, config_path: '' },
+                              { id: 'claude_code', name: 'Claude Code', detected: false, configured: false, needs_update: false, selected: false, config_path: '' },
+                              { id: 'cursor', name: 'Cursor', detected: false, configured: false, needs_update: false, selected: false, config_path: '' },
+                              { id: 'antigravity', name: 'Antigravity', detected: false, configured: false, needs_update: false, selected: false, config_path: '' },
+                            ];
+                            const selectedClient =
+                              mcpList.find((c) => c.selected) ||
+                              mcpList.find((c) => c.configured && !c.needs_update) ||
+                              null;
+                            const activeMcpName =
+                              agentStatus?.active_mcp_client_name || selectedClient?.name || '';
+
+                            return (
+                              <>
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    flexWrap: 'wrap',
+                                    gap: 6,
+                                  }}
+                                >
+                                  <Space size={6} wrap>
+                                    <Tag
+                                      bordered={false}
+                                      color={
+                                        agentStatus?.broker?.decision_pending
+                                          ? 'warning'
+                                          : activeMcpName
+                                            ? 'processing'
+                                            : 'default'
+                                      }
+                                      style={{ margin: 0, fontSize: 11, fontWeight: 600 }}
+                                    >
+                                      {agentStatus?.broker?.decision_pending
+                                        ? `● ${activeMcpName || 'Agent'} 思考中 (T${agentStatus.broker.turn || '?'})`
+                                        : activeMcpName
+                                          ? isRunning || advising
+                                            ? `● ${activeMcpName} 独占接管中`
+                                            : `● 当前选用：${activeMcpName}`
+                                          : '● 请在下方选定 1 个接管客户端'}
+                                    </Tag>
+                                    <Text type="secondary" style={{ fontSize: 11.5 }}>
+                                      {activeMcpName
+                                        ? selectedClient?.id === 'claude_code' || selectedClient?.id === 'codex'
+                                          ? `点上方「开始实景评测」将在后台同步拉起 ${activeMcpName} 接管`
+                                          : `点击开始后将开打口令粘贴至 ${activeMcpName} 对话框即可接管`
+                                        : '点击下方任意客户端一键配置并设为当前接管端'}
+                                    </Text>
+                                  </Space>
+                                  <Space size={5} wrap>
+                                    <Button
+                                      size="small"
+                                      type="primary"
+                                      ghost
+                                      icon={<Copy size={12.5} />}
+                                      onClick={async () => {
+                                        const promptTxt =
+                                          agentStatus?.mcp_snippets?.play_prompt_zh ||
+                                          '请通过 hearthpilot-client MCP 接管当前《炉石传说》对局：持续循环调用 hpc_live_wait_turn(timeout_sec=45) 获取盘面与合法动作菜单（遇 WAIT_TIMEOUT 继续等待），再用 hpc_live_submit_action 提交最优动作（reason 用简短中文），直到收到 MATCH_ENDED 或 match_ended 为 true。';
+                                        try {
+                                          await navigator.clipboard.writeText(promptTxt);
+                                          message.success(
+                                            activeMcpName
+                                              ? `已复制开打口令，粘贴到「${activeMcpName}」即可开打`
+                                              : '已复制开打口令，粘贴到已选定的 MCP 客户端即可开打'
+                                          );
+                                        } catch {
+                                          message.error('复制失败，请检查剪贴板权限');
+                                        }
+                                      }}
+                                    >
+                                      {activeMcpName ? `复制 ${activeMcpName} 开打口令` : '复制开打口令'}
+                                    </Button>
+                                    {agentStatus?.mcp_snippets?.mcp_servers_json && (
+                                      <Tooltip title="复制标准 mcpServers JSON，用于其他任意支持 MCP 的客户端">
+                                        <Button
+                                          size="small"
+                                          icon={<Copy size={12} />}
+                                          onClick={async () => {
+                                            try {
+                                              await navigator.clipboard.writeText(
+                                                agentStatus.mcp_snippets.mcp_servers_json
+                                              );
+                                              message.success('已复制通用 mcpServers JSON 配置');
+                                            } catch {
+                                              message.error('复制失败');
+                                            }
+                                          }}
+                                        >
+                                          通用 JSON
+                                        </Button>
+                                      </Tooltip>
+                                    )}
+                                  </Space>
+                                </div>
+
+                                <div className="hs-mcp-client-grid" role="radiogroup" aria-label="选定当前接管 MCP 客户端">
+                                  {mcpList.map((cl) => {
+                                    const ready = cl.configured && !cl.needs_update;
+                                    const isSelected = Boolean(
+                                      ready && (selectedClient ? selectedClient.id === cl.id : cl.selected)
+                                    );
+                                    const isSelectingThis = mcpInstallBusyId === `${cl.id}:select`;
+                                    const statusCls = isSelected
+                                      ? ' is-selected'
+                                      : cl.needs_update
+                                        ? ' is-warn'
+                                        : ready
+                                          ? ' is-standby'
+                                          : '';
+                                    const statusLabel = isSelectingThis
+                                      ? '正在切换...'
+                                      : isSelected
+                                        ? '当前接管客户端'
+                                        : cl.needs_update
+                                          ? '路径待更新'
+                                          : ready
+                                            ? '已配置 · 点击选用'
+                                            : cl.detected
+                                              ? '已检测 · 待配置'
+                                              : '未检测到';
+                                    const cardCls = [
+                                      'hs-mcp-client-card',
+                                      isSelected ? 'is-selected' : '',
+                                      ready && !isSelected ? 'is-standby' : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' ');
+
+                                    return (
+                                      <div
+                                        key={cl.id}
+                                        role="radio"
+                                        tabIndex={ready ? 0 : -1}
+                                        aria-checked={isSelected}
+                                        className={cardCls}
+                                        onClick={() => {
+                                          if (mcpInstallBusyId) return;
+                                          if (ready && !isSelected) {
+                                            void handleInstallMcpClient(cl.id, 'select');
+                                          }
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if ((e.key === 'Enter' || e.key === ' ') && ready && !isSelected && !mcpInstallBusyId) {
+                                            e.preventDefault();
+                                            void handleInstallMcpClient(cl.id, 'select');
+                                          }
+                                        }}
+                                      >
+                                        <div className="hs-mcp-client-meta">
+                                          <div className="hs-mcp-client-title-row">
+                                            <span
+                                              className={`hs-mcp-radio-dot${isSelected ? ' is-checked' : ''}`}
+                                              aria-hidden="true"
+                                            >
+                                              {isSelected ? '✓' : ''}
+                                            </span>
+                                            <span className="hs-mcp-client-name" title={cl.name}>
+                                              {cl.name}
+                                            </span>
+                                          </div>
+                                          <span className={`hs-mcp-client-status${statusCls}`}>
+                                            {statusLabel}
+                                          </span>
+                                        </div>
+                                        <div
+                                          className="hs-mcp-client-action"
+                                          onClick={(e) => e.stopPropagation()}
+                                        >
+                                          {ready ? (
+                                            <Popconfirm
+                                              title={`从 ${cl.name} 移除 MCP 配置？`}
+                                              okText="移除"
+                                              cancelText="取消"
+                                              onConfirm={() => void handleInstallMcpClient(cl.id, 'remove')}
+                                            >
+                                              <Button
+                                                size="small"
+                                                type="text"
+                                                loading={mcpInstallBusyId === `${cl.id}:remove`}
+                                                style={{ fontSize: 11.5, paddingInline: 6 }}
+                                              >
+                                                移除
+                                              </Button>
+                                            </Popconfirm>
+                                          ) : (
+                                            <Button
+                                              size="small"
+                                              type={cl.needs_update || cl.detected ? 'primary' : 'default'}
+                                              ghost={cl.detected && !cl.needs_update}
+                                              loading={mcpInstallBusyId === `${cl.id}:install`}
+                                              onClick={() => void handleInstallMcpClient(cl.id, 'install')}
+                                              style={{ fontSize: 11.5, paddingInline: 8 }}
+                                            >
+                                              {cl.needs_update ? '一键更新' : '一键配置'}
+                                            </Button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </>
+                            );
+                          })()}
+                        </div>
                       ) : (
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            尚未挂载外部策略插件，可导入或切回 HearthPilot。
-                          </Text>
-                          <Button size="small" onClick={() => setExtModalOpen(true)}>
-                            去挂载
-                          </Button>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                          {nonMcpSdkOptions.length > 1 && (
+                            <Select
+                              size="small"
+                              style={{ width: '100%' }}
+                              disabled={isRunning || advising}
+                              value={selectedSdkKey || undefined}
+                              placeholder="选择已配置的 API 或外部策略插件"
+                              options={nonMcpSdkOptions.map((o) => ({ value: o.key, label: o.label }))}
+                              onChange={(k) => void handleSelectDeck(k)}
+                            />
+                          )}
+
+                          {(selectedSdkKey === '' ||
+                            selectedSdkKey === CUSTOM_LLM_KEY ||
+                            nonMcpSdkOptions.length === 0 ||
+                            !nonMcpSdkOptions.some((o) => o.key === selectedSdkKey)) && (
+                            <>
+                              <div className="hs-llm-form-grid">
+                                <Input
+                                  size="small"
+                                  addonBefore="Base URL"
+                                  disabled={isRunning || advising}
+                                  placeholder="https://.../v1"
+                                  value={llmApiBase}
+                                  onChange={(e) => setLlmApiBase(e.target.value)}
+                                />
+                                <Input
+                                  size="small"
+                                  addonBefore="Model"
+                                  disabled={isRunning || advising}
+                                  placeholder="输入模型 ID"
+                                  value={llmModel}
+                                  onChange={(e) => setLlmModel(e.target.value)}
+                                />
+                              </div>
+                              <div className="hs-llm-form-grid">
+                                <Input.Password
+                                  size="small"
+                                  addonBefore="API Key"
+                                  disabled={isRunning || advising}
+                                  placeholder={
+                                    agentStatus?.custom_llm?.has_api_key
+                                      ? `已保存 (${agentStatus.custom_llm.api_key_masked})，留空不变`
+                                      : '输入 API Key（本地服务可留空）'
+                                  }
+                                  value={llmApiKey}
+                                  onChange={(e) => setLlmApiKey(e.target.value)}
+                                />
+                                <Input
+                                  size="small"
+                                  addonBefore="名称"
+                                  disabled={isRunning || advising}
+                                  placeholder="自定义大模型 API"
+                                  value={llmName}
+                                  onChange={(e) => setLlmName(e.target.value)}
+                                />
+                              </div>
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  flexWrap: 'wrap',
+                                  gap: 8,
+                                }}
+                              >
+                                <Checkbox
+                                  disabled={isRunning || advising}
+                                  checked={llmDisableThinking}
+                                  onChange={(e) => setLlmDisableThinking(e.target.checked)}
+                                  style={{ fontSize: 11.5 }}
+                                >
+                                  关闭思考链（极速直出）
+                                </Checkbox>
+                                <Button
+                                  size="small"
+                                  type="primary"
+                                  disabled={isRunning || advising}
+                                  loading={llmSaving}
+                                  onClick={() => void handleSaveCustomLlm()}
+                                >
+                                  {agentStatus?.custom_llm?.configured && selectedSdkKey === CUSTOM_LLM_KEY
+                                    ? '更新配置'
+                                    : '保存并启用'}
+                                </Button>
+                              </div>
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
@@ -2804,7 +3304,9 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                       {boxSelected
                         ? '炉石盒子实时推荐'
                         : sdkSelected
-                          ? '开放 SDK 实时策略决策'
+                          ? agentSubMode === 'mcp'
+                            ? 'MCP Agent 实时步进决策'
+                            : '大模型 / 外部策略实时决策'
                           : 'HearthPilot 实时策略决策链'}
                     </span>
                   </div>

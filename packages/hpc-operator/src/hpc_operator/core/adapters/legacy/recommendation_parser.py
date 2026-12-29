@@ -45,7 +45,7 @@ class RecommendationParser:
     # 或「发射我方1号位星舰」（我方前缀可选）。
     _starship = re.compile(r"^(?:发射|操作)(?:我方)?([1-9]\d*)号位星舰$")
     _discover = re.compile(
-        r"^(?:选择我方([1-4])号位卡牌|选(?:择)?第([1-4])个选项)$")
+        r"^(?:选择(?:我方)?([1-4])号位(?:卡牌|选项)|选(?:择)?第([1-4])个选项)$")
     # 选项/发现结算后，游戏还要你再点一个目标时盒子的写法（真实面板实测）：
     #   「选择对方2号位卡牌」+ 下一行目标卡名（克苏恩「凝视」、鲍勃「招募随从」）。
     # 与发现面板的「选择我方N号位卡牌」区别：带「对方/敌方」的只能是场面目标；
@@ -179,6 +179,17 @@ class RecommendationParser:
             slots = tuple(sorted({int(match.group(1)) for match in mulligans}))
             return self._build(ocr, turn_number, log_revision,
                                ActionKind.MULLIGAN, mulligan_slots=slots)
+        if not action_lines and len(lines) >= 2 and lines[0] == "选择卡牌":
+            # 盒子 /client-jipaiqi/ai-recommend 在部分连续发现（如僵尸兽二选）下仅输出
+            # 「打法参考A / 选择卡牌 / <候选野兽卡名>」而不带号位：交由适配层按 Power.log
+            # 当前 general_choice_cards 卡名唯一反查号位。
+            target = self._optional_board_or_hero_target(
+                lines[2:], "unsupported_discover_target")
+            return self._build(
+                ocr, turn_number, log_revision, ActionKind.CHOOSE_DISCOVER,
+                source=None,
+                target=target,
+                target_name=lines[1])
         if len(action_lines) != 1:
             raise RecommendationParseError("ambiguous_actions")
         primary = action_lines[0]

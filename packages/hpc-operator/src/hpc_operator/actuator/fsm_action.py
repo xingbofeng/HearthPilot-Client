@@ -861,6 +861,9 @@ def _on_player_turn_became_ready(snapshot, probe_key) -> None:
             except Exception:
                 pass
 
+        if str(effective_strategy_setting() or "").startswith(("ext:", "http:", "agent:")):
+            # 外部大模型 / 远程策略 / Coding Agent 本身每步已有 ~1s 真实推理耗时，不再叠加人工回合初空等
+            return
         ctx = _current_turn_context(snapshot)
         delay = rt.sample_turn_start_delay(ctx)
         if delay > 0:
@@ -1014,6 +1017,9 @@ def _human_like_post_action_pause(action_kind=None) -> bool:
     try:
         settings = human_like_settings()
         if not settings.get("enabled"):
+            return False
+        if str(effective_strategy_setting() or "").startswith(("ext:", "http:", "agent:")):
+            # 外部大模型 / Coding Agent 每步推理已自带真实人类级思考间隔，跳过额外步间随机延时避免双重叠加卡顿
             return False
         # 烧绳保护：单回合已耗时超过 32s（如硬币贼/法术萨高连击回合或古神长动画）时自动切入极速收官，杜绝烧绳超时
         if _my_turn_started_at > 0 and (time.monotonic() - _my_turn_started_at) >= 32.0:
@@ -3400,6 +3406,12 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
         if (recommendation_flow is not None
                 and _modal_choice_probe_due(snapshot)):
             choice_open = _choice_panel_open()
+            if (
+                not getattr(recommendation_flow, "box_ai", True)
+                and not choice_open
+                and getattr(snapshot, "target_choice_id", None) is None
+            ):
+                return None
             allowed = {ActionKind.USE_ABILITY}
             if not getattr(recommendation_flow, "box_ai", True):
                 allowed.update({
@@ -3498,6 +3510,17 @@ def Battling():
                         source_mode="auto",
                         log_state=log_state,
                     )
+                except Exception:
+                    pass
+                try:
+                    from hpc_operator.runtime.agent_broker import get_agent_turn_broker
+
+                    end_res = (
+                        "CONCEDED"
+                        if (_concede_triggered or my_playstate == "CONCEDED")
+                        else ("WON" if won_game else "LOST")
+                    )
+                    get_agent_turn_broker().notify_match_end(won=won_game, result=end_res)
                 except Exception:
                     pass
                 if runtime_strategy_override:

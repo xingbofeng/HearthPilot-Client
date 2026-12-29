@@ -10,6 +10,7 @@ from hpc_protocol import (
     DecisionTrace,
     GameAction,
     MatchTrajectoryRecorder,
+    ProtocolActionError,
     StrategyProvider,
 )
 
@@ -19,6 +20,7 @@ from hpc_operator.perception.observation_adapter import (
     observation_from_strategy_state,
     proposed_action_identity_key,
 )
+from hpc_operator.runtime.agent_broker import AgentDecisionPending, InteractiveAgentStrategyProvider
 
 
 class ProtocolEngineBridge:
@@ -64,6 +66,64 @@ class ProtocolEngineBridge:
         self._recorder: Optional[MatchTrajectoryRecorder] = None
         self._last_match_id: str = ""
         self._loaded = False
+        self.last_pending_agent: bool = False
+        self.is_waiting_animation: bool = False
+        self._last_semantic_sig: Optional[tuple[Any, ...]] = None
+        self._last_gate_warn_fp: str = ""
+
+    @property
+    def is_interactive_agent(self) -> bool:
+        return isinstance(self.provider, InteractiveAgentStrategyProvider)
+
+    @property
+    def supports_fingerprint_rebase(self) -> bool:
+        return True
+
+    @staticmethod
+    def _semantic_obs_signature(obs: Any) -> tuple[Any, ...]:
+        me = obs.me
+        opp = obs.opponent
+        hand_sig = tuple(
+            (c.slot, c.entity_id, c.card_id, c.cost, c.can_use)
+            for c in (me.hand if me else ())
+        )
+        my_board_sig = tuple(
+            (m.slot, m.entity_id, m.card_id, m.atk, m.health, m.can_attack, m.can_use, m.taunt, m.divine_shield, m.dormant)
+            for m in (me.board if me else ())
+        )
+        opp_board_sig = tuple(
+            (m.slot, m.entity_id, m.card_id, m.atk, m.health, m.taunt, m.divine_shield, m.stealth, m.immune, m.dormant)
+            for m in (opp.board if opp else ())
+        )
+        choices_sig = tuple((c.slot, c.entity_id, c.card_id) for c in (obs.choice_options or ()))
+        legal_sig = tuple(a.summary() for a in (obs.legal_actions or ()))
+        return (
+            obs.match_id,
+            obs.turn,
+            obs.phase,
+            obs.is_my_turn,
+            obs.choice_seq,
+            (me.mana, me.max_mana, me.hero.health if me and me.hero else 0, me.hero.armor if me and me.hero else 0, me.hero.atk if me and me.hero else 0) if me else None,
+            (opp.hero.health if opp and opp.hero else 0, opp.hero.armor if opp and opp.hero else 0) if opp else None,
+            hand_sig,
+            my_board_sig,
+            opp_board_sig,
+            choices_sig,
+            legal_sig,
+        )
+
+    def matches_submitted_fingerprint(self, state: Any) -> bool:
+        if self._last_semantic_sig is None or state is None:
+            return False
+        try:
+            obs_now = observation_from_strategy_state(
+                state,
+                deck_name=self.deck_name,
+                deck_code=self.deck_code,
+            )
+            return self._semantic_obs_signature(obs_now) == self._last_semantic_sig
+        except Exception:
+            return False
 
     def _ensure_loaded(self) -> None:
         if not self._loaded:
@@ -155,8 +215,9 @@ class ProtocolEngineBridge:
                     provider_id=self.strategy_key,
                 )
 
-    def choose_mulligan(self, state: Any) -> list[int]:
+    def choose_mulligan(self, state: Any) -> Optional[list[int]]:
         self._ensure_loaded()
+        self.last_pending_agent = False
         obs = observation_from_strategy_state(
             state,
             deck_name=self.deck_name,
@@ -164,7 +225,20 @@ class ProtocolEngineBridge:
             rope_remaining_sec=self._turn_duration_sec,
         )
         self._ensure_match(obs.match_id)
-        trace = self.provider.decide(obs)
+        try:
+            trace = self.provider.decide(obs)
+        except AgentDecisionPending:
+            self.last_pending_agent = True
+            return None
+        except ProtocolActionError as exc:
+            if exc.error_code == "LIVE_AGENT_DISABLED":
+                self.last_pending_agent = True
+                fp = obs.effective_fingerprint()
+                if self._last_gate_warn_fp != fp:
+                    self._last_gate_warn_fp = fp
+                    self._report(f"[Agent 门禁] {exc.message}")
+                return None
+            raise
         if self._recorder is not None:
             self._recorder.record_step(obs, trace)
         try:
@@ -211,8 +285,16 @@ class ProtocolEngineBridge:
         rope_burning: bool = False,
         rope_remaining_sec: Optional[float] = None,
     ) -> tuple[list[ProposedAction], float]:
+        self.last_pending_agent = False
+        self.is_waiting_animation = False
+        self._last_semantic_sig = None
         if stopped is not None and stopped():
+            if isinstance(self.provider, InteractiveAgentStrategyProvider):
+                self.provider._broker.notify_abort()
             return [], 0.5
+        if bool(getattr(state, "client_animation_busy", False)):
+            self.is_waiting_animation = True
+            return [], float(self._latest_winrate if self._latest_winrate is not None else 0.5)
         self._ensure_loaded()
         turn = int(getattr(state, "game_num_turns_in_play", 1) or 1)
         is_my_turn = bool(getattr(state, "is_my_turn", True))
@@ -229,7 +311,24 @@ class ProtocolEngineBridge:
             rope_burning=bool(rope_burning or self._rope_burning),
         )
         self._ensure_match(obs.match_id)
-        trace: DecisionTrace = self.provider.decide(obs)
+        try:
+            if isinstance(self.provider, InteractiveAgentStrategyProvider):
+                trace = self.provider.decide(obs, stopped=stopped)
+            else:
+                trace = self.provider.decide(obs)
+            self._last_semantic_sig = self._semantic_obs_signature(obs)
+        except AgentDecisionPending:
+            self.last_pending_agent = True
+            return [], float(self._latest_winrate if self._latest_winrate is not None else 0.5)
+        except ProtocolActionError as exc:
+            if exc.error_code == "LIVE_AGENT_DISABLED":
+                self.last_pending_agent = True
+                fp = obs.effective_fingerprint()
+                if self._last_gate_warn_fp != fp:
+                    self._last_gate_warn_fp = fp
+                    self._report(f"[Agent 门禁] {exc.message}")
+                return [], float(self._latest_winrate if self._latest_winrate is not None else 0.5)
+            raise
         if self._recorder is not None:
             self._recorder.record_step(obs, trace)
         try:

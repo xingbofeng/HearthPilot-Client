@@ -74,8 +74,12 @@ class StrategyState:
             getattr(log_state, "general_choice_entity_ids", {}))
         self.target_choice_id = getattr(log_state, "target_choice_id", None)
         self.my_player_id = log_state.my_player_id
+        self.log_revision = int(getattr(log_state, "revision", 0) or 0)
+        self.game_type = str(getattr(log_state, "game_type", "") or "")
+        self.format_type = str(getattr(log_state, "format_type", "") or "")
         self.game_generation = int(getattr(log_state, "game_generation", 0) or 0)
         self.power_options = deepcopy(log_state.power_options)
+        self.power_end_turn_error = str(getattr(log_state, "power_end_turn_error", "") or "")
         self.hand_entry_count = log_state.hand_entry_count
         self.reset_count = int(getattr(log_state, "reset_count", 0) or 0)
         self.general_choice_seq = int(getattr(log_state, "general_choice_seq", 0) or 0)

@@ -1,8 +1,9 @@
 """Execute exactly one validated recommendation and verify its result."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
+from functools import lru_cache
 import inspect
 from pathlib import Path
 import time
@@ -62,6 +63,83 @@ _CHOICE_FALLBACK_BLOCK_MARKERS = (
     "hearthstone_not_foreground",
     "required_process_missing",
 )
+
+_ZOMBEAST_SOURCE_CARD_IDS = frozenset({
+    "TLC_EVENT_400",
+    "ICC_828p",
+    "RLK_821",
+    "TB_ZombeastSpell",
+})
+
+
+def _is_general_choice_modal(state) -> bool:
+    """Power.log 是否表明我方通用模态选择面板（发现/僵尸兽/拼装/时间线）正在弹出或已开着。"""
+    if getattr(state, "discover_choice_count", None) in (1, 2, 3, 4):
+        return True
+    return bool(getattr(state, "discover_choice_pending", False))
+
+
+@lru_cache(maxsize=1)
+def _zombeast_card_db() -> dict[str, dict]:
+    try:
+        import json
+        from hpc_operator.paths import resolve_cards_json_path
+
+        raw = json.loads(Path(resolve_cards_json_path()).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+        if isinstance(raw, list):
+            return {
+                str(item["id"]): item
+                for item in raw
+                if isinstance(item, dict) and item.get("id")
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _rank_zombeast_fallback_slots(choices: dict, choice_count: int) -> list[int]:
+    """为僵尸兽（如围攻城门 TLC_EVENT_400 一选/二选）在盒子无有效推荐时按实战价值排定 1-based 槽位顺序。"""
+    slots = list(range(1, int(choice_count) + 1))
+    if not choices or len(slots) <= 1:
+        return slots
+    db = _zombeast_card_db()
+    if not db:
+        return slots
+
+    def _score_slot(slot_1based: int) -> tuple[float, int]:
+        cid = str(choices.get(slot_1based - 1) or "").strip()
+        meta = db.get(cid) if cid else None
+        if not isinstance(meta, dict):
+            return (0.0, -slot_1based)
+        cost = int(meta.get("cost") or 0)
+        atk = int(meta.get("attack") or 0)
+        hp = int(meta.get("health") or 0)
+        txt = str(meta.get("text") or "")
+        mechs = {str(m).upper() for m in (meta.get("mechanics") or ())}
+        val = (atk + hp) - max(0, cost) * 2.1
+        if "CHARGE" in mechs or "冲锋" in txt:
+            val += 6.5
+        if "RUSH" in mechs or "突袭" in txt:
+            val += 5.5
+        if "LIFESTEAL" in mechs or "吸血" in txt:
+            val += 4.5
+        if "POISONOUS" in mechs or "剧毒" in txt:
+            val += 4.0
+        if "TAUNT" in mechs or "嘲讽" in txt:
+            val += 2.8
+        if "STEALTH" in mechs or "潜行" in txt:
+            val += 2.2
+        if "WINDFURY" in mechs or "风怒" in txt:
+            val += 2.5
+        if "DIVINE_SHIELD" in mechs or "圣盾" in txt:
+            val += 2.5
+        if "休眠" in txt or "DORMANT" in mechs:
+            val -= 4.0
+        return (val, -slot_1based)
+
+    return sorted(slots, key=_score_slot, reverse=True)
 
 
 def is_timeline_choice(state) -> bool:
@@ -249,6 +327,13 @@ class RecommendationFlow:
         self._exhausted_box_keys = set()
         self._exhausted_turn = _UNSET_TURN
         self._seen_game_generation = None
+        # 本回合已在模态通用选择面板上消费过的原始推荐文本 (turn, canonical_raw)：
+        # 面板关闭后若盒子 DOM 仍冻结在该旧文案（如僵尸兽二选结束后仍停在一选野兽名，
+        # 而合成进手牌的僵尸兽在 Power.log 中恰好继承一选野兽 CardID/卡名），
+        # 绝不能被 _adapt_choice_target_only 误判为“点手牌/随从选目标”。
+        self._consumed_discover_raws: set[tuple[int, str]] = set()
+        self._stale_choice_stall_key: tuple[int, str] | None = None
+        self._stale_choice_stall_since: float | None = None
         self._seen_entry_count = None
         # 免费那张只让给“我方这个回合还没执行过动作时”出现的第一次手牌增加，
         # 这样 Power.log 晚几拍、出牌抽到的牌先被看到时，也不会被误当成免费那张。
@@ -460,6 +545,9 @@ class RecommendationFlow:
         self._seen_reset_count = cur_reset
         if turn != self._exhausted_turn or new_game or rewound:
             self._exhausted_box_keys.clear()
+            self._consumed_discover_raws.clear()
+            self._stale_choice_stall_key = None
+            self._stale_choice_stall_since = None
             self._exhausted_turn = turn
             self._waiting_update_key = None
             self._waiting_update_since = None
@@ -516,25 +604,109 @@ class RecommendationFlow:
         return self._maybe_box_choice_fallback(result, allowed_action_kinds)
 
     def _prioritize_timeline(self, state, proposed=None):
-        """时间线打开后，旧的出牌动作既不能重放，也不能挡住选项兜底。"""
-        if not is_timeline_choice(state):
+        """兼容入口：委托给通用模态选择面板抢占守卫。"""
+        return self._prioritize_modal_choice(state, proposed)
+
+    def _prioritize_modal_choice(self, state, proposed=None):
+        """模态选择面板（时间线/发现/围攻城门僵尸兽一二选/拼装）打开或正在弹出时，
+        旧的出牌/攻击/技能/结束回合动作既不能在模态框底下盲点，也不能挂着 pending 挡死选项兜底。"""
+        if not _is_general_choice_modal(state):
             return False
+        timeline = is_timeline_choice(state)
         pending = self.pending_action
-        if pending is not None and (
-                pending.postcondition != "choice_resolved"
-                or _choice_panel_key(pending.before_state) != _choice_panel_key(state)):
-            self.consumed.mark_consumed(self._pending_consumed_key(pending))
-            self._clear_pending()
-        if getattr(state, "discover_choice_count", None) != 2:
+        if pending is not None:
+            if pending.postcondition != "choice_resolved":
+                self.consumed.mark_consumed(self._pending_consumed_key(pending))
+                self._clear_pending()
+            elif timeline and _choice_panel_key(pending.before_state) != _choice_panel_key(state):
+                self.consumed.mark_consumed(self._pending_consumed_key(pending))
+                self._clear_pending()
+        choice_count = getattr(state, "discover_choice_count", None)
+        if timeline and choice_count != 2:
             return True  # 选项已写入，但尚未收到 ChoiceCardMgr BEGIN。
-        stale = proposed is not None and proposed.action not in (
-            ActionKind.TIMELINE_KEEP, ActionKind.TIMELINE_UNDO, ActionKind.CHOOSE_DISCOVER)
-        if (stale and self.pending_action is not None and self.pending_timeout > 0
-                and self.clock() >= self.pending_action.deadline):
-            # 补点后面板仍在，盒子又退回出牌文案：释放失效的选项点击，
-            # 让有次数上限的面板兜底可以继续，而非永远等待这一击。
-            self._release_unreadable_pending()
+        if choice_count not in (1, 2, 3, 4):
+            return True  # 通用选择（如围攻城门奖励动画期）尚未收到 ChoiceCardMgr BEGIN。
+        if proposed is None:
+            return False
+        if timeline:
+            valid_actions = (
+                ActionKind.TIMELINE_KEEP,
+                ActionKind.TIMELINE_UNDO,
+                ActionKind.CHOOSE_DISCOVER,
+            )
+        elif _is_assemble_choice_state(state):
+            valid_actions = (
+                ActionKind.ASSEMBLE_CHOICE,
+                ActionKind.CHOOSE_DISCOVER,
+            )
+        else:
+            valid_actions = (ActionKind.CHOOSE_DISCOVER,)
+        stale = proposed.action not in valid_actions
+        if stale and self.pending_action is not None:
+            if (
+                self.pending_action.postcondition != "choice_resolved"
+                or self._pending_choice_advanced(self.pending_action, state)
+            ):
+                # 连续选择（如僵尸兽二选）已弹出，但盒子反而退回了普通出牌/结束回合文案：
+                # 立即结清上一选 pending，让 _maybe_box_choice_fallback 第一时间接管二选。
+                self.consumed.mark_consumed(
+                    self._pending_consumed_key(self.pending_action))
+                self._clear_pending()
+            elif self.pending_timeout > 0 and self.clock() >= self.pending_action.deadline:
+                # 补点后面板仍在，盒子又退回出牌文案：释放失效的选项点击，
+                # 让有次数上限的面板兜底可以继续，而非永远等待这一击。
+                self._release_unreadable_pending()
         return stale
+
+    def _maybe_end_turn_on_wedged_post_choice(
+        self, state, allowed_action_kinds, reason_detail: str
+    ):
+        """当模态选择已全部关闭、未配置本地 fallback_planner，且盒子 DOM 长时间（15s）
+        卡死在旧的已消费选择文案不刷新时，主动结束回合防止烧绳。"""
+        if self.fallback_enabled and self.fallback_planner is not None:
+            return None
+        if (
+            state is None
+            or not getattr(state, "is_my_turn", False)
+            or _is_general_choice_modal(state)
+            or (allowed_action_kinds is not None and ActionKind.END_TURN not in allowed_action_kinds)
+        ):
+            return None
+        cur_turn = int(getattr(state, "game_num_turns_in_play", 0) or 0)
+        cur_rev = int(getattr(state, "log_revision", 0) or 0)
+        self._stale_choice_stall_key = None
+        self._stale_choice_stall_since = None
+        self._clear_pending()
+        self._announce(
+            f"[兜底] 盒子连续 {self._unplayable_stall_timeout_seconds:.0f}s 停留在已结算的选择推荐"
+            f"（{reason_detail}）未刷新，主动结束回合避免烧绳惩罚。"
+        )
+        end_proposed = ProposedAction(
+            action_id=f"box-wedged-choice-endturn-{cur_rev}",
+            frame_id=f"box-wedged-choice-endturn-{cur_rev}",
+            created_at=time.time(),
+            turn_number=cur_turn,
+            log_revision=cur_rev,
+            raw_instruction="结束回合",
+            normalized_instruction="结束回合",
+            action=ActionKind.END_TURN,
+            semantic_confidence=1.0,
+        )
+        try:
+            end_adapted = self.adapter(end_proposed, state)
+            print(f"[执行] {self._execution_text(end_adapted, end_proposed)}")
+            end_res = self.controller.execute(end_adapted.manual_action, state)
+            if getattr(end_res, "cancelled", False):
+                return FlowStepResult(FlowStepStatus.OBSERVE, "stopped")
+            if end_res.executed:
+                self._print_execution_result(end_res)
+                self._acted_this_turn = True
+                return FlowStepResult(
+                    FlowStepStatus.EXECUTED, "wedged_choice_end_turn_fallback"
+                )
+        except Exception:
+            pass
+        return None
 
     def _run_decision_source(self, allowed_action_kinds=None):
         try:
@@ -636,6 +808,13 @@ class RecommendationFlow:
             pending = self.pending_action
             if pending is not None:
                 if not same_pending:
+                    still_unconfirmed_same_choice = (
+                        pending.postcondition == "choice_resolved"
+                        and getattr(fresh_state, "discover_choice_count", None) in (1, 2, 3, 4)
+                        and _choice_panel_key(pending.before_state) == _choice_panel_key(fresh_state)
+                    )
+                    if still_unconfirmed_same_choice:
+                        self.consumed.discard(self._pending_consumed_key(pending))
                     self._clear_pending()
                 else:
                     confirmed = (
@@ -701,6 +880,23 @@ class RecommendationFlow:
                                     FlowStepStatus.OBSERVE,
                                     "waiting_recommendation_update")
                         else:
+                            if (
+                                pending.action_kind in (
+                                    ActionKind.CHOOSE_DISCOVER,
+                                    ActionKind.ASSEMBLE_CHOICE,
+                                )
+                                and not _is_general_choice_modal(fresh_state)
+                                and getattr(fresh_state, "target_choice_id", None) is None
+                                and self._unplayable_stall_timeout_seconds > 0
+                                and (now - pending.confirmed_at) >= self._unplayable_stall_timeout_seconds
+                            ):
+                                rescued = self._maybe_end_turn_on_wedged_post_choice(
+                                    fresh_state,
+                                    allowed_action_kinds,
+                                    pending.raw_instruction or pending.instruction,
+                                )
+                                if rescued is not None:
+                                    return rescued
                             return FlowStepResult(
                                 FlowStepStatus.OBSERVE,
                                 "waiting_recommendation_update")
@@ -784,10 +980,39 @@ class RecommendationFlow:
                     not in (1, 2, 3, 4)):
                 return FlowStepResult(FlowStepStatus.OBSERVE, "opponent_turn")
             # 动画等待或重试刷新期间，面板可能刚弹出，也可能已由用户选完。
-            if (self._prioritize_timeline(fresh_state, proposed)
-                    or (is_timeline_choice(state)
+            if (self._prioritize_modal_choice(fresh_state, proposed)
+                    or (_is_general_choice_modal(state)
                         and _choice_panel_key(state) != _choice_panel_key(fresh_state))):
                 return FlowStepResult(FlowStepStatus.OBSERVE, "waiting_recommendation_update")
+            if (
+                self.box_ai
+                and proposed.action == ActionKind.CHOOSE_DISCOVER
+                and not _is_general_choice_modal(fresh_state)
+                and getattr(fresh_state, "target_choice_id", None) is None
+            ):
+                cur_raw = self._evidence_raw_text(proposed, evidence)
+                if cur_raw and (proposed.turn_number, cur_raw) in self._consumed_discover_raws:
+                    now = self.clock()
+                    stall_key = (proposed.turn_number, cur_raw)
+                    if self._stale_choice_stall_key != stall_key:
+                        self._stale_choice_stall_key = stall_key
+                        self._stale_choice_stall_since = now
+                    elif (
+                        self._unplayable_stall_timeout_seconds > 0
+                        and self._stale_choice_stall_since is not None
+                        and (now - self._stale_choice_stall_since)
+                        >= self._unplayable_stall_timeout_seconds
+                    ):
+                        rescued = self._maybe_end_turn_on_wedged_post_choice(
+                            fresh_state, allowed_action_kinds, cur_raw
+                        )
+                        if rescued is not None:
+                            return rescued
+                    return FlowStepResult(
+                        FlowStepStatus.OBSERVE, "waiting_recommendation_update"
+                    )
+            self._stale_choice_stall_key = None
+            self._stale_choice_stall_since = None
             adapted = self.adapter(proposed, fresh_state)
             if self._box_slot_entity_changed(proposed, adapted, evidence=evidence):
                 return FlowStepResult(
@@ -905,6 +1130,16 @@ class RecommendationFlow:
             self._print_execution_result(result)
             self._unplayable_stall_key = None
             self._unplayable_stall_since = None
+            if (
+                self.box_ai
+                and proposed.action == ActionKind.CHOOSE_DISCOVER
+                and getattr(fresh_state, "discover_choice_count", None) in (1, 2, 3, 4)
+            ):
+                consumed_raw = self._evidence_raw_text(proposed, current_evidence)
+                if consumed_raw:
+                    self._consumed_discover_raws.add(
+                        (proposed.turn_number, consumed_raw)
+                    )
             # 本回合已经动过手：之后再出现的手牌增加都是“操作触发的抽牌”，
             # 不能再当成回合开始那张免费的。
             self._acted_this_turn = True
@@ -1218,7 +1453,14 @@ class RecommendationFlow:
             )
             action_desc = f"选择拼装第 {slot_1based} 号位并确认"
         else:
-            slot_1based = (attempt_idx % fresh_count) + 1
+            source_cid = str(
+                getattr(fresh_state, "general_choice_source_card_id", None) or ""
+            ).strip()
+            if source_cid in _ZOMBEAST_SOURCE_CARD_IDS:
+                ranked_slots = _rank_zombeast_fallback_slots(choices, fresh_count)
+                slot_1based = ranked_slots[attempt_idx % len(ranked_slots)]
+            else:
+                slot_1based = (attempt_idx % fresh_count) + 1
             proposed = ProposedAction(
                 action_id=f"box-choice-fallback-{fresh_revision}-{attempt_idx}",
                 frame_id=f"box-choice-fallback-{fresh_revision}",
@@ -1391,6 +1633,19 @@ class RecommendationFlow:
                 self._local_retry_count = 0
                 return FlowStepResult(FlowStepStatus.OBSERVE, "opponent_turn")
         # 3) 搜索（把本回合的失败拉黑/预备实体/已动作信号带给搜索）。
+        uses_fp_rebase = bool(
+            getattr(planner, "supports_fingerprint_rebase", False)
+            or getattr(planner, "is_interactive_agent", False)
+        )
+        if uses_fp_rebase:
+            state, revision = self._wait_for_hand_animation()
+            state, revision = self._wait_for_client_animation(state, revision)
+            if self.stopped():
+                return FlowStepResult(FlowStepStatus.OBSERVE, "stopped")
+            if (not getattr(state, "is_my_turn", False)
+                    and getattr(state, "discover_choice_count", None)
+                    not in (1, 2, 3, 4)):
+                return FlowStepResult(FlowStepStatus.OBSERVE, "opponent_turn")
         try:
             state.log_revision = revision
             state.blocked_action_keys = set(self._blocked_local_actions)
@@ -1413,6 +1668,10 @@ class RecommendationFlow:
             if getattr(planner, "is_waiting_animation", False):
                 return FlowStepResult(
                     FlowStepStatus.OBSERVE, "waiting_client_animation"
+                )
+            if getattr(planner, "last_pending_agent", False):
+                return FlowStepResult(
+                    FlowStepStatus.OBSERVE, "waiting_agent_decision"
                 )
             return self._retry("no_local_action")
         self.last_plan = {
@@ -1448,7 +1707,16 @@ class RecommendationFlow:
         if chosen.turn_number != fresh_state.game_num_turns_in_play:
             return self._retry("turn_changed")
         if revision != fresh_revision or chosen.log_revision != revision:
-            return self._retry("revision_changed")
+            fp_matcher = getattr(planner, "matches_submitted_fingerprint", None)
+            if (
+                uses_fp_rebase
+                and callable(fp_matcher)
+                and fp_matcher(fresh_state)
+            ):
+                revision = fresh_revision
+                chosen = replace(chosen, log_revision=fresh_revision)
+            else:
+                return self._retry("revision_changed")
         if (not getattr(fresh_state, "is_my_turn", False)
                 and getattr(fresh_state, "discover_choice_count", None)
                 not in (1, 2, 3, 4)):
@@ -1982,7 +2250,17 @@ class RecommendationFlow:
         if not check_recommendation:
             return (ResultStatus.COMPLETED if log_changed
                     else ResultStatus.UNCONFIRMED)
-        if recommendation_changed:
+        same_open_modal_choice = (
+            not log_changed
+            and proposed.action in (
+                ActionKind.CHOOSE_DISCOVER,
+                ActionKind.ASSEMBLE_CHOICE,
+            )
+            and getattr(before_state, "discover_choice_count", None) in (1, 2, 3, 4)
+            and bool(getattr(before_state, "general_choice_entity_ids", None))
+            and _choice_panel_key(before_state) == _choice_panel_key(after_state)
+        )
+        if recommendation_changed and not same_open_modal_choice:
             return ResultStatus.COMPLETED
         if proposed.action in (ActionKind.TIMELINE_UNDO,
                                ActionKind.TIMELINE_KEEP):

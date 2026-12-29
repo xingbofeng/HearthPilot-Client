@@ -992,3 +992,163 @@ def test_zombeast_consecutive_discover_in_box_dom_mode_never_deadlocks(monkeypat
     assert type(ctrl5.executed[1]).__name__ == "EndTurnAction"
     assert r5_fb.status in (FlowStepStatus.EXECUTED, FlowStepStatus.OBSERVE)
 
+    # --- Case 6: Choice #2 opens while Box DOM prematurely jumps to main-turn PLAY_CARD / END_TURN ->
+    #     must NEVER drag hand cards underneath Zombeast modal, clears Choice #1 pending immediately,
+    #     and smart Zombeast fallback picks the highest-value keyword beast! ---
+    now6 = [600.0]
+    rev6 = [60]
+    dom6 = ["打法参考A\n选择我方1号位卡牌\n远古翼手龙"]
+    st6_c1 = _make_state(3, 1, {0: "TLC_246", 1: "TLC_827", 2: "CORE_BT_201"}, {0: "161", 1: "162", 2: "163"})
+    st6_c1.my_hand_cards = [
+        SimpleNamespace(entity_id="h6", card_id="BE_193", name="膨水鳐", cardtype="MINION", current_cost=1)
+    ]
+    st6 = [st6_c1]
+
+    def _on_exec_6(action):
+        rev6[0] += 1
+        if getattr(action, "choice_entity_id", None) == "161":
+            # Choice #2 opens (CS2_172 vanilla 3/2 vs UNG_808 Stubborn Gastropod Taunt+Poisonous vs CS2_119 2/7)
+            c2 = _make_state(3, 2, {0: "CS2_172", 1: "UNG_808", 2: "CS2_119"}, {0: "261", 1: "262", 2: "263"})
+            c2.my_hand_cards = list(st6_c1.my_hand_cards)
+            st6[0] = c2
+            # HSBox mistakenly switches back to playing a hand minion while Choice #2 modal is open!
+            dom6[0] = "打法参考A\n打出1号位随从\n膨水鳐"
+        else:
+            closed6 = _make_state(None, 2, {}, {})
+            closed6.my_hand_cards = list(st6_c1.my_hand_cards)
+            st6[0] = closed6
+
+    flow6, ctrl6 = _build_env(dom6, st6, rev6, now6, _on_exec_6)
+    flow6.run_player_turn_step()
+    assert [getattr(a, "choice_entity_id", None) for a in ctrl6.executed] == ["161"]
+
+    # Tick 1 on Choice #2: preempts PLAY_CARD immediately, clears pending_action, starts choice fallback clock!
+    now6[0] += 0.3
+    r6_wait = flow6.run_player_turn_step()
+    assert r6_wait.status == FlowStepStatus.OBSERVE
+    assert r6_wait.diagnostics == "waiting_recommendation_update"
+    assert flow6.pending_action is None
+    assert len(ctrl6.executed) == 1  # ZERO blind PlayCardAction clicks!
+
+    # After 4.2s (>= box_choice_fallback_seconds=4.0), fallback rescues Choice #2 with UNG_808 (Taunt+Poisonous, slot 2 -> eid 262)!
+    now6[0] += 4.2
+    r6_fb = flow6.run_player_turn_step()
+    assert r6_fb.status == FlowStepStatus.EXECUTED
+    assert len(ctrl6.executed) == 2
+    assert isinstance(ctrl6.executed[1], DiscoverChoiceAction)
+    assert ctrl6.executed[1].choice_entity_id == "262"
+
+    # --- Case 7: Real production config (fallback_enabled=False) where Choice #2 closes and puts
+    #     crafted Zombeast into hand slot 1 inheriting Choice #1's CardID/name ('远古翼手龙'),
+    #     while Box DOM remains wedged on Choice #1's '选择我方1号位卡牌\n远古翼手龙' ---
+    now7 = [700.0]
+    rev7 = [70]
+    dom7 = ["打法参考A\n选择我方1号位卡牌\n远古翼手龙"]
+    st7 = [_make_state(3, 1, {0: "TLC_246", 1: "TLC_827", 2: "CORE_BT_201"}, {0: "171", 1: "172", 2: "173"})]
+
+    def _on_exec_7(action):
+        rev7[0] += 1
+        eid = getattr(action, "choice_entity_id", None)
+        if eid == "171":
+            # Choice #2 has 2 options while Box stays stuck on slot 1 '远古翼手龙', then let's simulate
+            # Choice #2 closing via fallback (or grace) and Zombeast entering hand slot 1 with card_id='TLC_246'!
+            st7[0] = _make_state(3, 2, {0: "CS2_172", 1: "UNG_808", 2: "CS2_119"}, {0: "271", 1: "272", 2: "273"})
+        elif eid in ("271", "272", "273"):
+            closed7 = _make_state(None, 2, {}, {})
+            closed7.my_hand_cards = [
+                SimpleNamespace(entity_id="z1", card_id="TLC_246", name="远古翼手龙", cardtype="MINION", current_cost=2)
+            ]
+            st7[0] = closed7
+
+    flow7, ctrl7 = _build_env(dom7, st7, rev7, now7, _on_exec_7)
+    flow7.fallback_enabled = False
+    flow7.fallback_planner = None
+    flow7.run_player_turn_step()  # Choice #1 -> 171
+    now7[0] += 0.4
+    flow7.run_player_turn_step()
+    now7[0] += 3.1
+    flow7.run_player_turn_step()  # Releases Choice #1 pending
+    now7[0] += 0.3
+    flow7.run_player_turn_step()  # Choice #2 -> 271, closes Choice #2, Zombeast enters hand slot 1!
+    assert [getattr(a, "choice_entity_id", None) for a in ctrl7.executed] == ["171", "271"]
+
+    # Force pending clear (as if Choice #2 had been clicked by fallback) to verify _consumed_discover_raws
+    # blocks _adapt_choice_target_only from misclicking the Zombeast in hand slot 1!
+    flow7._clear_pending()
+    now7[0] += 1.0
+    r7_guard = flow7.run_player_turn_step()
+    assert r7_guard.status == FlowStepStatus.OBSERVE
+    assert r7_guard.diagnostics == "waiting_recommendation_update"
+    assert len(ctrl7.executed) == 2  # Never misclicked Zombeast as SelectTargetAction!
+
+    # If Box DOM stays permanently wedged on that consumed choice past 15s (fallback_enabled=False),
+    # safety valve ends turn cleanly instead of burning rope!
+    now7[0] += 15.5
+    r7_end = flow7.run_player_turn_step()
+    assert r7_end.status == FlowStepStatus.EXECUTED
+    assert len(ctrl7.executed) == 3
+    assert type(ctrl7.executed[2]).__name__ == "EndTurnAction"
+
+    # --- Case 8: Box DOM uses '选择第2个选项' (without '号位') in pure DOM mode ---
+    now8 = [800.0]
+    rev8 = [80]
+    dom8 = ["打法参考A\n选择第2个选项\n铁鬃灰熊"]
+    st8 = [_make_state(3, 2, {0: "UNG_808", 1: "CS2_125", 2: "EX1_170"}, {0: "281", 1: "282", 2: "283"})]
+
+    def _on_exec_8(_action):
+        rev8[0] += 1
+        st8[0] = _make_state(None, 2, {}, {})
+
+    flow8, ctrl8 = _build_env(dom8, st8, rev8, now8, _on_exec_8)
+    r8 = flow8.run_player_turn_step()
+    assert r8.status in (FlowStepStatus.EXECUTED, FlowStepStatus.OBSERVE)
+    assert [getattr(a, "choice_entity_id", None) for a in ctrl8.executed] == ["282"]
+
+    # --- Case 9: Box DOM /client-jipaiqi/ai-recommend renders card-name-only '选择卡牌\n<野兽名>'
+    #     without slot index on Zombeast Choice #2 in pure DOM mode ---
+    now9 = [900.0]
+    rev9 = [90]
+    dom9 = ["打法参考A\n选择卡牌\n帝王眼镜蛇"]
+    st9 = [_make_state(3, 2, {0: "UNG_808", 1: "CS2_125", 2: "EX1_170"}, {0: "291", 1: "292", 2: "293"})]
+
+    def _on_exec_9(_action):
+        rev9[0] += 1
+        st9[0] = _make_state(None, 2, {}, {})
+
+    flow9, ctrl9 = _build_env(dom9, st9, rev9, now9, _on_exec_9)
+    r9 = flow9.run_player_turn_step()
+    assert r9.status in (FlowStepStatus.EXECUTED, FlowStepStatus.OBSERVE)
+    assert [getattr(a, "choice_entity_id", None) for a in ctrl9.executed] == ["293"]
+
+    # --- Case 10: Unity drops initial Choice #2 click during stitch/fly-in animation while Box DOM
+    #     flickers -> never falsely marks Choice #2 COMPLETED or poisons consumed slot ---
+    now10 = [1000.0]
+    rev10 = [100]
+    dom10 = ["打法参考A\n选择2号位卡牌\n铁鬃灰熊"]
+    st10 = [_make_state(3, 2, {0: "UNG_808", 1: "CS2_125", 2: "EX1_170"}, {0: "301", 1: "302", 2: "303"})]
+    clicks10 = [0]
+
+    def _on_exec_10(_action):
+        clicks10[0] += 1
+        if clicks10[0] == 1:
+            # First click dropped by Unity fly-in animation (no revision/panel change),
+            # while Box DOM flickers briefly to main-turn text during _verify_result!
+            dom10[0] = "打法参考A\n打出1号位随从\n膨水鳐"
+        else:
+            rev10[0] += 1
+            st10[0] = _make_state(None, 2, {}, {})
+
+    flow10, ctrl10 = _build_env(dom10, st10, rev10, now10, _on_exec_10)
+    r10_first = flow10.run_player_turn_step()
+    # Must NOT return EXECUTED / COMPLETED when Choice #2 entities (301/302/303) are still open!
+    assert r10_first.status == FlowStepStatus.OBSERVE
+    assert flow10.pending_action is not None
+
+    # Box DOM settles back to '选择2号位卡牌\n铁鬃灰熊': first tick preempts main-turn flicker / unmarks
+    # unconfirmed pending, and retry cleanly clicks 302 without waiting 8s!
+    now10[0] += 3.2
+    dom10[0] = "打法参考A\n选择2号位卡牌\n铁鬃灰熊"
+    flow10.run_player_turn_step()
+    assert [getattr(a, "choice_entity_id", None) for a in ctrl10.executed] == ["302", "302"]
+    assert st10[0].discover_choice_count is None
+

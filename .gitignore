@@ -18,6 +18,9 @@ ui_config.json
 ui_config.db
 ui_config.db-wal
 ui_config.db-shm
+tracker_stats.sqlite3
+tracker_stats.sqlite3-wal
+tracker_stats.sqlite3-shm
 ui_templates/
 cumulative_stats.json
 ui_log_last.txt

@@ -11,8 +11,22 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
-PROTOCOL_SCHEMA_VERSION = "1.0"
+PROTOCOL_SCHEMA_VERSION = "1.1"
 
+ProtocolErrorCode = Literal[
+    "ENGINE_OFFLINE",
+    "LIVE_AGENT_DISABLED",
+    "WAIT_TIMEOUT",
+    "STALE_REVISION",
+    "ILLEGAL_ACTION",
+    "ENTITY_DRIFTED",
+    "TURN_ENDED",
+    "MATCH_ENDED",
+    "ABORTED",
+    "MANIFEST_INVALID",
+    "PLUGIN_ERROR",
+]
+LegalActionsSource = Literal["power_options", "fasterstone", "heuristic"]
 DecisionPhase = Literal["MULLIGAN", "MAIN_ACTION", "CHOICE", "TIMELINE", "GAME_OVER"]
 GameFormat = Literal["STANDARD", "WILD", "TWIST", "ARENA", "UNKNOWN"]
 CardType = Literal["MINION", "SPELL", "WEAPON", "LOCATION", "HERO", "HERO_POWER", "UNKNOWN"]
@@ -21,6 +35,7 @@ ChoiceKind = Literal[
     "DISCOVER",
     "CHOOSE_ONE",
     "TITAN",
+    "OLD_GOD",
     "ASSEMBLE",
     "TARGET_SELECT",
     "REWIND",
@@ -31,6 +46,7 @@ ActionType = Literal[
     "ATTACK",
     "USE_HERO_POWER",
     "ACTIVATE_OBJECT",
+    "LAUNCH_STARSHIP",
     "TRADE_CARD",
     "PREPARE_CARD",
     "FORGE_CARD",
@@ -49,6 +65,31 @@ RefZone = Literal[
     "CHOICE",
 ]
 TurnPlanContinuation = Literal["WAIT", "AUTO_FINISH", "END_TURN"]
+
+
+class ProtocolActionError(ValueError):
+    """Structured protocol error carrying an explicit `ProtocolErrorCode`."""
+
+    def __init__(
+        self,
+        error_code: ProtocolErrorCode,
+        message: str,
+        *,
+        details: Optional[dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code: ProtocolErrorCode = error_code
+        self.message: str = message
+        self.details: dict[str, Any] = dict(details or {})
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "ok": False,
+            "error_code": self.error_code,
+            "error": self.message,
+        }
+        out.update(self.details)
+        return out
 
 
 def _opt_int(val: Any) -> Optional[int]:
@@ -398,6 +439,7 @@ class GameAction:
         keep_slots: tuple[int, ...],
         *,
         replace_slots: Optional[tuple[int, ...]] = None,
+        label: str = "",
     ) -> "GameAction":
         return cls(
             type="KEEP_MULLIGAN",
@@ -405,6 +447,7 @@ class GameAction:
             replace_slots=tuple(int(s) for s in replace_slots)
             if replace_slots is not None
             else None,
+            label=label,
         )
 
     @classmethod
@@ -479,6 +522,38 @@ class GameAction:
             label=label,
         )
 
+    @classmethod
+    def activate_object(
+        cls,
+        source: EntityRef,
+        *,
+        choice_card_id: str = "",
+        choose_one_index: Optional[int] = None,
+        target: Optional[EntityRef] = None,
+        label: str = "",
+    ) -> "GameAction":
+        return cls(
+            type="ACTIVATE_OBJECT",
+            source=source,
+            choice_card_id=choice_card_id,
+            choose_one_index=choose_one_index,
+            target=target,
+            label=label,
+        )
+
+    @classmethod
+    def launch_starship(
+        cls,
+        source: EntityRef,
+        *,
+        label: str = "",
+    ) -> "GameAction":
+        return cls(
+            type="LAUNCH_STARSHIP",
+            source=source,
+            label=label,
+        )
+
     def summary(self) -> str:
         if self.label:
             return self.label
@@ -504,13 +579,16 @@ class GameAction:
             if self.source
             else ""
         )
+        if self.type == "LAUNCH_STARSHIP":
+            return f"发射星舰 {src}".strip()
+        sub = f"[{self.choice_card_id}]" if self.choice_card_id else ""
         dst = (
             f" -> {self.target.name or self.target.card_id or self.target.zone}[{self.target.slot}]"
             if self.target
             else ""
         )
         pos = f" @pos={self.board_position}" if self.board_position is not None else ""
-        return f"{self.type} {src}{pos}{dst}".strip()
+        return f"{self.type} {src}{sub}{pos}{dst}".strip()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"type": self.type}
@@ -560,8 +638,10 @@ class GameObservation:
     """Isomorphic game state observation emitted by both LiveEnv and SimEnv."""
 
     schema_version: str = PROTOCOL_SCHEMA_VERSION
+    state_fingerprint: str = ""
     match_id: str = ""
     log_revision: int = 0
+    choice_seq: int = 0
     game_format: GameFormat = "STANDARD"
     phase: DecisionPhase = "MAIN_ACTION"
     turn: int = 1
@@ -576,14 +656,34 @@ class GameObservation:
     choice_kind: Optional[ChoiceKind] = None
     choice_options: tuple[ChoiceOptionView, ...] = ()
     events: tuple[PublicEvent, ...] = ()
+    legal_actions_source: LegalActionsSource = "heuristic"
+    blocked_action_keys: tuple[tuple[str, ...], ...] = ()
     legal_actions: Optional[tuple[GameAction, ...]] = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if not self.state_fingerprint:
+            object.__setattr__(
+                self,
+                "state_fingerprint",
+                f"{self.match_id or 'm0'}:t{self.turn}:r{self.log_revision}:c{self.choice_seq}:{self.phase}",
+            )
+
+    def effective_fingerprint(self) -> str:
+        if self.state_fingerprint:
+            return self.state_fingerprint
+        return f"{self.match_id or 'm0'}:t{self.turn}:r{self.log_revision}:c{self.choice_seq}:{self.phase}"
+
     def to_dict(self) -> dict[str, Any]:
+        clean_meta = {
+            k: v for k, v in self.metadata.items() if k != "legacy_strategy_state"
+        }
         return {
             "schema_version": self.schema_version,
+            "state_fingerprint": self.effective_fingerprint(),
             "match_id": self.match_id,
             "log_revision": int(self.log_revision),
+            "choice_seq": int(self.choice_seq),
             "game_format": self.game_format,
             "phase": self.phase,
             "turn": int(self.turn),
@@ -598,21 +698,36 @@ class GameObservation:
             "choice_kind": self.choice_kind,
             "choice_options": [c.to_dict() for c in self.choice_options],
             "events": [e.to_dict() for e in self.events],
+            "legal_actions_source": self.legal_actions_source,
+            "blocked_action_keys": [list(k) for k in self.blocked_action_keys],
             "legal_actions": (
                 [a.to_dict() for a in self.legal_actions]
                 if self.legal_actions is not None
                 else None
             ),
-            "metadata": dict(self.metadata),
+            "metadata": clean_meta,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GameObservation":
         la_raw = data.get("legal_actions")
+        raw_blocked = data.get("blocked_action_keys")
+        if raw_blocked is None and isinstance(data.get("metadata"), dict):
+            raw_blocked = data["metadata"].get("blocked_action_keys")
+        blocked_tuples = tuple(
+            tuple(str(part) for part in item)
+            for item in (raw_blocked or ())
+            if isinstance(item, (list, tuple))
+        )
+        src_raw = str(data.get("legal_actions_source") or "heuristic")
+        if src_raw not in ("power_options", "fasterstone", "heuristic"):
+            src_raw = "heuristic"
         return cls(
             schema_version=str(data.get("schema_version", PROTOCOL_SCHEMA_VERSION)),
+            state_fingerprint=str(data.get("state_fingerprint", "")),
             match_id=str(data.get("match_id", "")),
             log_revision=int(data.get("log_revision", 0)),
+            choice_seq=int(data.get("choice_seq", 0)),
             game_format=data.get("game_format", "STANDARD"),
             phase=data.get("phase", "MAIN_ACTION"),
             turn=int(data.get("turn", 1)),
@@ -629,6 +744,8 @@ class GameObservation:
                 ChoiceOptionView.from_dict(c) for c in data.get("choice_options", ())
             ),
             events=tuple(PublicEvent.from_dict(e) for e in data.get("events", ())),
+            legal_actions_source=src_raw,  # type: ignore[arg-type]
+            blocked_action_keys=blocked_tuples,
             legal_actions=(
                 tuple(GameAction.from_dict(a) for a in la_raw)
                 if la_raw is not None
@@ -719,21 +836,28 @@ class GameObservation:
                 opp_view["weapon"] = _fmt_card(self.opponent.weapon)
 
         menu = [
-            {"id": idx, "summary": act.summary(), "action": act.to_dict()}
+            {"index": idx, "id": idx, "summary": act.summary(), "action": act.to_dict()}
             for idx, act in enumerate(self.legal_actions or ())
         ]
         out: dict[str, Any] = {
+            "schema_version": self.schema_version,
+            "state_fingerprint": self.effective_fingerprint(),
             "match_id": self.match_id,
             "log_revision": self.log_revision,
+            "choice_seq": self.choice_seq,
+            "game_format": self.game_format,
             "phase": self.phase,
             "turn": self.turn,
             "is_my_turn": self.is_my_turn,
             "rope_remaining_sec": self.rope_remaining_sec,
             "rope_burning": self.rope_burning,
+            "legal_actions_source": self.legal_actions_source,
             "me": me_view,
             "opponent": opp_view,
             "legal_actions_menu": menu,
         }
+        if self.blocked_action_keys:
+            out["blocked_action_keys"] = [list(k) for k in self.blocked_action_keys]
         if self.choice_options:
             out["choice_kind"] = self.choice_kind
             out["choice_options"] = [c.to_dict() for c in self.choice_options]
@@ -845,3 +969,209 @@ class TurnPlan:
             winrate=_opt_float(data.get("winrate")),
             provider_id=str(data.get("provider_id", "mcp:agent")),
         )
+
+
+@dataclass(frozen=True)
+class DecisionSubmission:
+    """Agent/SDK action submission contract supporting either `action_index` or `action`."""
+
+    action_index: Optional[int] = None
+    action: Optional[GameAction] = None
+    winrate: Optional[float] = None
+    confidence: Optional[float] = None
+    reason: str = ""
+    plan_preview: tuple[str, ...] = ()
+    candidates: tuple[CandidateScore, ...] = ()
+    provider_id: str = "agent:interactive"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DecisionSubmission":
+        act_raw = data.get("action")
+        idx_raw = data.get("action_index")
+        if idx_raw is None and data.get("index") is not None:
+            idx_raw = data.get("index")
+        if idx_raw is None and data.get("action_id") is not None:
+            raw_aid = str(data.get("action_id")).strip()
+            if raw_aid.isdigit():
+                idx_raw = int(raw_aid)
+            elif raw_aid.startswith("act_") and raw_aid[4:].isdigit():
+                idx_raw = int(raw_aid[4:])
+        reason_raw = data.get("reason")
+        if not reason_raw and data.get("reasoning"):
+            reason_raw = data.get("reasoning")
+        return cls(
+            action_index=_opt_int(idx_raw) if idx_raw is not None else None,
+            action=GameAction.from_dict(act_raw) if isinstance(act_raw, dict) else None,
+            winrate=_opt_float(data.get("winrate")),
+            confidence=_opt_float(data.get("confidence")),
+            reason=str(reason_raw or ""),
+            plan_preview=tuple(str(x) for x in (data.get("plan_preview") or ())),
+            candidates=tuple(
+                CandidateScore.from_dict(c)
+                for c in (data.get("candidates") or ())
+                if isinstance(c, dict)
+            ),
+            provider_id=str(data.get("provider_id") or "agent:interactive"),
+        )
+
+    def resolve_trace(self, obs: GameObservation) -> DecisionTrace:
+        """Validate `action_index` or `action` against `obs` and return a `DecisionTrace`."""
+        legal = obs.legal_actions or ()
+        menu = [
+            {"index": idx, "summary": act.summary(), "action": act.to_dict()}
+            for idx, act in enumerate(legal)
+        ]
+
+        chosen: Optional[GameAction] = None
+        if self.action_index is not None:
+            if not (0 <= self.action_index < len(legal)):
+                raise ProtocolActionError(
+                    "ILLEGAL_ACTION",
+                    f"action_index={self.action_index} 越界（当前合法动作共 {len(legal)} 项）",
+                    details={"legal_actions_menu": menu},
+                )
+            chosen = legal[self.action_index]
+        elif self.action is not None:
+            chosen = self.action
+        else:
+            raise ProtocolActionError(
+                "ILLEGAL_ACTION",
+                "必须提供 action_index 或 action 字段之一",
+                details={"legal_actions_menu": menu},
+            )
+
+        _validate_semantic_action(chosen, obs, menu)
+        return DecisionTrace(
+            action=chosen,
+            winrate=self.winrate,
+            confidence=self.confidence,
+            reason=self.reason,
+            plan_preview=self.plan_preview,
+            candidates=self.candidates,
+            provider_id=self.provider_id,
+        )
+
+
+def _same_entity_identity(a: Optional[EntityRef], b: Optional[EntityRef]) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    if a.zone != b.zone:
+        return False
+    if a.entity_id is not None and b.entity_id is not None:
+        return int(a.entity_id) == int(b.entity_id)
+    return int(a.slot) == int(b.slot)
+
+
+def _validate_semantic_action(
+    action: GameAction,
+    obs: GameObservation,
+    menu: list[dict[str, Any]],
+) -> None:
+    if obs.phase == "GAME_OVER":
+        raise ProtocolActionError("MATCH_ENDED", "对局已结束，无法继续提交动作")
+
+    if action.type == "CONCEDE":
+        return
+
+    if obs.phase == "MULLIGAN":
+        if action.type != "KEEP_MULLIGAN":
+            raise ProtocolActionError(
+                "ILLEGAL_ACTION",
+                f"起手换牌阶段仅允许提交 KEEP_MULLIGAN，实际收到 {action.type}",
+                details={"legal_actions_menu": menu},
+            )
+        hand = obs.me.hand if obs.me else ()
+        valid_slots = {c.slot for c in hand}
+        coin_slots = {c.slot for c in hand if c.is_coin}
+        rep = set(action.replace_slots or ())
+        if action.replace_slots is None and action.keep_slots is not None:
+            keep = set(action.keep_slots)
+            if not keep.issubset(valid_slots):
+                raise ProtocolActionError(
+                    "ILLEGAL_ACTION",
+                    f"keep_slots 包含越界手牌槽位: {sorted(keep - valid_slots)}",
+                    details={"legal_actions_menu": menu},
+                )
+            rep = valid_slots - keep
+        if not rep.issubset(valid_slots):
+            raise ProtocolActionError(
+                "ILLEGAL_ACTION",
+                f"replace_slots 包含越界手牌槽位: {sorted(rep - valid_slots)}",
+                details={"legal_actions_menu": menu},
+            )
+        if rep & coin_slots:
+            raise ProtocolActionError(
+                "ILLEGAL_ACTION",
+                "幸运币（Coin）不可替换，禁止出现在 replace_slots 中",
+                details={"legal_actions_menu": menu},
+            )
+        return
+
+    if obs.phase == "CHOICE":
+        if action.type != "CHOOSE_OPTION":
+            raise ProtocolActionError(
+                "ILLEGAL_ACTION",
+                f"选择面板打开期间（choice_kind={obs.choice_kind}）禁止提交 {action.type}，必须提交 CHOOSE_OPTION",
+                details={"legal_actions_menu": menu},
+            )
+        slot = -1 if action.choice_slot is None else int(action.choice_slot)
+        if not (0 <= slot < len(obs.choice_options)):
+            raise ProtocolActionError(
+                "ILLEGAL_ACTION",
+                f"choice_slot={action.choice_slot} 越界（可选项 0..{max(0, len(obs.choice_options) - 1)}）",
+                details={"legal_actions_menu": menu},
+            )
+        return
+
+    if obs.phase == "TIMELINE":
+        if action.type not in ("TIMELINE_DECISION", "CHOOSE_OPTION"):
+            raise ProtocolActionError(
+                "ILLEGAL_ACTION",
+                f"时间线回溯阶段仅允许提交 TIMELINE_DECISION，实际收到 {action.type}",
+                details={"legal_actions_menu": menu},
+            )
+        return
+
+    # MAIN_ACTION validation
+    if action.type in ("KEEP_MULLIGAN", "CHOOSE_OPTION", "TIMELINE_DECISION"):
+        raise ProtocolActionError(
+            "ILLEGAL_ACTION",
+            f"MAIN_ACTION 阶段无打开的选择面板，不能提交 {action.type}",
+            details={"legal_actions_menu": menu},
+        )
+    if action.type == "END_TURN":
+        return
+
+    board_len = len(obs.me.board) if obs.me else 0
+    if action.type == "PLAY_CARD" and action.board_position is not None:
+        if not (0 <= int(action.board_position) <= board_len):
+            raise ProtocolActionError(
+                "ILLEGAL_ACTION",
+                f"board_position={action.board_position} 越界（有效范围 0..{board_len}）",
+                details={"legal_actions_menu": menu},
+            )
+
+    legal = obs.legal_actions or ()
+    if not legal:
+        return
+
+    for cand in legal:
+        if cand.type != action.type:
+            continue
+        if not _same_entity_identity(cand.source, action.source):
+            continue
+        if not _same_entity_identity(cand.target, action.target):
+            continue
+        if cand.choice_card_id and action.choice_card_id and cand.choice_card_id != action.choice_card_id:
+            continue
+        if cand.choice_card_id and not action.choice_card_id and action.choose_one_index is None:
+            continue
+        return
+
+    raise ProtocolActionError(
+        "ILLEGAL_ACTION",
+        f"动作未通过当前帧合法性校验（source={obs.legal_actions_source}）: {action.summary()}",
+        details={"legal_actions_menu": menu},
+    )

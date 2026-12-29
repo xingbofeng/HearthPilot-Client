@@ -90,6 +90,62 @@ def _safe_card_zh(cid: str) -> str:
         return s[:80]
 
 
+def _enrich_steps_hand_card_meta(steps: list[dict[str, Any]]) -> None:
+    """Enrich archived `me.hand` entries with `atk/hp/durability/type/mechanics` from local `cards.json`."""
+    if not steps:
+        return
+    try:
+        from hpc_operator.perception.card_catalog import default_catalog
+
+        cat = default_catalog()
+        raw_db = cat.raw_cards_dict() if cat is not None else {}
+    except Exception:
+        raw_db = {}
+    if not raw_db:
+        return
+
+    for st in steps:
+        board = st.get("board")
+        if not isinstance(board, dict):
+            continue
+        me = board.get("me")
+        if not isinstance(me, dict):
+            continue
+        hand = me.get("hand")
+        if not isinstance(hand, list):
+            continue
+        for hc in hand:
+            if not isinstance(hc, dict):
+                continue
+            cid = str(hc.get("card_id") or "").strip()
+            meta = raw_db.get(cid) if cid else None
+            if not isinstance(meta, dict):
+                continue
+            if not hc.get("card_type") and meta.get("type"):
+                hc["card_type"] = str(meta["type"]).upper()
+            if hc.get("atk") is None and meta.get("attack") is not None:
+                hc["atk"] = int(meta["attack"])
+            if hc.get("hp") is None and meta.get("health") is not None:
+                hc["hp"] = int(meta["health"])
+            if hc.get("durability") is None and meta.get("durability") is not None:
+                hc["durability"] = int(meta["durability"])
+            mechs = {str(m).upper() for m in (meta.get("mechanics") or ()) if m}
+            if "TAUNT" in mechs:
+                hc["taunt"] = True
+            if "DIVINE_SHIELD" in mechs:
+                hc["divine_shield"] = True
+            if "REBORN" in mechs:
+                hc["reborn"] = True
+            if "POISONOUS" in mechs:
+                hc["poisonous"] = True
+            if "WINDFURY" in mechs:
+                hc["windfury"] = True
+            if "RUSH" in mechs:
+                hc["rush"] = True
+            if "CHARGE" in mechs:
+                hc["charge"] = True
+
+
 def _make_match_id(ts: Optional[float] = None) -> str:
     now = ts if ts is not None else time.time()
     stamp = datetime.fromtimestamp(now).strftime("%Y%m%d_%H%M%S")
@@ -118,6 +174,7 @@ class ActiveMatchBuffer:
     opp_class_zh: str = "未知"
     my_deck_name: str = ""
     my_deck_code: str = ""
+    game_sig: str = ""
     going_first: Optional[bool] = None
     turns: int = 0
     steps_count: int = 0
@@ -170,6 +227,7 @@ class ActiveMatchBuffer:
             "opp_class_zh": self.opp_class_zh,
             "my_deck_name": self.my_deck_name,
             "my_deck_code": self.my_deck_code,
+            "game_sig": self.game_sig,
             "going_first": self.going_first,
             "turns": self.turns,
             "steps_count": self.steps_count,
@@ -305,9 +363,11 @@ class SampleLibraryStore:
         max_step_bytes: int = MAX_STEP_BYTES,
         max_unstarred_matches: int = DEFAULT_MAX_UNSTARRED_MATCHES,
         max_total_mb: float = DEFAULT_MAX_TOTAL_MB,
+        power_log_path: Optional[Path] = None,
     ) -> None:
         base = Path(root_dir) if root_dir is not None else (resolve_runtime_dir() / "logs" / "sample_library")
         self.root_dir = base.resolve()
+        self.power_log_path = Path(power_log_path).expanduser().resolve() if power_log_path is not None else None
         self.staging_dir = self.root_dir / "staging"
         self.matches_dir = self.root_dir / "matches"
         self.exports_dir = self.root_dir / "exports"
@@ -434,7 +494,8 @@ class SampleLibraryStore:
                         analysis_json TEXT NOT NULL DEFAULT '',
                         disk_bytes INTEGER NOT NULL DEFAULT 0,
                         rel_dir TEXT NOT NULL DEFAULT '',
-                        content_hash TEXT NOT NULL DEFAULT ''
+                        content_hash TEXT NOT NULL DEFAULT '',
+                        game_sig TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_matches_created ON matches(created_at DESC);
                     CREATE INDEX IF NOT EXISTS idx_matches_channel ON matches(channel, created_at DESC);
@@ -454,6 +515,12 @@ class SampleLibraryStore:
                     CREATE INDEX IF NOT EXISTS idx_match_cards_name ON match_cards(card_name_zh);
                     """
                 )
+                existing_cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(matches)").fetchall()
+                }
+                if "game_sig" not in existing_cols:
+                    conn.execute("ALTER TABLE matches ADD COLUMN game_sig TEXT NOT NULL DEFAULT '';")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_matches_gamesig ON matches(game_sig);")
             self._initialized = True
             self._recover_orphan_staging_files()
 
@@ -550,6 +617,7 @@ class SampleLibraryStore:
                     opp_class_zh=str(meta.get("opp_class_zh") or "未知"),
                     my_deck_name=str(meta.get("my_deck_name") or ""),
                     my_deck_code=str(meta.get("my_deck_code") or ""),
+                    game_sig=str(meta.get("game_sig") or ""),
                     going_first=meta.get("going_first"),
                     turns=int(meta.get("turns") or 0),
                     steps_count=meta_steps,
@@ -670,6 +738,501 @@ class SampleLibraryStore:
         }
         return json.dumps(minimal, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
+    @staticmethod
+    def _actions_equivalent(a: str, b: str) -> bool:
+        def _norm(s: str) -> str:
+            t = str(s or "").strip()
+            for ch in ("「", "」", "[", "]", " ", "\t"):
+                t = t.replace(ch, "")
+            return t.replace("->", "→")
+
+        na, nb = _norm(a), _norm(b)
+        if not na or not nb:
+            return False
+        return na == nb or na in nb or nb in na
+
+    def _find_resumable_incomplete_match(
+        self,
+        *,
+        now: float,
+        turn_int: int,
+        game_sig: str,
+        my_class: str,
+        opp_class: str,
+    ) -> Optional[sqlite3.Row]:
+        """Locate a recent unstarred `INCOMPLETE` first-half fragment of the same ongoing match."""
+        try:
+            with closing(self._connect()) as conn:
+                if game_sig:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM matches
+                        WHERE result = 'INCOMPLETE'
+                          AND starred = 0
+                          AND in_benchmark = 0
+                          AND channel != 'offline_import'
+                          AND game_sig = ?
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """,
+                        (game_sig,),
+                    ).fetchone()
+                    if row is not None:
+                        return row
+                # Fallback heuristic when the earlier fragment had no `game_sig` (e.g. legacy or no Power.log at T0)
+                if my_class == "UNKNOWN" and opp_class == "UNKNOWN":
+                    return None
+                rows = conn.execute(
+                    """
+                    SELECT * FROM matches
+                    WHERE result = 'INCOMPLETE'
+                      AND starred = 0
+                      AND in_benchmark = 0
+                      AND channel != 'offline_import'
+                      AND (? - updated_at) <= 900.0
+                      AND turns <= ?
+                    ORDER BY created_at DESC
+                    LIMIT 5
+                    """,
+                    (float(now), int(turn_int)),
+                ).fetchall()
+                for cand in rows:
+                    c_my = str(cand["my_class"] or "UNKNOWN")
+                    c_opp = str(cand["opp_class"] or "UNKNOWN")
+                    if my_class != "UNKNOWN" and c_my != "UNKNOWN" and c_my != my_class:
+                        continue
+                    if opp_class != "UNKNOWN" and c_opp != "UNKNOWN" and c_opp != opp_class:
+                        continue
+                    return cand
+        except Exception:
+            return None
+        return None
+
+    def _hydrate_new_live_buffer(
+        self,
+        buf: ActiveMatchBuffer,
+        *,
+        turn_int: int,
+        phase: str,
+        incoming_action_text: str,
+        now: float,
+    ) -> None:
+        """Seamless mid-game backfill & hot-restart match continuation from `Power.log` + prior `INCOMPLETE` split."""
+        try:
+            from .importer import extract_ongoing_game_backfill, probe_ongoing_game_sig
+
+            # Fast path when starting cleanly at Mulligan: just stamp deterministic `game_sig` (<1 ms)
+            if turn_int <= 1 and phase == "MULLIGAN":
+                sig = probe_ongoing_game_sig(self.power_log_path)
+                if sig:
+                    buf.game_sig = sig
+                return
+
+            backfill = extract_ongoing_game_backfill(
+                self.power_log_path,
+                max_turn=max(1, turn_int),
+                expected_my_class=buf.my_class,
+                expected_opp_class=buf.opp_class,
+                max_steps=max(1, self.max_steps_per_match - 24),
+            )
+            if backfill is not None:
+                if backfill.get("game_sig"):
+                    buf.game_sig = str(backfill["game_sig"])
+                if buf.my_class == "UNKNOWN" and backfill.get("my_class") not in (None, "", "UNKNOWN"):
+                    buf.my_class = str(backfill["my_class"])
+                    buf.my_class_zh = str(backfill.get("my_class_zh") or "未知")
+                if buf.opp_class == "UNKNOWN" and backfill.get("opp_class") not in (None, "", "UNKNOWN"):
+                    buf.opp_class = str(backfill["opp_class"])
+                    buf.opp_class_zh = str(backfill.get("opp_class_zh") or "未知")
+                if buf.going_first is None and backfill.get("going_first") is not None:
+                    buf.going_first = bool(backfill["going_first"])
+                for n in (backfill.get("observed_names") or ()):
+                    if n and len(buf.observed_player_names) < 8:
+                        buf.observed_player_names.add(str(n).strip()[:80])
+                for cid in (backfill.get("own_seen_cards") or ()):
+                    if cid and len(buf.own_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                        buf.own_seen_cards.add(str(cid).strip()[:48])
+                for cid in (backfill.get("opp_seen_cards") or ()):
+                    if cid and len(buf.opp_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                        buf.opp_seen_cards.add(str(cid).strip()[:48])
+                for cid in (backfill.get("played_cards") or ()):
+                    if cid and len(buf.played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                        buf.played_cards.add(str(cid).strip()[:48])
+
+            if not buf.game_sig:
+                sig = probe_ongoing_game_sig(self.power_log_path)
+                if sig:
+                    buf.game_sig = sig
+
+            prev_row = self._find_resumable_incomplete_match(
+                now=now,
+                turn_int=turn_int,
+                game_sig=buf.game_sig,
+                my_class=buf.my_class,
+                opp_class=buf.opp_class,
+            )
+            prev_steps: list[dict[str, Any]] = []
+            prev_mid = ""
+            prev_rel_dir = ""
+            if prev_row is not None:
+                prev_mid = str(prev_row["match_id"] or "")
+                prev_rel_dir = str(prev_row["rel_dir"] or "")
+                prev_dir = self._safe_match_dir(prev_rel_dir)
+                if prev_dir is not None and prev_dir.is_dir():
+                    prev_steps = list(
+                        iter_archived_steps(prev_dir, max_steps=max(1, self.max_steps_per_match - 16))
+                    )
+
+            bf_steps: list[dict[str, Any]] = list((backfill or {}).get("steps") or ())
+
+            combined: list[dict[str, Any]] = []
+            if prev_steps:
+                prev_turns = [int(s.get("turn") or 0) for s in prev_steps]
+                first_pt = min(prev_turns)
+                last_pt = max(prev_turns)
+                prefix_bf = [s for s in bf_steps if int(s.get("turn") or 0) < first_pt]
+                gap_bf = [
+                    s
+                    for s in bf_steps
+                    if last_pt < int(s.get("turn") or 0) <= turn_int
+                ]
+                combined = prefix_bf + prev_steps + gap_bf
+            else:
+                combined = bf_steps
+
+            # Avoid duplicating the exact live step that is about to be recorded right after hydration
+            if combined:
+                tail = combined[-1]
+                if (
+                    int(tail.get("turn") or 0) == turn_int
+                    and str(tail.get("phase") or "") == phase
+                    and self._actions_equivalent(str(tail.get("action_text") or ""), incoming_action_text)
+                ):
+                    combined.pop()
+
+            if not combined:
+                return
+
+            max_pre = max(1, self.max_steps_per_match - 1)
+            combined = combined[:max_pre]
+
+            redactor = buf.get_redactor()
+            self.staging_dir.mkdir(parents=True, exist_ok=True)
+            with buf.staging_path.open("ab") as fh:
+                for idx1, raw_st in enumerate(combined, start=1):
+                    st_copy = dict(raw_st)
+                    st_copy["step_index"] = idx1
+                    st_turn = max(0, int(st_copy.get("turn") or 0))
+                    if st_turn > buf.turns:
+                        buf.turns = st_turn
+                    clean_st, _ = redactor.redact_value(sanitize_json_primitives(st_copy))
+                    wr_val = clean_st.get("winrate")
+                    if isinstance(wr_val, (int, float)):
+                        wr_f = round(float(wr_val), 2)
+                        buf.min_winrate = wr_f if buf.min_winrate is None else min(buf.min_winrate, wr_f)
+                        buf.max_winrate = wr_f if buf.max_winrate is None else max(buf.max_winrate, wr_f)
+                        buf.final_winrate = wr_f
+                        if buf.prev_winrate is not None:
+                            clean_st["winrate_delta"] = round(wr_f - buf.prev_winrate, 2)
+                            drop = round(buf.prev_winrate - wr_f, 2)
+                            if drop > buf.max_winrate_drop:
+                                buf.max_winrate_drop = drop
+                                buf.max_drop_turn = st_turn
+                                buf.max_drop_step = idx1
+                        buf.prev_winrate = wr_f
+                        buf.prev_winrate_turn = st_turn
+                    fh.write(self._serialize_step_bounded(clean_st) + b"\n")
+                    buf.steps_count = idx1
+
+            if prev_row is not None and prev_steps:
+                prev_created = float(prev_row["created_at"] or buf.started_at)
+                if prev_created > 0:
+                    buf.started_at = min(buf.started_at, prev_created)
+                if buf.going_first is None and prev_row["going_first"] is not None:
+                    buf.going_first = bool(int(prev_row["going_first"]))
+                if not buf.my_deck_code and prev_row["my_deck_code"]:
+                    buf.my_deck_code = str(prev_row["my_deck_code"])
+                if not buf.my_deck_name and prev_row["my_deck_name"]:
+                    buf.my_deck_name = str(prev_row["my_deck_name"])
+                with closing(self._connect()) as conn:
+                    for cr in conn.execute(
+                        "SELECT card_id, role FROM match_cards WHERE match_id = ?",
+                        (prev_mid,),
+                    ).fetchall():
+                        cid = str(cr["card_id"] or "").strip()[:48]
+                        role = str(cr["role"] or "")
+                        if not cid:
+                            continue
+                        if role == "own" and len(buf.own_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                            buf.own_seen_cards.add(cid)
+                        elif role == "opp" and len(buf.opp_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                            buf.opp_seen_cards.add(cid)
+                        elif role == "played" and len(buf.played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                            buf.played_cards.add(cid)
+                if len(buf.quality_tags) < MAX_QUALITY_TAGS:
+                    buf.quality_tags.add("resumed_session")
+                # Persist checkpoint BEFORE removing superseded INCOMPLETE split so crash-recovery cannot lose steps
+                try:
+                    buf.meta_staging_path.write_text(
+                        json.dumps(buf.to_staging_meta(), ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+                with closing(self._connect()) as conn, conn:
+                    conn.execute("DELETE FROM matches WHERE match_id = ?", (prev_mid,))
+                self._remove_match_dir(prev_rel_dir)
+            elif len(buf.quality_tags) < MAX_QUALITY_TAGS:
+                buf.quality_tags.add("backfilled_prefix")
+        except Exception:
+            # Telemetry hydration must NEVER disrupt live game execution
+            return
+
+    def repair_recent_mid_game_matches(
+        self,
+        *,
+        power_log_path: Optional[Path] = None,
+    ) -> dict[str, Any]:
+        """Heal existing split (`INCOMPLETE` + `mid_game_join`) or mid-game matches using `Power.log`."""
+        self._ensure_initialized()
+        from .importer import (
+            _resolve_active_power_log_path,
+            find_create_game_offsets,
+            parse_power_log_game_slice,
+        )
+
+        with self._lock:
+            resolved, _ = _resolve_active_power_log_path(power_log_path or self.power_log_path)
+            parsed_games: list[dict[str, Any]] = []
+            if resolved is not None and resolved.is_file():
+                for s_off, e_off in find_create_game_offsets(resolved, max_games=20):
+                    try:
+                        pg = parse_power_log_game_slice(
+                            resolved,
+                            s_off,
+                            e_off,
+                            step_channel="offline_import",
+                            plan_hint_default="策略接管前动作（已从本局 Power.log 自动补全）",
+                        )
+                        if pg.get("steps"):
+                            parsed_games.append(pg)
+                    except Exception:
+                        continue
+
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM matches
+                    WHERE channel != 'offline_import'
+                    ORDER BY created_at ASC
+                    """
+                ).fetchall()
+
+            healed_ids: list[str] = []
+            removed_split_ids: list[str] = []
+            consumed_prev_ids: set[str] = set()
+
+            for idx, row in enumerate(rows):
+                mid = str(row["match_id"])
+                if mid in consumed_prev_ids:
+                    continue
+                rel_dir = str(row["rel_dir"] or "")
+                mdir = self._safe_match_dir(rel_dir)
+                if mdir is None or not mdir.is_dir():
+                    continue
+                cur_steps = list(iter_archived_steps(mdir))
+                if not cur_steps:
+                    continue
+                first_turn = int(cur_steps[0].get("turn") or 0)
+                first_phase = str(cur_steps[0].get("phase") or "")
+                if first_turn == 0 or (first_turn == 1 and first_phase == "MULLIGAN"):
+                    continue
+                # Only heal if the match actually missed turn 1 (or missed mulligan)
+                if first_turn <= 1 and not parsed_games:
+                    continue
+
+                # 1. Check if immediately preceding live match was an unstarred INCOMPLETE upper-half of this game
+                prev_row = None
+                prev_steps: list[dict[str, Any]] = []
+                if idx > 0:
+                    cand_prev = rows[idx - 1]
+                    p_mid = str(cand_prev["match_id"])
+                    if (
+                        p_mid not in consumed_prev_ids
+                        and str(cand_prev["result"] or "") == "INCOMPLETE"
+                        and not int(cand_prev["starred"] or 0)
+                        and not int(cand_prev["in_benchmark"] or 0)
+                        and (float(row["created_at"]) - float(cand_prev["updated_at"])) <= 900.0
+                        and int(cand_prev["turns"] or 0) < first_turn
+                        and str(cand_prev["my_class"] or "") == str(row["my_class"] or "")
+                        and str(cand_prev["opp_class"] or "") == str(row["opp_class"] or "")
+                    ):
+                        p_dir = self._safe_match_dir(cand_prev["rel_dir"])
+                        if p_dir is not None and p_dir.is_dir():
+                            prev_steps = list(iter_archived_steps(p_dir))
+                            if prev_steps:
+                                prev_row = cand_prev
+
+                # 2. Match against parsed `Power.log` games by hero classes + seen card overlap
+                with closing(self._connect()) as conn:
+                    cur_cards = {
+                        str(r["card_id"])
+                        for r in conn.execute(
+                            "SELECT card_id FROM match_cards WHERE match_id = ?",
+                            (mid,),
+                        ).fetchall()
+                    }
+                best_pg: Optional[dict[str, Any]] = None
+                best_score = 0.0
+                for pg in parsed_games:
+                    if pg["my_class"] != str(row["my_class"] or "") or pg["opp_class"] != str(row["opp_class"] or ""):
+                        continue
+                    pg_cards = set(pg["own_seen_cards"]) | set(pg["opp_seen_cards"])
+                    if cur_cards and pg_cards:
+                        overlap = len(cur_cards & pg_cards) / float(max(1, min(len(cur_cards), len(pg_cards))))
+                    else:
+                        overlap = 0.0
+                    if overlap >= 0.5 and overlap > best_score:
+                        best_score = overlap
+                        best_pg = pg
+
+                if prev_row is None and best_pg is None:
+                    continue
+
+                bf_steps = list((best_pg or {}).get("steps") or ())
+                merged: list[dict[str, Any]] = []
+                if prev_steps:
+                    p_turns = [int(s.get("turn") or 0) for s in prev_steps]
+                    p_min, p_max = min(p_turns), max(p_turns)
+                    merged.extend(s for s in bf_steps if int(s.get("turn") or 0) < p_min)
+                    merged.extend(prev_steps)
+                    merged.extend(s for s in bf_steps if p_max < int(s.get("turn") or 0) < first_turn)
+                else:
+                    merged.extend(s for s in bf_steps if int(s.get("turn") or 0) < first_turn)
+
+                if not merged:
+                    continue
+
+                full_steps = (merged + cur_steps)[: self.max_steps_per_match]
+                tmp_jsonl = self.staging_dir / f"heal_{mid}.steps.jsonl"
+                self.staging_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    max_t = int(row["turns"] or 0)
+                    with tmp_jsonl.open("wb") as wfh:
+                        for s_i, st in enumerate(full_steps, start=1):
+                            sc = dict(st)
+                            sc["step_index"] = s_i
+                            max_t = max(max_t, int(sc.get("turn") or 0))
+                            wfh.write(self._serialize_step_bounded(sc) + b"\n")
+
+                    steps_file, compressed_bytes = _compress_steps_streaming(tmp_jsonl, mdir)
+                    sum_path = mdir / "summary.json"
+                    summary_obj: dict[str, Any] = {}
+                    if sum_path.is_file():
+                        summary_obj = json.loads(sum_path.read_text(encoding="utf-8"))
+
+                    qtags = set(summary_obj.get("quality_tags") or json.loads(str(row["quality_tags_json"] or "[]")))
+                    qtags.discard("mid_game_join")
+                    qtags.add("resumed_session" if prev_row is not None else "backfilled_prefix")
+
+                    going_first_val = row["going_first"]
+                    if going_first_val is None:
+                        if prev_row is not None and prev_row["going_first"] is not None:
+                            going_first_val = int(prev_row["going_first"])
+                        elif best_pg is not None and best_pg.get("going_first") is not None:
+                            going_first_val = 1 if best_pg["going_first"] else 0
+
+                    new_created = float(row["created_at"])
+                    if prev_row is not None:
+                        new_created = min(new_created, float(prev_row["created_at"]))
+                    new_duration = round(max(0.0, float(row["updated_at"]) - new_created), 1)
+                    game_sig_val = str((best_pg or {}).get("game_sig") or row["game_sig"] or "")
+
+                    summary_obj.update({
+                        "created_at": round(new_created, 3),
+                        "duration_sec": new_duration,
+                        "turns": max_t,
+                        "steps_count": len(full_steps),
+                        "going_first": (
+                            True if going_first_val == 1 else (False if going_first_val == 0 else None)
+                        ),
+                        "quality_tags": sorted(qtags),
+                        "steps_filename": steps_file.name,
+                        "game_sig": game_sig_val,
+                    })
+                    sum_bytes = json.dumps(summary_obj, ensure_ascii=False, indent=2).encode("utf-8")
+                    tmp_sum = mdir / "summary.json.tmp"
+                    tmp_sum.write_bytes(sum_bytes)
+                    os.replace(tmp_sum, sum_path)
+                    disk_bytes = compressed_bytes + len(sum_bytes)
+
+                    extra_card_rows: list[tuple[str, str, str, str]] = []
+                    if best_pg is not None:
+                        for cid in best_pg["own_seen_cards"]:
+                            extra_card_rows.append((mid, cid, _safe_card_zh(cid), "own"))
+                        for cid in best_pg["opp_seen_cards"]:
+                            extra_card_rows.append((mid, cid, _safe_card_zh(cid), "opp"))
+                        for cid in best_pg["played_cards"]:
+                            extra_card_rows.append((mid, cid, _safe_card_zh(cid), "played"))
+
+                    with closing(self._connect()) as conn, conn:
+                        conn.execute(
+                            """
+                            UPDATE matches
+                            SET created_at = ?,
+                                duration_sec = ?,
+                                turns = ?,
+                                steps_count = ?,
+                                going_first = ?,
+                                quality_tags_json = ?,
+                                disk_bytes = ?,
+                                game_sig = ?
+                            WHERE match_id = ?
+                            """,
+                            (
+                                round(new_created, 3),
+                                new_duration,
+                                max_t,
+                                len(full_steps),
+                                going_first_val,
+                                json.dumps(sorted(qtags), ensure_ascii=False),
+                                disk_bytes,
+                                game_sig_val,
+                                mid,
+                            ),
+                        )
+                        if prev_row is not None:
+                            p_mid = str(prev_row["match_id"])
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO match_cards (match_id, card_id, card_name_zh, role)
+                                SELECT ?, card_id, card_name_zh, role FROM match_cards WHERE match_id = ?
+                                """,
+                                (mid, p_mid),
+                            )
+                            conn.execute("DELETE FROM matches WHERE match_id = ?", (p_mid,))
+                        if extra_card_rows:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO match_cards (match_id, card_id, card_name_zh, role) VALUES (?, ?, ?, ?)",
+                                extra_card_rows,
+                            )
+
+                    if prev_row is not None:
+                        p_mid = str(prev_row["match_id"])
+                        consumed_prev_ids.add(p_mid)
+                        removed_split_ids.append(p_mid)
+                        self._remove_match_dir(prev_row["rel_dir"])
+
+                    healed_ids.append(mid)
+                finally:
+                    tmp_jsonl.unlink(missing_ok=True)
+
+            return {
+                "ok": True,
+                "healed_match_ids": healed_ids,
+                "removed_split_ids": removed_split_ids,
+            }
+
     def append_step(
         self,
         *,
@@ -743,10 +1306,7 @@ class SampleLibraryStore:
             now = time.time()
             buf.updated_at = now
             turn_int = max(0, int(turn or 0))
-            if buf.steps_count == 0 and turn_int >= 3 and len(buf.quality_tags) < MAX_QUALITY_TAGS:
-                buf.quality_tags.add("mid_game_join")
-            if turn_int > buf.turns:
-                buf.turns = turn_int
+            is_fresh_buffer = buf.steps_count == 0
 
             # Extract classes & going_first from snapshot without retaining references
             if isinstance(board_snapshot, dict):
@@ -771,6 +1331,19 @@ class SampleLibraryStore:
                     oc, ocz = resolve_hero_class(opp_s.get("card_id"), opp_s.get("hero_class"))
                     if oc != "UNKNOWN":
                         buf.opp_class, buf.opp_class_zh = oc, ocz
+
+            if is_fresh_buffer and channel != "offline_import":
+                self._hydrate_new_live_buffer(
+                    buf,
+                    turn_int=turn_int,
+                    phase=str(phase or "MAIN_ACTION"),
+                    incoming_action_text=str(action_text or ""),
+                    now=now,
+                )
+            if buf.steps_count == 0 and turn_int >= 3 and len(buf.quality_tags) < MAX_QUALITY_TAGS:
+                buf.quality_tags.add("mid_game_join")
+            if turn_int > buf.turns:
+                buf.turns = turn_int
 
             for cid in (own_seen_cards or ()):
                 if cid and len(buf.own_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
@@ -1054,6 +1627,7 @@ class SampleLibraryStore:
                 "opp_archetype": opp_archetype,
                 "opp_deck_code": opp_deck_code,
                 "opp_deck_confidence": opp_conf,
+                "game_sig": buf.game_sig,
                 "going_first": buf.going_first,
                 "result": result,
                 "concede_reason": clean_concede,
@@ -1100,7 +1674,7 @@ class SampleLibraryStore:
                         max_winrate_drop, max_drop_turn, max_drop_step,
                         anomaly_count, quality_tags_json,
                         starred, in_benchmark, attribution, title, notes, analysis_json,
-                        disk_bytes, rel_dir, content_hash
+                        disk_bytes, rel_dir, content_hash, game_sig
                     ) VALUES (
                         ?, ?, ?, ?,
                         ?, ?, ?, ?, ?, ?,
@@ -1111,7 +1685,7 @@ class SampleLibraryStore:
                         ?, ?, ?,
                         ?, ?,
                         0, 0, '', '', '', '',
-                        ?, ?, ?
+                        ?, ?, ?, ?
                     )
                     """,
                     (
@@ -1149,6 +1723,7 @@ class SampleLibraryStore:
                         total_disk_bytes,
                         rel_dir,
                         content_hash,
+                        buf.game_sig,
                     ),
                 )
                 if card_rows:
@@ -1229,6 +1804,33 @@ class SampleLibraryStore:
             d["analysis"] = None
         d["attribution_label"] = ATTRIBUTION_LABELS.get(d.get("attribution", ""), d.get("attribution", ""))
         return d
+
+    def find_match_id_by_content_hash(self, content_hash: str) -> str:
+        """Lock-free WAL lookup for fast offline `Power.log` slice deduplication."""
+        ch = str(content_hash or "").strip()
+        if not ch:
+            return ""
+        self._ensure_initialized()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT match_id FROM matches WHERE content_hash = ? LIMIT 1",
+                (ch,),
+            ).fetchone()
+        return str(row["match_id"]) if row is not None else ""
+
+    def existing_match_ids(self, match_ids: Iterable[str]) -> set[str]:
+        """Return the subset of `match_ids` currently present in `matches`."""
+        cleaned = [str(m).strip() for m in match_ids if str(m or "").strip()]
+        if not cleaned:
+            return set()
+        self._ensure_initialized()
+        placeholders = ",".join("?" for _ in cleaned)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT match_id FROM matches WHERE match_id IN ({placeholders})",
+                cleaned,
+            ).fetchall()
+        return {str(r["match_id"]) for r in rows}
 
     def storage_stats(self) -> dict[str, Any]:
         self._ensure_initialized()
@@ -1378,6 +1980,7 @@ class SampleLibraryStore:
                 except Exception:
                     file_summary = {}
             steps = list(iter_archived_steps(match_dir, max_steps=min(MAX_STEPS_PER_MATCH, max(1, int(max_steps)))))
+            _enrich_steps_hand_card_meta(steps)
         return {
             **file_summary,
             **item,
@@ -1978,20 +2581,28 @@ class SampleLibraryStore:
         self,
         *,
         strategy_key: str = "rule:tempo",
+        baseline_key: str = "",
         match_ids: Optional[Iterable[str]] = None,
     ) -> dict[str, Any]:
-        """Evaluate Hard-Case Benchmark snapshots against an SDK/rule strategy to check decision alignment."""
+        """Evaluate Hard-Case Benchmark snapshots against any strategy (`rule:*`, `ext:*`, local dir, `hearthpilot:*`) with optional baseline comparison."""
         self._ensure_initialized()
         from hpc_protocol import CardEntityView, ChoiceOptionView, GameObservation, PlayerSideView
         from hpc_operator.perception.observation_adapter import enumerate_legal_actions
         from hpc_operator.runtime import sdk_host
 
-        key = str(strategy_key or "rule:tempo").strip()
-        if not sdk_host.is_sdk_strategy_key(key):
-            key = "rule:tempo"
-        bridge = sdk_host.build_sdk_decision_engine(key, record_matches=False, report=lambda _: None)
+        raw_key = str(strategy_key or "rule:tempo").strip()
+        raw_base = str(baseline_key or "").strip()
+        provider, key = sdk_host.resolve_eval_strategy_provider(raw_key)
+        base_provider = None
+        base_canonical = ""
+        if raw_base:
+            base_provider, base_canonical = sdk_host.resolve_eval_strategy_provider(raw_base)
 
         try:
+            provider.on_load()
+            if base_provider is not None:
+                base_provider.on_load()
+
             with closing(self._connect()) as conn:
                 if match_ids:
                     mids = [str(x).strip() for x in match_ids if str(x).strip()]
@@ -2013,6 +2624,8 @@ class SampleLibraryStore:
 
             cases_out: list[dict[str, Any]] = []
             aligned_count = 0
+            baseline_aligned_count = 0
+            total_latency = 0.0
             for row in rows:
                 mid = str(row["match_id"])
                 match_dir = self._safe_match_dir(row["rel_dir"])
@@ -2149,14 +2762,17 @@ class SampleLibraryStore:
                     **{**base_obs.__dict__, "legal_actions": enumerate_legal_actions(base_obs)}
                 )
                 t0 = time.perf_counter()
-                trace = bridge.provider.decide(obs)
+                trace = provider.decide(obs)
                 dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                total_latency += dt_ms
                 new_summary = trace.action.summary()
                 rec_action = str(chosen_step.get("action_text") or "")
                 same = bool(rec_action and (rec_action in new_summary or new_summary in rec_action))
                 if same:
                     aligned_count += 1
-                cases_out.append({
+                strat_wr = round(float(trace.winrate) * 100.0, 2) if trace.winrate is not None else None
+
+                case_item: dict[str, Any] = {
                     "match_id": mid,
                     "turn": int(chosen_step.get("turn") or 0),
                     "step_index": int(chosen_step.get("step_index") or 1),
@@ -2164,24 +2780,57 @@ class SampleLibraryStore:
                     "recorded_action": rec_action,
                     "recorded_winrate": chosen_step.get("winrate"),
                     "benchmark_action": new_summary,
-                    "benchmark_winrate": round(float(trace.winrate) * 100.0, 2) if trace.winrate is not None else None,
+                    "benchmark_winrate": strat_wr,
+                    "strategy_action": new_summary,
+                    "strategy_winrate": strat_wr,
+                    "strategy_reason": str(trace.reason or ""),
                     "reason": str(trace.reason or ""),
                     "same_action": same,
                     "changed_from_blunder": not same,
                     "latency_ms": dt_ms,
-                })
+                }
+                if base_provider is not None:
+                    b_trace = base_provider.decide(obs)
+                    b_summary = b_trace.action.summary()
+                    b_wr = round(float(b_trace.winrate) * 100.0, 2) if b_trace.winrate is not None else None
+                    same_base = bool(
+                        b_summary == new_summary
+                        or (b_summary and (b_summary in new_summary or new_summary in b_summary))
+                    )
+                    if same_base:
+                        baseline_aligned_count += 1
+                    case_item["baseline_action"] = b_summary
+                    case_item["baseline_winrate"] = b_wr
+                    case_item["same_as_baseline"] = same_base
+                cases_out.append(case_item)
         finally:
-            bridge.close()
+            try:
+                provider.close()
+            except Exception:
+                pass
+            if base_provider is not None:
+                try:
+                    base_provider.close()
+                except Exception:
+                    pass
 
         total = len(cases_out)
-        return {
+        avg_lat = round(total_latency / max(1, total), 2)
+        out_res: dict[str, Any] = {
             "ok": True,
+            "strategy": key,
             "strategy_key": key,
+            "baseline": base_canonical,
             "total_cases": total,
             "same_count": aligned_count,
+            "same_as_recorded_count": aligned_count,
             "changed_count": total - aligned_count,
+            "avg_latency_ms": avg_lat,
             "cases": cases_out,
         }
+        if base_provider is not None:
+            out_res["same_as_baseline_count"] = baseline_aligned_count
+        return out_res
 
 
 _GLOBAL_STORE_LOCK = threading.Lock()

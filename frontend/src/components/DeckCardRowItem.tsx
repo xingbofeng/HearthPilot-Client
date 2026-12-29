@@ -127,9 +127,14 @@ const CardFullPreview: React.FC<CardFullPreviewProps> = ({ card, isSideboard }) 
 interface DeckCardRowItemProps {
   card: DeckCardRow;
   isSideboard?: boolean;
+  badgeText?: string;
 }
 
-export const DeckCardRowItem: React.FC<DeckCardRowItemProps> = ({ card, isSideboard = false }) => {
+export const DeckCardRowItem: React.FC<DeckCardRowItemProps> = ({
+  card,
+  isSideboard = false,
+  badgeText,
+}) => {
   const tileUrls = useMemo(() => getCardTileUrls(card.id), [card.id]);
   const [tileIndex, setTileIndex] = useState(0);
   const [tileLoaded, setTileLoaded] = useState(false);
@@ -202,6 +207,15 @@ export const DeckCardRowItem: React.FC<DeckCardRowItemProps> = ({ card, isSidebo
               className="hs-deck-card-rarity"
             >
               {rZh}
+            </Tag>
+          )}
+          {badgeText && (
+            <Tag
+              bordered={false}
+              color="warning"
+              className="hs-deck-card-rarity"
+            >
+              {badgeText}
             </Tag>
           )}
           {isSideboard && card.owner_name && (
