@@ -34,6 +34,7 @@ const {
 } = require('./render-guard.cjs');
 const { bindMatchOverlay } = require('./match-overlay.cjs');
 const { bindTrackerOverlay } = require('./tracker-overlay.cjs');
+const { createMacTrayController } = require('./mac-tray.cjs');
 const {
   isWindowsStorePythonAlias,
   findWindowsUv,
@@ -135,6 +136,7 @@ const rpcBridge = new RpcBridge();
 let mainWindow = null;
 let pendingSplashWindow = null;
 let appTray = null;
+let macTrayCtrl = null;
 let activeProjectRoot = null;
 let isQuitting = false;
 let shutdownInProgress = false;
@@ -514,6 +516,7 @@ function ensureSeededRuntimeWorkspace(seedDir) {
         'desktop/engine/training.py',
         'desktop/match-overlay.cjs',
         'desktop/tracker-overlay.cjs',
+        'desktop/mac-tray.cjs',
         'packages/hpc-operator/src/hpc_operator/actuator/constants/constants.py',
         'packages/hpc-operator/src/hpc_operator/core/adapters/legacy/recommendation.py',
         'packages/hpc-operator/src/hpc_operator/core/adapters/legacy/recommendation_parser.py',
@@ -1519,8 +1522,20 @@ async function createMainWindow() {
     return { action: 'deny' };
   });
 
+  mainWindow.on('show', () => {
+    macTrayCtrl?.renderNow?.();
+  });
+  mainWindow.on('hide', () => {
+    macTrayCtrl?.renderNow?.();
+  });
+
   mainWindow.on('close', (e) => {
     if ((!IS_MAC && !IS_WIN) || isQuitting) return;
+    if (IS_MAC && macTrayCtrl && macTrayCtrl.shouldCloseToTray() && mainWindow && !mainWindow.isDestroyed()) {
+      e.preventDefault();
+      mainWindow.hide();
+      return;
+    }
     e.preventDefault();
     (async () => {
       let busy = false;
@@ -1593,6 +1608,10 @@ async function createMainWindow() {
 }
 
 // ---------------------------------------------------------------- IPC Handlers
+ipcMain.on('hs:match-update', (_event, data) => {
+  macTrayCtrl?.ingestOverlayPayload?.(data);
+});
+
 ipcMain.handle('hs:rpc', async (_event, req) => {
   if (!rpcBridge.isRunning()) {
     throw new Error('桌面引擎尚未启动，请重新连接');
@@ -1604,6 +1623,10 @@ ipcMain.handle('hs:rpc', async (_event, req) => {
     body: req?.body ?? null,
     timeoutMs: req?.timeoutMs || 12000,
   });
+  const reqPath = String(req?.path || '').split('?')[0];
+  if (reqPath === '/api/status' && resp && resp.data && typeof resp.data.running === 'boolean') {
+    macTrayCtrl?.ingestStatusSnapshot?.(resp.data);
+  }
   return resp.data;
 });
 
@@ -2111,6 +2134,45 @@ function refreshWindowsTrayMenu() {
   appTray.setContextMenu(contextMenu);
 }
 
+function createMacTray() {
+  if (!IS_MAC || macTrayCtrl) return;
+  try {
+    macTrayCtrl = createMacTrayController({
+      Tray,
+      Menu,
+      nativeImage,
+      baseDir: __dirname,
+      rpcBridge,
+      getMainWindow: () => mainWindow,
+      isWindowSplash: (win) => win === pendingSplashWindow,
+      showMainWindow: () => showAndFocusMainWindow(),
+      hideMainWindow: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+      },
+      navigateTab: (tab) => navigateToMainTab(tab),
+      readPrefs: () => readJsonSafe(getUiPreferencesPath()) || {},
+      writePrefsPatch: (patch) => writeUiPreferencesPatch(patch),
+      openLogsDir: () => {
+        const root = activeProjectRoot || path.join(app.getPath('userData'), 'runtime-workspace');
+        const logsDir = path.join(root, 'logs');
+        shell.openPath(fs.existsSync(logsDir) ? logsDir : root).catch(() => {});
+      },
+      reloadDevPython: () => {
+        if (pythonDevReloader) void pythonDevReloader.triggerManualReload();
+        else void reloadDevPythonBackend();
+      },
+      isDevMode: Boolean(DEV_SOURCE_ROOT),
+      quitApp: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    });
+    appTray = macTrayCtrl.start();
+  } catch (err) {
+    console.warn('[HearthPilot-Client] Failed to create macOS menu bar tray:', err);
+  }
+}
+
 function createWindowsTray() {
   if (!IS_WIN || appTray) return;
   try {
@@ -2193,6 +2255,7 @@ if (startupDecision.action === 'quit-elevating') {
     }
     buildAppMenu();
     createWindowsTray();
+    createMacTray();
     await createMainWindow();
 
     app.on('activate', async () => {
@@ -2208,6 +2271,11 @@ if (startupDecision.action === 'quit-elevating') {
     if (pythonDevReloader) {
       pythonDevReloader.close();
       pythonDevReloader = null;
+    }
+    if (macTrayCtrl) {
+      macTrayCtrl.destroy();
+      macTrayCtrl = null;
+      appTray = null;
     }
     if (appTray && !appTray.isDestroyed()) {
       try {

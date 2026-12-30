@@ -292,7 +292,7 @@ class ProtocolEngineBridge:
             if isinstance(self.provider, InteractiveAgentStrategyProvider):
                 self.provider._broker.notify_abort()
             return [], 0.5
-        if bool(getattr(state, "client_animation_busy", False)):
+        if self._source_mode != "readonly" and bool(getattr(state, "client_animation_busy", False)):
             self.is_waiting_animation = True
             return [], float(self._latest_winrate if self._latest_winrate is not None else 0.5)
         self._ensure_loaded()

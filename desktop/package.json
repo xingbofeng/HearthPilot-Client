@@ -40,11 +40,14 @@
       "render-guard.cjs",
       "match-overlay.cjs",
       "tracker-overlay.cjs",
+      "mac-tray.cjs",
       "windows-bootstrap.cjs",
       "preload.cjs",
       "splash.html",
       "web-dist/**/*",
       "logo.png",
+      "trayTemplate.png",
+      "trayTemplate@2x.png",
       "package.json"
     ],
     "extraResources": [

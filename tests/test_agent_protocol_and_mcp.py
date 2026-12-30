@@ -1188,3 +1188,236 @@ def test_auto_mcp_runner_spec_builds_strict_claude_and_slim_codex(tmp_path: Path
     assert "heavy_unrelated_plugin" not in iso_toml.get("mcp_servers", {})
     assert iso_toml["mcp_servers"]["hearthpilot-client"]["env"]["HPC_MCP_CLIENT_ID"] == "codex"
 
+
+def test_sdk_readonly_advisor_confirms_manual_play_and_advances_multi_step_turn(
+    tmp_path: Path, monkeypatch
+):
+    """Regression test for Read-Only MCP Advisor multi-step turn:
+    1. Emits Step 1 recommendation (`女巫的学徒`);
+    2. When player plays the card (triggering `client_animation_busy=True` while `PowerTaskList` lags),
+       immediately replaces stale Step 1 HUD text with confirmation & does NOT poison `self._decision`;
+    3. Ignores cosmetic `GameState` tag bumps while MCP Agent thinks (no false `STALE_REVISION` token churn);
+    4. Coalesces split packet between `BLOCK_START BlockType=PLAY` and `DebugPrintOptions()`;
+    5. Advances to Step 2 (`始生浮龙`) and Step 3 (hero damage / `结束回合`).
+    """
+    from hpc_operator.actuator.constants import constants as const_mod
+    from hpc_operator.runtime import agent_broker as ab_mod
+
+    monkeypatch.setattr(const_mod, "YOUR_NAME", "TestPlayer#1234")
+    from hpc_operator.perception import log_state as ls_mod
+
+    monkeypatch.setattr(ls_mod, "MY_NAME", "TestPlayer#1234")
+
+    fresh_broker = AgentTurnBroker(enabled_getter=lambda: True, wait_slice_sec=0.05)
+    monkeypatch.setattr(ab_mod, "_GLOBAL_BROKER", fresh_broker)
+    monkeypatch.setattr(sdk_host, "get_agent_turn_broker", lambda: fresh_broker)
+
+    log_dir = tmp_path / "Hearthstone_2026_12_30_02_10_00"
+    log_dir.mkdir(parents=True)
+    power_log = log_dir / "Power.log"
+
+    def _append_lines(lines: list[str]) -> None:
+        with power_log.open("a", encoding="utf-8") as fh:
+            for ln in lines:
+                fh.write(ln + "\n")
+
+    # Initial Turn 2 board: 1 Mana, hand has 女巫的学徒 (0 cost, id=19), 始生浮龙 (1 cost, id=24), 幸运币 (0 cost, id=71)
+    _append_lines(
+        [
+            "D 02:13:00.0000000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=CARDTYPE value=GAME",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=STATE value=RUNNING",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=STEP value=MAIN_ACTION",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=NUM_TURNS_IN_PLAY value=2",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=PLAYER_ID value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=CONTROLLER value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=CURRENT_PLAYER value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=RESOURCES value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=RESOURCES_USED value=0",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=HERO_ENTITY value=67",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2 GameAccountId=[hi=1 lo=2]",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=PLAYER_ID value=2",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=CURRENT_PLAYER value=0",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -         tag=HERO_ENTITY value=69",
+            "D 02:13:00.0000000 GameState.DebugPrintGame() - PlayerID=1, PlayerName=TestPlayer#1234",
+            "D 02:13:00.0000000 GameState.DebugPrintGame() - PlayerID=2, PlayerName=Opponent#5678",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=67 CardID=HERO_02",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=HEALTH value=30",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=69 CardID=HERO_04",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=HEALTH value=30",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=19 CardID=CORE_GIL_531",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ZONE_POSITION value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=COST value=0",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ATK value=0",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=HEALTH value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=24 CardID=BE_255",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ZONE_POSITION value=2",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=COST value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ATK value=2",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=HEALTH value=1",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=66 CardID=PET_9_3",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 02:13:00.0000000 GameState.DebugPrintPower() -     tag=ZONE value=COSMETIC",
+            "D 02:13:00.0100000 GameState.DebugPrintOptions() - id=2",
+            "D 02:13:00.0100000 GameState.DebugPrintOptions() -   option 0 type=END_TURN mainEntity= error=INVALID errorParam=",
+            "D 02:13:00.0100000 GameState.DebugPrintOptions() -   option 1 type=POWER mainEntity=[entityName=女巫的学徒 id=19 zone=HAND zonePos=1 cardId=CORE_GIL_531 player=1] error=NONE errorParam=",
+            "D 02:13:00.0100000 GameState.DebugPrintOptions() -   option 2 type=POWER mainEntity=[entityName=始生浮龙 id=24 zone=HAND zonePos=2 cardId=BE_255 player=1] error=NONE errorParam=",
+            "D 02:13:00.0200000 PowerTaskList.DebugPrintPower() - BLOCK_START BlockType=TRIGGER Entity=GameEntity EffectCardId= EffectIndex=0 Target=0",
+            "D 02:13:00.0200000 PowerTaskList.DebugPrintPower() - BLOCK_END",
+        ]
+    )
+
+    emitted: list[str] = []
+    advisor = sdk_host.SdkReadOnlyAdvisor(tmp_path, sdk_host.LIVE_AGENT_STRATEGY_KEY, emitted.append)
+    try:
+        # Step 1: First poll publishes K1 to AgentTurnBroker
+        advisor.poll()
+        pkt1 = fresh_broker.wait_for_turn(timeout_sec=0.5)
+        tok1 = pkt1["decision_token"]
+        menu1 = pkt1["observation"]["legal_actions_menu"]
+        idx_witch = next(
+            item["index"]
+            for item in menu1
+            if item.get("action", {}).get("type") == "PLAY_CARD"
+            and ("女巫的学徒" in str(item) or "CORE_GIL_531" in str(item))
+        )
+
+        def _submit_step1():
+            time.sleep(0.01)
+            fresh_broker.submit_action(
+                decision_token=tok1,
+                submission=DecisionSubmission(
+                    action_index=idx_witch,
+                    winrate=0.54,
+                    reason="0费学徒站场补法术",
+                ),
+            )
+
+        t1 = threading.Thread(target=_submit_step1)
+        t1.start()
+        advisor.poll()
+        t1.join(timeout=1.0)
+        assert advisor.match is not None
+        assert "0费学徒站场补法术" in (advisor.match.get("recommendation") or "")
+        assert any("0费学徒站场补法术" in ln for ln in emitted)
+
+        # Step 2a: Player drags 女巫的学徒 onto board — first half of packet arrives BEFORE DebugPrintOptions() id=3,
+        # AND PowerTaskList has NOT caught up (`client_animation_busy == True`!).
+        _append_lines(
+            [
+                "D 02:13:56.5332900 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=[entityName=女巫的学徒 id=19 zone=HAND zonePos=1 cardId=CORE_GIL_531 player=1] EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -     TAG_CHANGE Entity=19 tag=ZONE value=PLAY ",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -     TAG_CHANGE Entity=19 tag=ZONE_POSITION value=1 ",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -     TAG_CHANGE Entity=19 tag=EXHAUSTED value=1 ",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -     TAG_CHANGE Entity=24 tag=ZONE_POSITION value=1 ",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -     BLOCK_START BlockType=POWER Entity=19 EffectCardId= EffectIndex=0 Target=0",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -         FULL_ENTITY - Creating ID=81 CardID=WORK_030",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -             tag=CONTROLLER value=1",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -             tag=CARDTYPE value=SPELL",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -             tag=COST value=2",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -             tag=ZONE value=HAND",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -             tag=ZONE_POSITION value=2",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() -     BLOCK_END",
+                "D 02:13:56.5332900 GameState.DebugPrintPower() - BLOCK_END",
+            ]
+        )
+
+        # Polling in the 16ms gap immediately confirms the play on HUD (clearing 女巫的学徒!) and waits for id=3
+        advisor.poll()
+        assert advisor._state.client_animation_busy is True
+        rec_mid = advisor.match.get("recommendation") or ""
+        assert "0费学徒站场补法术" not in rec_mid
+        assert "已确认操作，正在分析下一步" in rec_mid
+        assert advisor._decision != advisor._decision_key(
+            advisor._state,
+            ls_mod.StrategyState(advisor._state) if hasattr(ls_mod, "StrategyState") else __import__("hpc_operator.perception.strategy", fromlist=["StrategyState"]).StrategyState(advisor._state),
+            turn=2,
+            mulligan=False,
+            ours=True,
+        )
+
+        # Step 2b: DebugPrintOptions() id=3 arrives while `client_animation_busy` is STILL True (2.4s animation running!)
+        _append_lines(
+            [
+                "D 02:13:56.5505540 GameState.DebugPrintOptions() - id=3",
+                "D 02:13:56.5505540 GameState.DebugPrintOptions() -   option 0 type=END_TURN mainEntity= error=NONE errorParam=",
+                "D 02:13:56.5505540 GameState.DebugPrintOptions() -   option 1 type=POWER mainEntity=[entityName=始生浮龙 id=24 zone=HAND zonePos=1 cardId=BE_255 player=1] error=NONE errorParam=",
+                "D 02:13:56.5505540 GameState.DebugPrintOptions() -   option 2 type=POWER mainEntity=[entityName=冰冠堡垒宣传单 id=81 zone=HAND zonePos=2 cardId=WORK_030 player=1] error=REQ_ENOUGH_MANA errorParam=",
+            ]
+        )
+        advisor.poll()
+        assert advisor._state.client_animation_busy is True  # Still playing animation, yet Agent is ALREADY dispatched!
+        pkt2 = fresh_broker.wait_for_turn(timeout_sec=0.5)
+        tok2 = pkt2["decision_token"]
+        assert tok2 != tok1
+
+        # Cosmetic GameState tag change (PET_EVENT_ID on zone=COSMETIC) bumps `state.revision` while Agent thinks:
+        # `tok2` MUST remain valid (no false STALE_REVISION churn on unchanged semantic board)!
+        rev_before = advisor._state.revision
+        _append_lines(
+            [
+                "D 02:13:57.1000000 GameState.DebugPrintPower() -     TAG_CHANGE Entity=66 tag=PET_EVENT_ID value=3 ",
+            ]
+        )
+        advisor.poll()
+        assert advisor._state.revision > rev_before
+        pkt2_again = fresh_broker.wait_for_turn(timeout_sec=0.5)
+        assert pkt2_again["decision_token"] == tok2
+
+        menu2 = pkt2["observation"]["legal_actions_menu"]
+        idx_wyrm = next(
+            item["index"]
+            for item in menu2
+            if item.get("action", {}).get("type") == "PLAY_CARD"
+            and ("始生浮龙" in str(item) or "BE_255" in str(item))
+        )
+
+        def _submit_step2():
+            time.sleep(0.01)
+            fresh_broker.submit_action(
+                decision_token=tok2,
+                submission=DecisionSubmission(
+                    action_index=idx_wyrm,
+                    winrate=0.58,
+                    reason="1费浮龙继续站场",
+                ),
+            )
+
+        t2 = threading.Thread(target=_submit_step2)
+        t2.start()
+        advisor.poll()
+        t2.join(timeout=1.0)
+        assert "1费浮龙继续站场" in (advisor.match.get("recommendation") or "")
+        assert any("1费浮龙继续站场" in ln for ln in emitted)
+
+        # Step 3: Enemy hero takes 2 face damage (`TAG_CHANGE Entity=69 tag=DAMAGE value=2`) -> triggers new decision key!
+        _append_lines(
+            [
+                "D 02:14:02.0000000 GameState.DebugPrintPower() -     TAG_CHANGE Entity=69 tag=DAMAGE value=2 ",
+                "D 02:14:02.0100000 GameState.DebugPrintOptions() - id=4",
+                "D 02:14:02.0100000 GameState.DebugPrintOptions() -   option 0 type=END_TURN mainEntity= error=NONE errorParam=",
+            ]
+        )
+        advisor.poll()
+        assert "已确认操作，正在分析下一步" in (advisor.match.get("recommendation") or "")
+        pkt3 = fresh_broker.wait_for_turn(timeout_sec=0.5)
+        tok3 = pkt3["decision_token"]
+        assert tok3 not in (tok1, tok2)
+    finally:
+        advisor.close()
+

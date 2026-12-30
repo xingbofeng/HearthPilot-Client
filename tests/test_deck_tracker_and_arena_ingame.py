@@ -2160,6 +2160,130 @@ def test_hud_auto_infer_friendly_deck_without_decks_log() -> None:
     assert len(snap["player"]["cards"]) >= 15
 
 
+def test_bombs_and_plagues_injected_as_card_rows_in_both_player_and_opponent_decks() -> None:
+    """Verify revealed and hidden (CREATOR_DBID-only) Bombs/Plagues appear as real card rows in BOTH deck piles."""
+    db = _sample_cards_db()
+    db.update({
+        "DAL_060": {
+            "id": "DAL_060",
+            "dbfId": 51735,
+            "name": "发条地精",
+            "type": "MINION",
+            "cardClass": "WARRIOR",
+            "cost": 3,
+            "text": "<b>战吼：</b>将一张“炸弹”牌洗入你对手的牌库。当抽到“炸弹”时，便会受到5点伤害。",
+            "collectible": True,
+        },
+        "BOT_511t": {
+            "id": "BOT_511t",
+            "dbfId": 48754,
+            "name": "炸弹",
+            "type": "SPELL",
+            "cardClass": "NEUTRAL",
+            "cost": 5,
+            "mechanics": ["TOPDECK"],
+            "text": "<b>抽到时施放</b>\n你受到5点伤害。",
+        },
+        "TTN_736": {
+            "id": "TTN_736",
+            "dbfId": 98283,
+            "name": "兵主之杖",
+            "type": "WEAPON",
+            "cardClass": "DEATHKNIGHT",
+            "cost": 1,
+            "text": "在你的英雄攻击后，随机将一张疫病牌洗入你对手的牌库。",
+            "collectible": True,
+        },
+        "TTN_450t2": {
+            "id": "TTN_450t2",
+            "dbfId": 97271,
+            "name": "邪恶疫病",
+            "type": "SPELL",
+            "cardClass": "DEATHKNIGHT",
+            "cost": 1,
+            "mechanics": ["TOPDECK"],
+            "text": "<b>抽到时施放</b>\n受到2点伤害。为你的对手召唤一个2/2的亡灵。",
+        },
+        "BE_044e": {
+            "id": "BE_044e",
+            "name": "已拼装",
+            "type": "ENCHANTMENT",
+            "cardClass": "NEUTRAL",
+            "cost": 0,
+        },
+    })
 
+    state = LogState()
+    engine = DeckTrackerEngine(cards_by_id=db)
+    _feed_lines([
+        "D 12:00:00.0000001 GameState.DebugPrintPower() - CREATE_GAME",
+    ], state, engine)
+    engine.set_initial_deck(["CS2_029", "CS2_024"], deck_name="测试套牌")
+    _feed_lines([
+        "D 12:00:00.0000002 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+        "D 12:00:00.0000003 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]",
+        "D 12:00:00.0000004 GameState.DebugPrintPower() -         tag=CURRENT_PLAYER value=1",
+        "D 12:00:00.0000005 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2 GameAccountId=[hi=2 lo=2]",
+        "D 12:00:00.0000006 GameState.DebugPrintGame() - GameType=GT_RANKED",
+        "D 12:00:00.0000007 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=4 CardID=HERO_01",
+        "D 12:00:00.0000008 GameState.DebugPrintPower() -         tag=CONTROLLER value=1",
+        "D 12:00:00.0000009 GameState.DebugPrintPower() -         tag=CARDTYPE value=HERO",
+        "D 12:00:00.0000010 GameState.DebugPrintPower() -         tag=ZONE value=PLAY",
+        "D 12:00:00.0000011 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=5 CardID=HERO_11",
+        "D 12:00:00.0000012 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+        "D 12:00:00.0000013 GameState.DebugPrintPower() -         tag=CARDTYPE value=HERO",
+        "D 12:00:00.0000014 GameState.DebugPrintPower() -         tag=ZONE value=PLAY",
+        "D 12:00:00.0000015 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=10 CardID=CS2_029",
+        "D 12:00:00.0000016 GameState.DebugPrintPower() -         tag=CONTROLLER value=1",
+        "D 12:00:00.0000017 GameState.DebugPrintPower() -         tag=CARDTYPE value=SPELL",
+        "D 12:00:00.0000018 GameState.DebugPrintPower() -         tag=ZONE value=HAND",
+        "D 12:00:00.0000019 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=11 CardID=",
+        "D 12:00:00.0000020 GameState.DebugPrintPower() -         tag=CONTROLLER value=1",
+        "D 12:00:00.0000021 GameState.DebugPrintPower() -         tag=ZONE value=DECK",
+        "D 12:00:00.0000022 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=21 CardID=",
+        "D 12:00:00.0000023 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+        "D 12:00:00.0000024 GameState.DebugPrintPower() -         tag=ZONE value=DECK",
+        "D 12:00:00.0000025 GameState.DebugPrintPower() -     TAG_CHANGE Entity=GameEntity tag=STEP value=BEGIN_MULLIGAN ",
+        "D 12:00:00.0000026 GameState.DebugPrintPower() -     TAG_CHANGE Entity=GameEntity tag=NUM_TURNS_IN_PLAY value=2 ",
+        "D 12:00:00.0000027 GameState.DebugPrintPower() -     TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_ACTION ",
+        # 1) Opponent shuffles an UNREVEALED Plague (CardID="", CREATOR_DBID=98283 Staff of the Primus) into OUR deck!
+        "D 12:00:01.0000001 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=80 CardID=",
+        "D 12:00:01.0000002 GameState.DebugPrintPower() -         tag=CONTROLLER value=1",
+        "D 12:00:01.0000003 GameState.DebugPrintPower() -         tag=ZONE value=DECK",
+        "D 12:00:01.0000004 GameState.DebugPrintPower() -         tag=CREATOR_DBID value=98283",
+        "D 12:00:01.0000005 GameState.DebugPrintPower() -         tag=CASTS_WHEN_DRAWN value=1",
+        # 2) We shuffle 2 Bombs (1 revealed BOT_511t, 1 unrevealed CREATOR_DBID=51735 Clockwork Goblin) into OPPONENT's deck!
+        "D 12:00:02.0000001 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=90 CardID=BOT_511t",
+        "D 12:00:02.0000002 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+        "D 12:00:02.0000003 GameState.DebugPrintPower() -         tag=CARDTYPE value=SPELL",
+        "D 12:00:02.0000004 GameState.DebugPrintPower() -         tag=ZONE value=DECK",
+        "D 12:00:02.0000005 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=91 CardID=",
+        "D 12:00:02.0000006 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+        "D 12:00:02.0000007 GameState.DebugPrintPower() -         tag=ZONE value=DECK",
+        "D 12:00:02.0000008 GameState.DebugPrintPower() -         tag=CREATOR_DBID value=51735",
+        # 3) Opponent enchantment (BE_044e, without explicit CARDTYPE tag yet) must NEVER pollute opponent.cards!
+        "D 12:00:03.0000000 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=99 CardID=",
+        "D 12:00:03.0000001 GameState.DebugPrintPower() -     SHOW_ENTITY - Updating Entity=99 CardID=BE_044e",
+        "D 12:00:03.0000002 GameState.DebugPrintPower() -         tag=CONTROLLER value=2",
+        "D 12:00:03.0000003 GameState.DebugPrintPower() -         tag=ZONE value=PLAY",
+    ], state, engine)
 
+    snap = engine.snapshot(state)
+    # Friendly deck pile includes the unrevealed Plague as an explicit card row (`疫病`, TTN_450t2 art, is_hazard=True)!
+    my_haz_rows = [c for c in snap["player"]["cards"] if c.get("created_in_deck")]
+    assert len(my_haz_rows) == 1
+    assert my_haz_rows[0]["card_id"] == "TTN_450t2"
+    assert my_haz_rows[0]["name_zh"] == "疫病"
+    assert my_haz_rows[0]["is_hazard"] is True
+    assert snap["player"]["odds"]["hazard_count"] == 1
+    assert snap["player"]["odds"]["hazard_summary"] == "疫病×1"
+
+    # Opponent deck pile ALSO includes the 2 Bombs as a real card row (`炸弹`, count=2, created_in_deck=True, is_hazard=True)!
+    oppo_cards = snap["opponent"]["cards"]
+    assert all(c["card_id"] != "BE_044e" for c in oppo_cards)
+    oppo_bombs = [c for c in oppo_cards if c["card_id"] == "BOT_511t" and c.get("created_in_deck")]
+    assert len(oppo_bombs) == 1
+    assert oppo_bombs[0]["name_zh"] == "炸弹"
+    assert oppo_bombs[0]["count"] == 2
+    assert oppo_bombs[0]["is_hazard"] is True
 

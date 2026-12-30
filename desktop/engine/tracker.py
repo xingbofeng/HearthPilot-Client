@@ -563,12 +563,18 @@ class DeckTrackerService:
             cfg = self._config
             snap = self._latest_snapshot
             running = self.is_running()
+            player = snap.get("player") if isinstance(snap.get("player"), dict) else {}
+            opponent = snap.get("opponent") if isinstance(snap.get("opponent"), dict) else {}
             return {
                 "enabled": bool(cfg.get("enabled")),
+                "unlocked": bool(cfg.get("unlocked")),
                 "running": running,
                 "in_game": bool(snap.get("in_game")),
                 "is_arena": bool(snap.get("is_arena")),
                 "mode_label": str(snap.get("mode_label") or ""),
+                "turn": int(snap.get("turn") or 0),
+                "my_class_zh": str(player.get("hero_class_zh") or ""),
+                "opp_class_zh": str(opponent.get("hero_class_zh") or ""),
             }
 
     def dashboard(self, query: dict[str, Any]) -> dict[str, Any]:

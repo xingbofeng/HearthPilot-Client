@@ -28,6 +28,15 @@ _COIN_CARD_IDS = frozenset({
     "VAC_955t",
 })
 
+_NON_PLAYABLE_CARD_TYPES = frozenset({
+    "HERO",
+    "HERO_POWER",
+    "ENCHANTMENT",
+    "PLAYER",
+    "GAME",
+    "MOVE_MINION_HOVER_TARGET",
+})
+
 _RE_COSMETIC_COIN_ID = re.compile(r"^[A-Z0-9]+_COIN\d*[A-Z]?$")
 _RE_HTML_STRIP = re.compile(r"<[^>]+>|\[x\]|\s+")
 _RE_COST_REDUCE = re.compile(r"法力值消耗减少[（(]?(\d+)[）)]?点|cost[s]?\s*\((\d+)\)\s*less", re.IGNORECASE)
@@ -109,6 +118,16 @@ class OpponentHandTracker:
 
     def _is_coin(self, card_id: str, entity: Any = None) -> bool:
         return is_coin_entity(card_id, entity, self._card_lookup)
+
+    def _is_non_playable(self, card_id: str = "", entity: Any = None) -> bool:
+        if entity is not None and str(getattr(entity, "cardtype", "") or "").upper() in _NON_PLAYABLE_CARD_TYPES:
+            return True
+        cid = str(card_id or (getattr(entity, "card_id", "") if entity is not None else "") or "").strip()
+        if cid and self._card_lookup is not None:
+            info = self._card_lookup(cid)
+            if isinstance(info, dict) and str(info.get("type") or "").upper() in _NON_PLAYABLE_CARD_TYPES:
+                return True
+        return False
 
     def _creator_grants_coin(self, creator_cid: str) -> bool:
         """Return True if `creator_cid` deterministically creates or transforms a card into The Coin."""
@@ -296,13 +315,13 @@ class OpponentHandTracker:
         oppo_pid = str(getattr(log_state, "oppo_player_id", "0") or "0")
         if oppo_pid == "0" or str(ent.query_tag("CONTROLLER") or "") != oppo_pid:
             return
-        if ent.cardtype in ("HERO", "HERO_POWER", "ENCHANTMENT", "PLAYER", "GAME"):
+        card_id = str(getattr(ent, "card_id", "") or "")
+        if self._is_non_playable(card_id, ent):
             return
 
         turn = max(0, int(getattr(log_state, "game_num_turns_in_play", 0) or 0))
         # Turn display in HS player-turn units: ceil(num_turns / 2)
         round_num = max(1, (turn + 1) // 2) if turn > 0 else 0
-        card_id = str(getattr(ent, "card_id", "") or "")
 
         if new_zone == "HAND":
             meta = self._ensure_meta(eid)
@@ -402,7 +421,7 @@ class OpponentHandTracker:
         oppo_pid = str(getattr(log_state, "oppo_player_id", "0") or "0")
         if oppo_pid == "0" or str(ent.query_tag("CONTROLLER") or "") != oppo_pid:
             return
-        if ent.cardtype in ("HERO", "HERO_POWER", "ENCHANTMENT", "PLAYER", "GAME"):
+        if self._is_non_playable(cid, ent):
             return
 
         meta = self._ensure_meta(eid)
@@ -542,10 +561,10 @@ class OpponentHandTracker:
         for eid, ent in log_state.entity_dict.items():
             if str(ent.query_tag("CONTROLLER") or "") != oppo_pid:
                 continue
-            if ent.cardtype in ("HERO", "HERO_POWER", "ENCHANTMENT", "PLAYER", "GAME"):
-                continue
             zone = str(ent.query_tag("ZONE") or "")
             cid = str(getattr(ent, "card_id", "") or "")
+            if self._is_non_playable(cid, ent):
+                continue
             if zone == "HAND":
                 meta = self._ensure_meta(str(eid))
                 if cid:
@@ -726,7 +745,7 @@ class OpponentHandTracker:
         """Return grouped opponent seen/played cards sorted by mana cost (original + generated)."""
         grouped: dict[tuple[str, bool], int] = {}
         for cid, is_created, _zone in self._exposed.values():
-            if not cid:
+            if not cid or self._is_non_playable(cid):
                 continue
             key = (cid, bool(is_created))
             grouped[key] = grouped.get(key, 0) + 1

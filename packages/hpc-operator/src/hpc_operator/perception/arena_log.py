@@ -328,6 +328,7 @@ def read_arena_deck_from_decks_log(
         return None
 
     best_id_match: Optional[tuple[str, str, str]] = None
+    best_started_match: Optional[tuple[str, str, str]] = None
     best_title_match: Optional[tuple[str, str, str]] = None
 
     for decks_path in candidate_files:
@@ -337,10 +338,16 @@ def read_arena_deck_from_decks_log(
             continue
         cur_title = ""
         cur_id = ""
+        awaiting_arena_start = False
         for raw_ln in text.splitlines():
-            m_title = _RE_DECKS_LOG_TITLE.search(raw_ln)
-            if m_title:
-                cur_title = m_title.group(1).strip()
+            if "Starting Arena Game With Deck:" in raw_ln or "Finding Arena Game With Deck:" in raw_ln:
+                awaiting_arena_start = True
+                cur_title = ""
+                cur_id = ""
+                continue
+            if "###" in raw_ln:
+                m_title = _RE_DECKS_LOG_TITLE.search(raw_ln)
+                cur_title = m_title.group(1).strip() if m_title else ""
                 cur_id = ""
                 continue
             m_id = _RE_DECKS_LOG_ID.search(raw_ln)
@@ -352,14 +359,17 @@ def read_arena_deck_from_decks_log(
                 code = m_code.group(1).strip()
                 if target_id and cur_id == target_id:
                     best_id_match = (cur_id, cur_title, code)
+                elif awaiting_arena_start:
+                    best_started_match = (cur_id, cur_title or "竞技场套牌", code)
                 elif any(h in cur_title.lower() for h in _ARENA_DECK_TITLE_HINTS):
                     best_title_match = (cur_id, cur_title, code)
+                awaiting_arena_start = False
         if best_id_match is not None:
             break
-        if not target_id and best_title_match is not None:
+        if not target_id and (best_started_match is not None or best_title_match is not None):
             break
 
-    chosen = best_id_match or best_title_match
+    chosen = best_id_match or best_started_match or best_title_match
     if chosen is None:
         return None
     deck_id, deck_title, code = chosen

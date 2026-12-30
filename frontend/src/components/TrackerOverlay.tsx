@@ -174,13 +174,19 @@ function CardTileRow({
       <span className="tk-card-fade" aria-hidden />
       <span className="tk-card-cost">{card.cost}</span>
       <span className="tk-card-name" title={card.name_zh}>{card.name_zh}</span>
-      {card.is_hazard && <span className="tk-pill tk-pill-red">雷</span>}
-      {!card.is_hazard && card.created_in_deck && <span className="tk-pill tk-pill-cyan">+洗入</span>}
+      {card.is_hazard && (
+        <span className="tk-pill tk-pill-red">{side === 'left' ? '牌库·雷' : '雷'}</span>
+      )}
+      {!card.is_hazard && card.created_in_deck && (
+        <span className="tk-pill tk-pill-cyan">{side === 'left' ? '牌库·洗入' : '+洗入'}</span>
+      )}
       {card.created && <span className="tk-pill tk-pill-purple">衍</span>}
       {card.predicted_unseen ? (
         <span className="tk-card-qty is-pred">?{card.count > 1 ? `×${card.count}` : ''}</span>
       ) : card.drawn_out ? (
         <span className="tk-card-qty is-zero">0</span>
+      ) : card.created_in_deck ? (
+        <span className="tk-card-qty">{card.count}</span>
       ) : isLeg && card.count <= 1 ? (
         <span className="tk-card-qty is-leg">★</span>
       ) : card.count > 1 ? (
@@ -1235,8 +1241,10 @@ export function TrackerOverlay() {
           card_class: p.card_class,
           count: p.remaining_count > 0 ? p.remaining_count : p.expected_count,
           drawn_out: p.remaining_count === 0,
-          predicted_unseen: p.seen_count === 0,
+          predicted_unseen: !p.created_in_deck && p.seen_count === 0,
           expected_count: p.expected_count,
+          created_in_deck: p.created_in_deck,
+          is_hazard: p.is_hazard,
           related_cards: p.related_cards,
         }))
       : [];
@@ -1693,7 +1701,8 @@ export function TrackerOverlay() {
                 <div className="tk-hazard-strip">
                   <Warning size={11} weight="fill" />
                   <span>
-                    牌库含炸弹/疫病 <b>{player.odds?.hazard_count}</b> 张 · 下一抽踩雷率{' '}
+                    牌库埋雷 <b>{player.odds?.hazard_count}</b> 张
+                    {player.odds?.hazard_summary ? ` (${player.odds.hazard_summary})` : ''} · 下一抽触发{' '}
                     <b>{player.odds?.hazard_draw_1_pct ?? 0}%</b>
                   </span>
                 </div>

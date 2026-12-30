@@ -219,6 +219,8 @@ class LogState:
         self.general_choice_ready = False
         self.target_choice_id = None
         self.power_options = {}
+        self.power_options_seq = 0
+        self._last_action_options_seq = -1
         self.power_end_turn_error = ""
         self.current_power_option_id = None
         self._current_power_option_entry = None
@@ -688,6 +690,7 @@ def update_state(state, line_info_container):
         state.clear_general_choice()
         state.target_choice_id = None
         state.power_options = {}
+        state._last_action_options_seq = -1
         state.power_end_turn_error = ""
         state.current_power_option_id = None
         state._current_power_option_entry = None
@@ -765,6 +768,7 @@ def update_state(state, line_info_container):
         if info.get("block_type") in _PTL_ANIM_BLOCK_TYPES:
             state._gs_anim_blocks += 1
             state._gs_anim_last_at = time.monotonic()
+            state._last_action_options_seq = state.power_options_seq
         if (info.get("block_type") == "PLAY"
                 and info.get("entity_id")
                 and str(info.get("player")) == str(state.my_player_id)):
@@ -795,6 +799,7 @@ def update_state(state, line_info_container):
 
     elif line_info_container.line_type == LOG_LINE_POWER_OPTIONS_START:
         state.power_options = {}
+        state.power_options_seq += 1
         state.power_end_turn_error = ""
         state.current_power_option_id = None
         state._current_power_option_entry = None

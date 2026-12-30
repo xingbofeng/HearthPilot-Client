@@ -636,6 +636,7 @@ def status_snapshot() -> dict[str, Any]:
         "hotkey_label": state.STOP_HOTKEY_DISPLAY,
         "theme_mode": cfg_mod.theme_mode_setting(),
         "training_running": training.training_is_busy_safe(),
+        "training_brief": training.training_brief_safe(),
         "active_inference_model": training.active_inference_model_brief(),
         "enter_battle": dict(state.ENTER_STATE),
         "restart_hs": state.restart_snapshot(),

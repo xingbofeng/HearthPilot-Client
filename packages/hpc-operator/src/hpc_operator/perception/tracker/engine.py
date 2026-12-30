@@ -31,6 +31,7 @@ from hpc_operator.actuator.constants.constants import (
     LOG_LINE_HIDE_ENTITY,
     LOG_LINE_MULLIGAN_CHOICE_SENT,
     LOG_LINE_NON_GENERAL_CHOICE_START,
+    LOG_LINE_PLAYER_ID,
     LOG_LINE_RESET_GAME,
     LOG_LINE_SHOW_ENTITY,
     LOG_LINE_TAG,
@@ -219,9 +220,16 @@ def _read_latest_constructed_deck_from_decks_log(
         last_title = ""
         last_queued_name = ""
         awaiting_queued_block = False
+        skip_arena_block = False
 
         for ln in text.splitlines():
+            if "Starting Arena Game With Deck:" in ln or "Finding Arena Game With Deck:" in ln:
+                skip_arena_block = True
+                awaiting_queued_block = False
+                last_title = ""
+                continue
             if "Finding Game With Deck:" in ln or "Using Deck:" in ln:
+                skip_arena_block = False
                 after = ln.split("Deck:", 1)[1].strip()
                 if after:
                     last_queued_name = after
@@ -229,12 +237,16 @@ def _read_latest_constructed_deck_from_decks_log(
                 else:
                     awaiting_queued_block = True
                 continue
-            mt = re_title.search(ln)
-            if mt:
-                last_title = mt.group(1).strip()
+            if "###" in ln:
+                mt = re_title.search(ln)
+                last_title = mt.group(1).strip() if mt else ""
                 continue
             mc = re_code.search(ln)
             if mc:
+                if skip_arena_block:
+                    skip_arena_block = False
+                    last_title = ""
+                    continue
                 code = mc.group(1).strip()
                 title = last_title or "当前套牌"
                 decks_by_name[title] = code
@@ -242,6 +254,7 @@ def _read_latest_constructed_deck_from_decks_log(
                 if awaiting_queued_block:
                     queued_entries.append((title, code))
                     awaiting_queued_block = False
+                last_title = ""
 
         prioritized: list[tuple[str, str]] = []
         if queued_entries:
@@ -297,6 +310,14 @@ class DeckTrackerEngine:
         self._counters = MatchCountersTracker(self._lookup_card)
         self._archetype = OpponentArchetypePredictor(self._lookup_card)
         self._static_related_cache: dict[str, list[tuple[str, str]]] = {}
+        self._dbf_to_cid: dict[int, str] = {}
+        for cid_k, cmeta in self._cards_by_id.items():
+            dbf_v = cmeta.get("dbfId")
+            if dbf_v is not None:
+                try:
+                    self._dbf_to_cid[int(dbf_v)] = cid_k
+                except (TypeError, ValueError):
+                    pass
 
         self._reset_match_state()
 
@@ -331,6 +352,10 @@ class DeckTrackerEngine:
         self._match_started_at: float = time.time()
         self._match_recorded: bool = False
         self._deck_resolved: bool = False
+        self._manual_deck_pinned: bool = False
+        self._synced_my_pid: str = ""
+        self._bound_my_pid: str = ""
+        self._bound_game_type: str = ""
         self._deck_name: str = ""
         self._deck_code: str = ""
         self._draft_deck_id: str = ""
@@ -377,6 +402,7 @@ class DeckTrackerEngine:
         deck_code: str = "",
         draft_deck_id: str = "",
         sideboards: Optional[list[dict[str, Any]]] = None,
+        _auto: bool = False,
     ) -> None:
         """Explicitly bind the player's starting deck (used by tests or manual override)."""
         self._initial_deck_counts = Counter(str(c) for c in card_ids if c)
@@ -385,10 +411,95 @@ class DeckTrackerEngine:
         self._deck_code = str(deck_code or "")
         self._draft_deck_id = str(draft_deck_id or "")
         self._deck_resolved = bool(self._initial_deck_counts)
+        if not _auto and self._deck_resolved:
+            self._manual_deck_pinned = True
         if self._deck_resolved:
             self._deck_inferred = False
             self._inferred_deck_counts.clear()
             self._inferred_cache_sig = None
+
+    def _resolve_shuffled_deck_token(
+        self,
+        ent: Any,
+        log_state: Any,
+    ) -> Optional[tuple[str, str, bool]]:
+        """Resolve `(card_id, name_zh, is_hazard)` for any card shuffled/created inside `ZONE=DECK`.
+
+        Works both when Blizzard reveals `CardID` openly AND when `CardID` is hidden (`""`) in `DECK`
+        with only `DISPLAYED_CREATOR`, `CREATOR`, `CREATOR_DBID`, or `CASTS_WHEN_DRAWN=1` present!
+        """
+        raw_cid = str(getattr(ent, "card_id", "") or "").strip()
+        if raw_cid:
+            meta = self._lookup_card(raw_cid) or {}
+            if str(meta.get("type") or "").upper() in _HIDDEN_CARD_TYPES:
+                return None
+            return raw_cid, str(meta.get("name") or raw_cid), _is_deck_hazard_card(raw_cid, meta)
+
+        creator_cid = ""
+        for tag_k in ("DISPLAYED_CREATOR", "CREATOR"):
+            cr_eid = str(ent.query_tag(tag_k, "0") or "0")
+            if cr_eid and cr_eid != "0":
+                cr_ent = log_state.entity_dict.get(cr_eid)
+                if cr_ent is not None:
+                    creator_cid = str(getattr(cr_ent, "card_id", "") or "").strip()
+                    if creator_cid:
+                        break
+        if not creator_cid:
+            try:
+                cr_dbf = int(ent.query_tag("CREATOR_DBID", "0") or 0)
+            except (TypeError, ValueError):
+                cr_dbf = 0
+            if cr_dbf > 0:
+                creator_cid = self._dbf_to_cid.get(cr_dbf, "")
+
+        if creator_cid:
+            cmeta = self._lookup_card(creator_cid) or {}
+            ctxt = str(cmeta.get("text") or "")
+            cname = str(cmeta.get("name") or "")
+            base_cr = canonical_base_id(creator_cid)
+            if "洗入" in ctxt or "牌库" in ctxt or base_cr in ("SW_311", "TTN_850", "TTN_736", "TTN_450", "TTN_454"):
+                if "TNT" in ctxt or "炸药" in ctxt:
+                    return "WW_372t", "TNT炸药", True
+                if "地雷" in ctxt:
+                    return "GVG_056t", "地雷", True
+                if "炸弹" in ctxt:
+                    return "BOT_511t", "炸弹", True
+                if "疫病" in ctxt:
+                    return "TTN_450t2", "疫病", True
+                if "爆发" in ctxt:
+                    return "VAC_321t", "爆发", True
+                if "小行星" in ctxt:
+                    return "GDB_430", "小行星", True
+                if "时空撕裂" in ctxt:
+                    return "TIME_025t", "时空撕裂", True
+                if "堕落之血" in ctxt:
+                    return "TRL_541t", "堕落之血", True
+                if "流血" in ctxt or base_cr == "SW_311":
+                    return "SW_311t", "流血", True
+                if "远古诅咒" in ctxt:
+                    return "LOE_110t", "远古诅咒", True
+                if "蛛魔" in ctxt:
+                    return "AT_035t", "蛛魔伏击", True
+                if "魔网蜘蛛" in ctxt or "蜘蛛" in ctxt:
+                    return "LOOT_026t", "魔网蜘蛛", False
+                if "信天翁" in ctxt:
+                    return "DRG_071t", "信天翁", False
+                if "照片" in ctxt:
+                    return "ETC_113t", "菲兹尔的照片", False
+                if "复制孢子" in ctxt:
+                    return "GDB_234t", "复制孢子", False
+                if "最终清算" in ctxt:
+                    return "BE_153t", "最终清算", False
+                cand_t = f"{base_cr}t"
+                tmeta = self._lookup_card(cand_t)
+                if isinstance(tmeta, dict) and str(tmeta.get("type") or "").upper() not in _HIDDEN_CARD_TYPES:
+                    return cand_t, str(tmeta.get("name") or cand_t), _is_deck_hazard_card(cand_t, tmeta)
+            if int(ent.query_tag("CASTS_WHEN_DRAWN") or 0) > 0:
+                return "BOT_511t", f"{cname}埋雷" if cname else "牌库埋雷", True
+
+        if int(ent.query_tag("CASTS_WHEN_DRAWN") or 0) > 0:
+            return "BOT_511t", "牌库埋雷", True
+        return None
 
     def _record_subcard_or_titan_ability(
         self,
@@ -433,16 +544,41 @@ class DeckTrackerEngine:
         if str(ent.cardtype or "") in _HIDDEN_CARD_TYPES or is_coin_entity(cid_s, ent, self._lookup_card):
             return
         is_created = (
-            (self._setup_complete and eid_s not in self._initial_my_eids and bool(self._initial_my_eids))
-            or str(ent.query_tag("CREATOR", "0")) not in ("", "0")
+            (eid_s not in self._initial_my_eids)
+            if self._initial_my_eids
+            else (
+                self._setup_complete
+                or str(ent.query_tag("CREATOR", "0")) not in ("", "0")
+            )
         )
         if not is_created:
             self._original_my_card_ids[eid_s] = cid_s
 
     def _auto_bind_deck(self, log_state: Any) -> None:
-        if self._deck_resolved:
+        if self._manual_deck_pinned:
             return
         gt = str(getattr(log_state, "game_type", "") or "").upper()
+        my_pid = str(getattr(log_state, "my_player_id", "0") or "0")
+
+        # Wait until GameType arrives from `GameState.DebugPrintGame()` before auto-binding from disk
+        # (prevents `BuildNumber=...` 1 line before `GameType=GT_ARENA` from misbinding a Constructed deck!).
+        if not gt and not self._setup_complete:
+            return
+
+        # If early pre-mulligan `my_player_id` or `game_type` changed, invalidate premature auto-bind!
+        if self._deck_resolved and (
+            (gt and self._bound_game_type != gt)
+            or (my_pid != "0" and self._bound_my_pid and self._bound_my_pid != my_pid)
+        ):
+            self._deck_resolved = False
+            self._initial_deck_counts.clear()
+            self._sideboards.clear()
+            self._deck_name = ""
+            self._deck_code = ""
+            self._draft_deck_id = ""
+
+        if self._deck_resolved:
+            return
         is_arena = gt in ("GT_ARENA", "GT_UNDERGROUND_ARENA")
 
         if is_arena:
@@ -451,18 +587,26 @@ class DeckTrackerEngine:
             asnap = self._arena_tracker.snapshot()
             cards = list(asnap.get("drafted_cards") or ())
             did = str(asnap.get("draft_deck_id") or "")
+            arena_cls = str(asnap.get("hero_class") or "").upper()
+            if self._my_hero_class and arena_cls and arena_cls != self._my_hero_class:
+                cards = []
             if not cards and self._log_root:
                 rec = read_arena_deck_from_decks_log(self._log_root, draft_deck_id=did)
                 if rec and rec.get("drafted_cards"):
-                    cards = list(rec["drafted_cards"])
-                    did = str(rec.get("draft_deck_id") or did)
+                    rec_cls = str(rec.get("hero_class") or "").upper()
+                    if not self._my_hero_class or not rec_cls or rec_cls == self._my_hero_class:
+                        cards = list(rec["drafted_cards"])
+                        did = str(rec.get("draft_deck_id") or did)
             if cards:
                 cls_zh = CLASS_ZH_MAP.get(self._my_hero_class, self._my_hero_class or "竞技场")
                 self.set_initial_deck(
                     cards,
                     deck_name=f"竞技场 · {cls_zh}",
                     draft_deck_id=did,
+                    _auto=True,
                 )
+                self._bound_my_pid = my_pid
+                self._bound_game_type = gt
             # Also sync active Arena secret pool
             if self._arena_pool_provider is not None:
                 mode_str = "underground" if gt == "GT_UNDERGROUND_ARENA" else "normal"
@@ -483,7 +627,10 @@ class DeckTrackerEngine:
                             deck_name=str(deck_info.get("name") or ""),
                             deck_code=str(deck_info.get("deck_code") or ""),
                             sideboards=list(deck_info.get("sideboards") or ()),
+                            _auto=True,
                         )
+                        self._bound_my_pid = my_pid
+                        self._bound_game_type = gt
 
     def _sync_heroes(self, log_state: Any) -> None:
         if not getattr(log_state, "available", False):
@@ -492,6 +639,38 @@ class DeckTrackerEngine:
         oppo_pid = str(getattr(log_state, "oppo_player_id", "0") or "0")
         if my_pid == "0":
             return
+
+        if self._synced_my_pid and self._synced_my_pid != my_pid:
+            # Cosmetic pet / early tag caused pre-PlayerID `my_player_id` swap: flush swapped state cleanly!
+            self._my_hero_class = ""
+            self._oppo_hero_class = ""
+            self._going_first = None
+            self._initial_my_eids.clear()
+            self._original_my_card_ids.clear()
+            self._opponent.reset()
+            for eid_r, ent_r in log_state.entity_dict.items():
+                if str(ent_r.query_tag("CONTROLLER") or "") == my_pid and ent_r.query_tag("ZONE") in ("DECK", "HAND", "SETASIDE"):
+                    self._initial_my_eids.add(str(eid_r))
+                    cid_r = str(getattr(ent_r, "card_id", "") or "")
+                    if cid_r:
+                        self._lock_original_my_card_id(str(eid_r), cid_r, ent_r, log_state)
+        self._synced_my_pid = my_pid
+
+        # Check player entities' `HERO_ENTITY` first so class resolution works even after a hero dies or swaps
+        for pid_s, is_me in ((my_pid, True), (oppo_pid, False)):
+            p_eid = log_state.player_id_map_dict.get(pid_s) if hasattr(log_state, "player_id_map_dict") else None
+            p_ent = log_state.entity_dict.get(p_eid) if p_eid else None
+            hero_eid = str(p_ent.query_tag("HERO_ENTITY", "0") or "0") if p_ent is not None else "0"
+            hero_ent = log_state.entity_dict.get(hero_eid) if hero_eid != "0" else None
+            hero_cid = str(getattr(hero_ent, "card_id", "") or "") if hero_ent is not None else ""
+            if hero_cid:
+                cls = self._resolve_hero_class(hero_cid)
+                if cls:
+                    if is_me and not self._my_hero_class:
+                        self._my_hero_class = cls
+                    elif not is_me and not self._oppo_hero_class:
+                        self._oppo_hero_class = cls
+
         if self._going_first is None and log_state.my_entity_id in log_state.entity_dict:
             fp = log_state.my_entity.query_tag("FIRST_PLAYER", "")
             if fp == "1":
@@ -711,8 +890,8 @@ class DeckTrackerEngine:
                 )
             return
 
-        if ltype == LOG_LINE_GAME_INFO:
-            if not self._deck_resolved and getattr(log_state, "my_player_id", "0") != "0":
+        if ltype in (LOG_LINE_GAME_INFO, LOG_LINE_PLAYER_ID):
+            if getattr(log_state, "my_player_id", "0") != "0":
                 self._sync_heroes(log_state)
                 self._auto_bind_deck(log_state)
             return
@@ -921,7 +1100,7 @@ class DeckTrackerEngine:
                     ctrl_e = str(ent.query_tag("CONTROLLER") or "")
                     if ctrl_e:
                         self._entity_controllers[str(eid)] = ctrl_e
-                    if ctrl_e == my_pid and ent.query_tag("ZONE") in ("DECK", "HAND"):
+                    if ctrl_e == my_pid and ent.query_tag("ZONE") in ("DECK", "HAND", "SETASIDE"):
                         self._initial_my_eids.add(str(eid))
                         cid_e = str(getattr(ent, "card_id", "") or "")
                         if cid_e:
@@ -1141,7 +1320,7 @@ class DeckTrackerEngine:
         deck_eids_count = 0
         my_hand_count = 0
         drawn_original: Counter[str] = Counter()
-        extra_in_deck: Counter[str] = Counter()
+        extra_in_deck: Counter[tuple[str, str, bool]] = Counter()
         known_in_deck: Counter[str] = Counter()
 
         my_board_atk = 0
@@ -1180,15 +1359,22 @@ class DeckTrackerEngine:
             if zone == "DECK":
                 deck_eids_count += 1
                 is_created = (
-                    (self._setup_complete and str(eid) not in self._initial_my_eids and bool(self._initial_my_eids))
-                    or str(ent.query_tag("CREATOR", "0")) not in ("", "0")
+                    (str(eid) not in self._initial_my_eids)
+                    if self._initial_my_eids
+                    else (
+                        str(ent.query_tag("CREATOR", "0")) not in ("", "0")
+                        or str(ent.query_tag("CREATOR_DBID", "0")) not in ("", "0")
+                        or str(ent.query_tag("DISPLAYED_CREATOR", "0")) not in ("", "0")
+                        or int(ent.query_tag("CASTS_WHEN_DRAWN") or 0) > 0
+                    )
                 )
-                if cid:
-                    if is_created:
-                        extra_in_deck[cid] += 1
-                    else:
-                        self._lock_original_my_card_id(str(eid), cid, ent, log_state)
-                        known_in_deck[self._original_my_card_ids.get(str(eid), cid)] += 1
+                if is_created:
+                    resolved = self._resolve_shuffled_deck_token(ent, log_state)
+                    if resolved is not None:
+                        extra_in_deck[resolved] += 1
+                elif cid:
+                    self._lock_original_my_card_id(str(eid), cid, ent, log_state)
+                    known_in_deck[self._original_my_card_ids.get(str(eid), cid)] += 1
             elif zone in ("HAND", "PLAY", "GRAVEYARD", "SECRET", "REMOVEDFROMGAME"):
                 orig_cid = self._original_my_card_ids.get(str(eid), "")
                 eff_cid = orig_cid or cid
@@ -1196,8 +1382,9 @@ class DeckTrackerEngine:
                     is_created = (
                         not orig_cid
                         and (
-                            (self._setup_complete and str(eid) not in self._initial_my_eids and bool(self._initial_my_eids))
-                            or str(ent.query_tag("CREATOR", "0")) not in ("", "0")
+                            (str(eid) not in self._initial_my_eids)
+                            if self._initial_my_eids
+                            else (str(ent.query_tag("CREATOR", "0")) not in ("", "0"))
                         )
                     )
                     if not is_created:
@@ -1328,19 +1515,20 @@ class DeckTrackerEngine:
                 })
 
         hazard_count = 0
-        for cid, cnt in extra_in_deck.items():
+        my_hazard_names: Counter[str] = Counter()
+        for (cid, disp_name, is_haz), cnt in extra_in_deck.items():
             remaining_counts[cid] += cnt
             meta = self._lookup_card(cid) or {}
-            is_haz = _is_deck_hazard_card(cid, meta)
             if is_haz:
                 hazard_count += cnt
+                my_hazard_names[disp_name] += cnt
             rows.append({
                 "card_id": cid,
-                "name_zh": str(meta.get("name") or cid),
+                "name_zh": disp_name or str(meta.get("name") or cid),
                 "cost": int(meta.get("cost") or 0),
                 "rarity": str(meta.get("rarity") or "COMMON").upper(),
                 "card_class": str(meta.get("cardClass") or "NEUTRAL").upper(),
-                "card_type": str(meta.get("type") or "MINION").upper(),
+                "card_type": str(meta.get("type") or "SPELL").upper(),
                 "count": cnt,
                 "initial_count": cnt,
                 "drawn_out": False,
@@ -1348,7 +1536,11 @@ class DeckTrackerEngine:
                 **_row_synergy_fields(meta, is_haz),
             })
 
-        rows.sort(key=lambda r: (1 if r["drawn_out"] else 0, r["cost"], 1 if r["created_in_deck"] else 0, r["name_zh"]))
+        hazard_summary = " · ".join(
+            f"{nm}×{c}" for nm, c in sorted(my_hazard_names.items(), key=lambda x: (-x[1], x[0]))[:3]
+        )
+
+        rows.sort(key=lambda r: (1 if r["drawn_out"] else 0, 0 if r.get("is_hazard") else 1, r["cost"], 1 if r["created_in_deck"] else 0, r["name_zh"]))
 
         # Effective deck size prefers live DECK entity count when available
         eff_deck_size = deck_eids_count if deck_eids_count > 0 else sum(remaining_counts.values())
@@ -1435,6 +1627,7 @@ class DeckTrackerEngine:
             "hand_count": my_hand_count,
             "overdraw_risk": my_hand_count >= 9,
             "hazard_count": hazard_count,
+            "hazard_summary": hazard_summary,
             "hazard_draw_1_pct": _hypergeom_at_least_one(eff_deck_size, hazard_count, 1) if hazard_count > 0 else 0.0,
             "draw_1_pct": _hypergeom_at_least_one(eff_deck_size, 1, 1),
             "draw_2_pct": _hypergeom_at_least_one(eff_deck_size, 2, 1),
@@ -1645,7 +1838,8 @@ class DeckTrackerEngine:
         oppo_pid_s = str(getattr(log_state, "oppo_player_id", "0") or "0")
         oppo_deck_size = 0
         oppo_hazard_counts: Counter[str] = Counter()
-        for ent in log_state.entity_dict.values():
+        oppo_shuffled_in_deck: Counter[tuple[str, str, bool]] = Counter()
+        for eid_o, ent in log_state.entity_dict.items():
             if str(ent.query_tag("CONTROLLER") or "") != oppo_pid_s:
                 continue
             if str(ent.query_tag("ZONE") or "") != "DECK":
@@ -1654,24 +1848,41 @@ class DeckTrackerEngine:
                 continue
             oppo_deck_size += 1
             ecid = str(getattr(ent, "card_id", "") or "").strip()
-            if ecid:
-                emeta = self._lookup_card(ecid) or {}
-                if _is_deck_hazard_card(ecid, emeta):
-                    oppo_hazard_counts[str(emeta.get("name") or ecid)] += 1
-            else:
-                for cr_tag in ("DISPLAYED_CREATOR", "CREATOR"):
-                    cr_eid = str(ent.query_tag(cr_tag, "0") or "0")
-                    if cr_eid and cr_eid != "0":
-                        cr_ent = log_state.entity_dict.get(cr_eid)
-                        cr_cid = str(getattr(cr_ent, "card_id", "") or "") if cr_ent is not None else ""
-                        if cr_cid:
-                            cr_txt = str((self._lookup_card(cr_cid) or {}).get("text") or "")
-                            if "洗入" in cr_txt and "牌库" in cr_txt:
-                                for hkw in ("爆发", "小行星", "炸弹", "疫病", "堕落之血"):
-                                    if hkw in cr_txt:
-                                        oppo_hazard_counts[hkw] += 1
-                                        break
-                            break
+            is_oppo_created = (
+                (self._setup_complete and str(eid_o) not in self._opponent._initial_deck_eids and bool(self._opponent._initial_deck_eids))
+                or str(ent.query_tag("CREATOR", "0")) not in ("", "0")
+                or str(ent.query_tag("CREATOR_DBID", "0")) not in ("", "0")
+                or str(ent.query_tag("DISPLAYED_CREATOR", "0")) not in ("", "0")
+                or int(ent.query_tag("CASTS_WHEN_DRAWN") or 0) > 0
+                or (bool(ecid) and _is_deck_hazard_card(ecid, self._lookup_card(ecid) or {}))
+            )
+            if is_oppo_created:
+                resolved_o = self._resolve_shuffled_deck_token(ent, log_state)
+                if resolved_o is not None:
+                    oppo_shuffled_in_deck[resolved_o] += 1
+                    if resolved_o[2]:
+                        oppo_hazard_counts[resolved_o[1]] += 1
+
+        oppo_deck_injected_rows: list[dict[str, Any]] = []
+        for (ocid, oname, o_is_haz), ocnt in sorted(
+            oppo_shuffled_in_deck.items(),
+            key=lambda item: (0 if item[0][2] else 1, int((self._lookup_card(item[0][0]) or {}).get("cost") or 0), item[0][1]),
+        ):
+            ometa = self._lookup_card(ocid) or {}
+            oppo_deck_injected_rows.append({
+                "card_id": ocid,
+                "name_zh": oname or str(ometa.get("name") or ocid),
+                "cost": int(ometa.get("cost") or 0),
+                "count": ocnt,
+                "rarity": str(ometa.get("rarity") or "COMMON").upper(),
+                "card_class": str(ometa.get("cardClass") or "NEUTRAL").upper(),
+                "created": False,
+                "created_in_deck": True,
+                "in_deck": True,
+                "is_hazard": o_is_haz,
+            })
+        if oppo_deck_injected_rows:
+            oppo_cards = oppo_deck_injected_rows + oppo_cards
 
         oppo_haz_total = sum(oppo_hazard_counts.values())
         oppo_haz_items = [
@@ -1694,6 +1905,26 @@ class DeckTrackerEngine:
                 seen_card_counts=self._opponent.original_seen_card_counts(),
                 format_type=ft,
             )
+            if isinstance(archetype_pred, dict) and archetype_pred.get("predicted_deck") and oppo_deck_injected_rows:
+                injected_pred = [
+                    {
+                        "card_id": r["card_id"],
+                        "name_zh": r["name_zh"],
+                        "cost": r["cost"],
+                        "rarity": r["rarity"],
+                        "card_class": r["card_class"],
+                        "expected_count": r["count"],
+                        "seen_count": r["count"],
+                        "remaining_count": r["count"],
+                        "created_in_deck": True,
+                        "is_hazard": bool(r.get("is_hazard")),
+                    }
+                    for r in oppo_deck_injected_rows
+                ]
+                archetype_pred = {
+                    **archetype_pred,
+                    "predicted_deck": injected_pred + list(archetype_pred["predicted_deck"]),
+                }
 
         # Attach related cards / sideboard status / Titan ability status / Old God skills to card rows
         my_be_skills = self._counters.my_cthun_be_skills

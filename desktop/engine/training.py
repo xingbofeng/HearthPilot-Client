@@ -25,6 +25,25 @@ def training_is_busy_safe() -> bool:
         return False
 
 
+def training_brief_safe() -> Optional[dict[str, Any]]:
+    try:
+        svc = get_training_svc()
+        st = svc.training_status(include_logs=False)
+        status_str = str(st.get("status") or "idle")
+        if status_str not in ("running", "paused") and not svc.is_busy():
+            return None
+        return {
+            "status": status_str,
+            "model_name": str(st.get("model_name") or ""),
+            "round": int(st.get("round") or 0),
+            "total_rounds": int(st.get("total_rounds") or 0),
+            "percent": round(float(st.get("percent") or 0.0), 1),
+            "stage_label": str(st.get("stage_label") or ""),
+        }
+    except Exception:
+        return None
+
+
 def active_inference_model_brief() -> Optional[dict[str, Any]]:
     try:
         m = get_training_svc().active_inference_model()

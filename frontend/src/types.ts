@@ -260,6 +260,14 @@ export interface StatusSnapshot {
   live_services?: LiveServiceItem[];
   permissions?: MacPermissionsState;
   training_running?: boolean;
+  training_brief?: {
+    status: string;
+    model_name?: string;
+    round?: number;
+    total_rounds?: number;
+    percent?: number;
+    stage_label?: string;
+  } | null;
   active_inference_model?: ActiveInferenceModelBrief | null;
   enter_battle?: {
     running?: boolean;
@@ -276,10 +284,14 @@ export interface StatusSnapshot {
   arena?: ArenaBriefStatus;
   tracker?: {
     enabled: boolean;
+    unlocked?: boolean;
     running: boolean;
     in_game: boolean;
     is_arena: boolean;
     mode_label: string;
+    turn?: number;
+    my_class_zh?: string;
+    opp_class_zh?: string;
   };
 }
 
@@ -1486,6 +1498,7 @@ export interface TrackerCardRow {
   card_type?: string;
   drawn_out?: boolean;
   created_in_deck?: boolean;
+  in_deck?: boolean;
   created?: boolean;
   races?: string[];
   spell_school?: string;
@@ -1733,6 +1746,7 @@ export interface TrackerSnapshot {
       hand_count?: number;
       overdraw_risk?: boolean;
       hazard_count?: number;
+      hazard_summary?: string;
       hazard_draw_1_pct?: number;
       draw_1_pct: number;
       draw_2_pct: number;
@@ -1788,6 +1802,8 @@ export interface TrackerSnapshot {
         expected_count: number;
         seen_count: number;
         remaining_count: number;
+        created_in_deck?: boolean;
+        is_hazard?: boolean;
         related_cards?: TrackerRelatedCard[];
       }>;
     } | null;
