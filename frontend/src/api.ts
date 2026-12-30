@@ -1373,6 +1373,25 @@ export const api = {
       10000
     ),
 
+  fetchCustomLlmModels: (payload: { api_base: string; api_key?: string }) =>
+    requestJson<import('./types').CustomLlmModelsResponse>(
+      '/api/agent/llm_models',
+      { method: 'POST', body: JSON.stringify(payload) },
+      14000
+    ),
+
+  testCustomLlmConfig: (payload: {
+    api_base: string;
+    api_key?: string;
+    model?: string;
+    disable_thinking?: boolean;
+  }) =>
+    requestJson<import('./types').CustomLlmTestResponse>(
+      '/api/agent/llm_test',
+      { method: 'POST', body: JSON.stringify(payload) },
+      20000
+    ),
+
   dryRunPlugin: (payload: {
     strategy: string;
     match_id?: string;

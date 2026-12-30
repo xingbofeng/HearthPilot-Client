@@ -2113,6 +2113,33 @@ export interface CustomLlmConfigResponse {
   error?: string;
 }
 
+export interface CustomLlmModelOption {
+  id: string;
+  name?: string;
+  context_length?: number | null;
+}
+
+export interface CustomLlmModelsResponse {
+  ok: boolean;
+  status_code?: number;
+  latency_ms?: number;
+  total?: number;
+  models?: CustomLlmModelOption[];
+  error?: string;
+}
+
+export interface CustomLlmTestResponse {
+  ok: boolean;
+  status_code?: number;
+  latency_ms?: number;
+  model_used?: string;
+  reply?: string;
+  total?: number;
+  models?: CustomLlmModelOption[];
+  message?: string;
+  error?: string;
+}
+
 export interface AgentStatusResponse {
   ok: boolean;
   protocol_version: string;

@@ -3,6 +3,7 @@ import dayjs from 'dayjs';
 import {
   Alert,
   App as AntdApp,
+  AutoComplete,
   Button,
   Checkbox,
   Divider,
@@ -22,6 +23,7 @@ import {
 import {
   ArrowsClockwise,
   Brain,
+  CaretDown,
   Check,
   CheckCircle,
   Circle,
@@ -35,9 +37,11 @@ import {
   FolderOpen,
   GameController,
   GitBranch,
+  Lightning,
   MagnifyingGlass,
   Play,
   PlugsConnected,
+  Question,
   Robot,
   ShieldWarning,
   Sparkle,
@@ -310,6 +314,15 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   const [llmApiKey, setLlmApiKey] = useState<string>('');
   const [llmDisableThinking, setLlmDisableThinking] = useState<boolean>(true);
   const [llmSaving, setLlmSaving] = useState<boolean>(false);
+  const [llmModels, setLlmModels] = useState<Array<{ id: string; name?: string; context_length?: number | null }>>([]);
+  const [llmModelsLoading, setLlmModelsLoading] = useState<boolean>(false);
+  const [llmTesting, setLlmTesting] = useState<boolean>(false);
+  const [llmProbeNotice, setLlmProbeNotice] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const llmModelsReqIdRef = useRef<number>(0);
+  const llmAutoFetchedKeyRef = useRef<string>('');
   const llmHydratedRef = useRef<boolean>(false);
   const [extModalOpen, setExtModalOpen] = useState<boolean>(false);
   const [regionModalOpen, setRegionModalOpen] = useState(false);
@@ -759,6 +772,158 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       setMcpInstallBusyId(null);
     }
   };
+
+  const handleFetchCustomLlmModels = useCallback(
+    async (opts?: { silent?: boolean; baseOverride?: string; keyOverride?: string }) => {
+      const cleanBase = (opts?.baseOverride ?? llmApiBase).replace(/\u00a0/g, ' ').trim();
+      const cleanKey = (opts?.keyOverride ?? llmApiKey).replace(/\u00a0/g, ' ').trim();
+      if (!/^https?:\/\/[^/\s]+/i.test(cleanBase)) {
+        if (!opts?.silent) {
+          message.warning('请先填写有效的请求地址（以 http:// 或 https:// 开头）');
+        }
+        return;
+      }
+      const reqId = ++llmModelsReqIdRef.current;
+      setLlmModelsLoading(true);
+      if (!opts?.silent) {
+        setLlmProbeNotice(null);
+      }
+      try {
+        const res = await api.fetchCustomLlmModels({
+          api_base: cleanBase,
+          api_key: cleanKey || undefined,
+        });
+        if (reqId !== llmModelsReqIdRef.current) return;
+        if (res.ok && Array.isArray(res.models)) {
+          setLlmModels(res.models);
+          if (!opts?.silent) {
+            setLlmProbeNotice({
+              kind: 'ok',
+              text:
+                res.models.length > 0
+                  ? `已获取 ${res.models.length} 个可用模型（${res.latency_ms ?? 0} ms），可直接在下方搜索选择`
+                  : `接口已连通（${res.latency_ms ?? 0} ms），但未返回模型列表，可手动输入模型 ID`,
+            });
+          }
+        } else if (!opts?.silent) {
+          setLlmProbeNotice({
+            kind: 'err',
+            text: res.error || '拉取模型列表失败',
+          });
+        }
+      } catch (err) {
+        if (reqId !== llmModelsReqIdRef.current) return;
+        if (!opts?.silent) {
+          setLlmProbeNotice({
+            kind: 'err',
+            text: err instanceof Error ? err.message : '拉取模型列表异常',
+          });
+        }
+      } finally {
+        if (reqId === llmModelsReqIdRef.current) {
+          setLlmModelsLoading(false);
+        }
+      }
+    },
+    [llmApiBase, llmApiKey, message],
+  );
+
+  // Auto-fetch model list whenever valid Base URL + API Key (or saved key / localhost) are ready in LLM sub-mode
+  useEffect(() => {
+    if (decisionMode !== 'sdk' || agentSubMode !== 'llm') return;
+    const cleanBase = llmApiBase.replace(/\u00a0/g, ' ').trim();
+    if (!/^https?:\/\/[^/\s]+/i.test(cleanBase)) return;
+    const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(cleanBase);
+    const hasKey = Boolean(llmApiKey.trim() || agentStatus?.custom_llm?.has_api_key);
+    if (!isLocal && !hasKey) return;
+    const fetchKey = `${cleanBase}::${llmApiKey.trim() ? 'custom' : 'saved'}`;
+    if (llmAutoFetchedKeyRef.current === fetchKey) return;
+    const timer = window.setTimeout(() => {
+      llmAutoFetchedKeyRef.current = fetchKey;
+      void handleFetchCustomLlmModels({ silent: true, baseOverride: cleanBase });
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [
+    decisionMode,
+    agentSubMode,
+    llmApiBase,
+    llmApiKey,
+    agentStatus?.custom_llm?.has_api_key,
+    handleFetchCustomLlmModels,
+  ]);
+
+  const handleTestCustomLlm = async () => {
+    const cleanBase = llmApiBase.replace(/\u00a0/g, ' ').trim();
+    if (!/^https?:\/\/[^/\s]+/i.test(cleanBase)) {
+      message.warning('请先填写有效的请求地址（例如 https://.../v1）');
+      return;
+    }
+    setLlmTesting(true);
+    setLlmProbeNotice(null);
+    try {
+      const res = await api.testCustomLlmConfig({
+        api_base: cleanBase,
+        api_key: llmApiKey.trim() || undefined,
+        model: llmModel.trim() || undefined,
+        disable_thinking: llmDisableThinking,
+      });
+      if (res.ok) {
+        if (Array.isArray(res.models) && res.models.length > 0) {
+          setLlmModels(res.models);
+        }
+        setLlmProbeNotice({
+          kind: 'ok',
+          text: res.message || `连通成功 · ${res.latency_ms ?? 0} ms`,
+        });
+      } else {
+        setLlmProbeNotice({
+          kind: 'err',
+          text: res.error || '连通性测试失败',
+        });
+      }
+    } catch (err) {
+      setLlmProbeNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : '连通性测试异常',
+      });
+    } finally {
+      setLlmTesting(false);
+    }
+  };
+
+  const llmModelSelectOptions = useMemo(() => {
+    const q = llmModel.trim().toLowerCase();
+    return llmModels
+      .filter((m) => {
+        if (!q) return true;
+        return (
+          m.id.toLowerCase().includes(q) ||
+          (m.name ? m.name.toLowerCase().includes(q) : false)
+        );
+      })
+      .slice(0, 120)
+      .map((m) => {
+        const ctxTxt =
+          typeof m.context_length === 'number' && m.context_length > 0
+            ? m.context_length >= 1000
+              ? `${Math.round(m.context_length / 1000)}K`
+              : String(m.context_length)
+            : '';
+        return {
+          value: m.id,
+          label: (
+            <div className="hs-llm-model-opt">
+              <span className="hs-llm-model-opt-id">{m.id}</span>
+              {(m.name || ctxTxt) && (
+                <span className="hs-llm-model-opt-meta">
+                  {[m.name, ctxTxt].filter(Boolean).join(' · ')}
+                </span>
+              )}
+            </div>
+          ),
+        };
+      });
+  }, [llmModels, llmModel]);
 
   const handleSaveCustomLlm = async () => {
     if (!llmApiBase.trim()) {
@@ -2521,95 +2686,357 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                           })()}
                         </div>
                       ) : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                          {nonMcpSdkOptions.length > 1 && (
-                            <Select
-                              size="small"
-                              style={{ width: '100%' }}
-                              disabled={isRunning || advising}
-                              value={selectedSdkKey || undefined}
-                              placeholder="选择已配置的 API 或外部策略插件"
-                              options={nonMcpSdkOptions.map((o) => ({ value: o.key, label: o.label }))}
-                              onChange={(k) => void handleSelectDeck(k)}
-                            />
-                          )}
+                        <div className="hs-llm-panel">
+                          {(() => {
+                            const otherExternalOptions = nonMcpSdkOptions.filter(
+                              (o) => o.key !== CUSTOM_LLM_KEY
+                            );
+                            const customLlmConfigured = Boolean(agentStatus?.custom_llm?.configured);
+                            const customLlmOptionLabel = customLlmConfigured
+                              ? `大模型 API · ${
+                                  agentStatus?.custom_llm?.name ||
+                                  agentStatus?.custom_llm?.model ||
+                                  '自定义 OpenAI 兼容接口'
+                                }`
+                              : '自定义 OpenAI 兼容大模型 API（表单配置）';
+                            const combinedSdkSelectOptions = [
+                              { value: CUSTOM_LLM_KEY, label: customLlmOptionLabel },
+                              ...otherExternalOptions.map((o) => ({
+                                value: o.key,
+                                label: o.label,
+                              })),
+                            ];
+                            const isCustomFormSelected =
+                              selectedSdkKey === '' ||
+                              selectedSdkKey === CUSTOM_LLM_KEY ||
+                              !otherExternalOptions.some((o) => o.key === selectedSdkKey);
+                            const activeExternalOpt = otherExternalOptions.find(
+                              (o) => o.key === selectedSdkKey
+                            );
 
-                          {(selectedSdkKey === '' ||
-                            selectedSdkKey === CUSTOM_LLM_KEY ||
-                            nonMcpSdkOptions.length === 0 ||
-                            !nonMcpSdkOptions.some((o) => o.key === selectedSdkKey)) && (
-                            <>
-                              <div className="hs-llm-form-grid">
+                            return (
+                              <>
+                                {otherExternalOptions.length > 0 && (
+                                  <div className="hs-llm-field">
+                                    <div className="hs-llm-field-head">
+                                      <label className="hs-llm-field-label" htmlFor="hs-llm-source">
+                                        策略来源
+                                      </label>
+                                      <span className="hs-llm-field-hint">
+                                        {isCustomFormSelected ? '在线接口表单' : '已挂载外部插件'}
+                                      </span>
+                                    </div>
+                                    <Select
+                                      id="hs-llm-source"
+                                      size="middle"
+                                      style={{ width: '100%' }}
+                                      disabled={isRunning || advising}
+                                      value={isCustomFormSelected ? CUSTOM_LLM_KEY : selectedSdkKey}
+                                      options={combinedSdkSelectOptions}
+                                      onChange={(k) => {
+                                        if (k === CUSTOM_LLM_KEY) {
+                                          setSelectedSdkKey(CUSTOM_LLM_KEY);
+                                          if (customLlmConfigured) {
+                                            void handleSelectDeck(CUSTOM_LLM_KEY);
+                                          }
+                                        } else {
+                                          void handleSelectDeck(k);
+                                        }
+                                      }}
+                                    />
+                                  </div>
+                                )}
+
+                                {!isCustomFormSelected && activeExternalOpt && (
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      gap: 10,
+                                      padding: '8px 10px',
+                                      borderRadius: 8,
+                                      background: 'var(--hs-card-bg)',
+                                      border: '1px solid var(--hs-shell-ring)',
+                                    }}
+                                  >
+                                    <div style={{ minWidth: 0 }}>
+                                      <div
+                                        style={{
+                                          fontSize: 12.5,
+                                          fontWeight: 600,
+                                          color: 'var(--hs-text-primary)',
+                                          overflow: 'hidden',
+                                          textOverflow: 'ellipsis',
+                                          whiteSpace: 'nowrap',
+                                        }}
+                                        title={activeExternalOpt.label}
+                                      >
+                                        {activeExternalOpt.label}
+                                      </div>
+                                      <div style={{ fontSize: 11.5, color: 'var(--hs-text-muted)', marginTop: 2 }}>
+                                        当前生效插件：{activeExternalOpt.key}
+                                      </div>
+                                    </div>
+                                    <Button
+                                      size="small"
+                                      disabled={isRunning || advising}
+                                      onClick={() => setSelectedSdkKey(CUSTOM_LLM_KEY)}
+                                    >
+                                      配置自定义 API
+                                    </Button>
+                                  </div>
+                                )}
+
+                                {isCustomFormSelected && (
+                            <form
+                              className="hs-llm-form"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleSaveCustomLlm();
+                              }}
+                            >
+                              {/* Row 1: Configuration Display Name */}
+                              <div className="hs-llm-field">
+                                <div className="hs-llm-field-head">
+                                  <label className="hs-llm-field-label" htmlFor="hs-llm-name">
+                                    配置名称
+                                  </label>
+                                  <span className="hs-llm-field-hint">
+                                    用于策略列表与复盘标识
+                                  </span>
+                                </div>
                                 <Input
-                                  size="small"
-                                  addonBefore="Base URL"
+                                  id="hs-llm-name"
+                                  name="llm_name"
+                                  className="hs-llm-input"
                                   disabled={isRunning || advising}
-                                  placeholder="https://.../v1"
-                                  value={llmApiBase}
-                                  onChange={(e) => setLlmApiBase(e.target.value)}
-                                />
-                                <Input
-                                  size="small"
-                                  addonBefore="Model"
-                                  disabled={isRunning || advising}
-                                  placeholder="输入模型 ID"
-                                  value={llmModel}
-                                  onChange={(e) => setLlmModel(e.target.value)}
-                                />
-                              </div>
-                              <div className="hs-llm-form-grid">
-                                <Input.Password
-                                  size="small"
-                                  addonBefore="API Key"
-                                  disabled={isRunning || advising}
-                                  placeholder={
-                                    agentStatus?.custom_llm?.has_api_key
-                                      ? `已保存 (${agentStatus.custom_llm.api_key_masked})，留空不变`
-                                      : '输入 API Key（本地服务可留空）'
-                                  }
-                                  value={llmApiKey}
-                                  onChange={(e) => setLlmApiKey(e.target.value)}
-                                />
-                                <Input
-                                  size="small"
-                                  addonBefore="名称"
-                                  disabled={isRunning || advising}
-                                  placeholder="自定义大模型 API"
+                                  placeholder="例如：腾讯 TokenHub / DeepSeek 极速"
                                   value={llmName}
                                   onChange={(e) => setLlmName(e.target.value)}
                                 />
                               </div>
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  flexWrap: 'wrap',
-                                  gap: 8,
-                                }}
-                              >
+
+                              {/* Row 2: API Key */}
+                              <div className="hs-llm-field">
+                                <div className="hs-llm-field-head">
+                                  <label className="hs-llm-field-label" htmlFor="hs-llm-apikey">
+                                    API Key
+                                    {!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+                                      llmApiBase.trim()
+                                    ) && <span className="hs-llm-req" aria-hidden="true">*</span>}
+                                  </label>
+                                  <div className="hs-llm-field-actions">
+                                    {agentStatus?.custom_llm?.has_api_key && !llmApiKey && (
+                                      <span className="hs-llm-saved-badge">
+                                        已保存 ({agentStatus.custom_llm.api_key_masked})
+                                      </span>
+                                    )}
+                                    {llmApiKey && (
+                                      <button
+                                        type="button"
+                                        className="hs-llm-inline-action"
+                                        onClick={async () => {
+                                          try {
+                                            await navigator.clipboard.writeText(llmApiKey);
+                                            message.success('已复制当前输入的 API Key');
+                                          } catch {
+                                            message.error('复制失败，请检查剪贴板权限');
+                                          }
+                                        }}
+                                      >
+                                        <Copy size={13} />
+                                        <span>复制</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                                <Input.Password
+                                  id="hs-llm-apikey"
+                                  name="llm_api_key"
+                                  className="hs-llm-input"
+                                  disabled={isRunning || advising}
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  placeholder={
+                                    agentStatus?.custom_llm?.has_api_key
+                                      ? '已保存密钥，留空沿用原密钥，或粘贴新密钥替换'
+                                      : '请输入 sk-...（本地 Ollama / vLLM 可留空）'
+                                  }
+                                  value={llmApiKey}
+                                  onChange={(e) => {
+                                    setLlmApiKey(e.target.value);
+                                    if (llmProbeNotice) setLlmProbeNotice(null);
+                                  }}
+                                />
+                              </div>
+
+                              {/* Row 3: Base URL + Live Connectivity & Speed Probe */}
+                              <div className="hs-llm-field">
+                                <div className="hs-llm-field-head">
+                                  <label className="hs-llm-field-label" htmlFor="hs-llm-base">
+                                    请求地址
+                                    <span className="hs-llm-req" aria-hidden="true">*</span>
+                                    <Tooltip title="OpenAI 兼容接口根地址（通常以 /v1 结尾），将按标准路径拼接 /models 与 /chat/completions">
+                                      <span className="hs-llm-help-icon" tabIndex={0}>
+                                        <Question size={13} />
+                                      </span>
+                                    </Tooltip>
+                                  </label>
+                                  <button
+                                    type="button"
+                                    className="hs-llm-inline-action"
+                                    disabled={isRunning || advising || llmTesting}
+                                    onClick={() => void handleTestCustomLlm()}
+                                  >
+                                    <Lightning size={13} weight="bold" />
+                                    <span>{llmTesting ? '测速中…' : '连通与测速'}</span>
+                                  </button>
+                                </div>
+                                <Input
+                                  id="hs-llm-base"
+                                  name="llm_api_base"
+                                  type="url"
+                                  className="hs-llm-input"
+                                  disabled={isRunning || advising}
+                                  autoCorrect="off"
+                                  autoCapitalize="none"
+                                  spellCheck={false}
+                                  placeholder="https://api.openai.com/v1"
+                                  value={llmApiBase}
+                                  onChange={(e) => {
+                                    setLlmApiBase(e.target.value);
+                                    if (llmProbeNotice) setLlmProbeNotice(null);
+                                  }}
+                                />
+                              </div>
+
+                              {/* Row 4: Model Combobox with Auto-Fetched Dropdown */}
+                              <div className="hs-llm-field">
+                                <div className="hs-llm-field-head">
+                                  <label className="hs-llm-field-label" htmlFor="hs-llm-model">
+                                    模型选择
+                                    <span className="hs-llm-req" aria-hidden="true">*</span>
+                                    {llmModels.length > 0 && (
+                                      <span className="hs-llm-count-badge">
+                                        {llmModels.length} 个可用
+                                      </span>
+                                    )}
+                                  </label>
+                                  <button
+                                    type="button"
+                                    className="hs-llm-inline-action"
+                                    disabled={isRunning || advising || llmModelsLoading}
+                                    onClick={() => void handleFetchCustomLlmModels({ silent: false })}
+                                  >
+                                    <ArrowsClockwise
+                                      size={13}
+                                      className={llmModelsLoading ? 'hs-spin-icon' : ''}
+                                    />
+                                    <span>{llmModelsLoading ? '拉取中…' : '获取模型列表'}</span>
+                                  </button>
+                                </div>
+                                <AutoComplete
+                                  id="hs-llm-model"
+                                  className="hs-llm-model-select"
+                                  style={{ width: '100%' }}
+                                  disabled={isRunning || advising}
+                                  value={llmModel}
+                                  options={llmModelSelectOptions}
+                                  onChange={(val) => {
+                                    setLlmModel(val);
+                                    if (llmProbeNotice) setLlmProbeNotice(null);
+                                  }}
+                                  onFocus={() => {
+                                    if (
+                                      llmModels.length === 0 &&
+                                      !llmModelsLoading &&
+                                      /^https?:\/\/[^/\s]+/i.test(llmApiBase.trim())
+                                    ) {
+                                      void handleFetchCustomLlmModels({ silent: true });
+                                    }
+                                  }}
+                                  popupMatchSelectWidth
+                                  listHeight={240}
+                                  notFoundContent={
+                                    llmModelsLoading
+                                      ? '正在拉取模型列表…'
+                                      : llmModels.length > 0
+                                        ? '无匹配项，可直接按回车使用自定义模型 ID'
+                                        : '填写请求地址与密钥后将即时拉取，也可直接输入模型 ID'
+                                  }
+                                >
+                                  <Input
+                                    className="hs-llm-input"
+                                    autoCorrect="off"
+                                    autoCapitalize="none"
+                                    spellCheck={false}
+                                    allowClear
+                                    suffix={
+                                      <CaretDown
+                                        size={13}
+                                        style={{ color: 'var(--hs-text-muted)', pointerEvents: 'none' }}
+                                      />
+                                    }
+                                    placeholder={
+                                      llmModels.length > 0
+                                        ? '下拉选择或输入关键字搜索模型（支持自定义 ID）'
+                                        : '下拉选择模型或直接输入模型 / 服务 ID'
+                                    }
+                                  />
+                                </AutoComplete>
+                              </div>
+
+                              {/* Inline Live Connectivity / Fetch Feedback */}
+                              {llmProbeNotice && (
+                                <div
+                                  role="status"
+                                  aria-live="polite"
+                                  className={`hs-llm-probe-banner ${
+                                    llmProbeNotice.kind === 'ok' ? 'is-ok' : 'is-err'
+                                  }`}
+                                >
+                                  {llmProbeNotice.kind === 'ok' ? (
+                                    <CheckCircle size={14} weight="fill" style={{ flexShrink: 0 }} />
+                                  ) : (
+                                    <Warning size={14} weight="fill" style={{ flexShrink: 0 }} />
+                                  )}
+                                  <span>{llmProbeNotice.text}</span>
+                                </div>
+                              )}
+
+                              {/* Footer: Low-Latency Toggle & Submit */}
+                              <div className="hs-llm-footer">
                                 <Checkbox
                                   disabled={isRunning || advising}
                                   checked={llmDisableThinking}
                                   onChange={(e) => setLlmDisableThinking(e.target.checked)}
-                                  style={{ fontSize: 11.5 }}
+                                  style={{ fontSize: 12 }}
                                 >
-                                  关闭思考链（极速直出）
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                    <span>关闭思考链（极速直出）</span>
+                                    <Tooltip title="请求时附带 thinking: disabled 以压低单步思考耗时；若模型不支持将兼容重发">
+                                      <Question size={13} style={{ color: 'var(--hs-text-muted)' }} />
+                                    </Tooltip>
+                                  </span>
                                 </Checkbox>
                                 <Button
-                                  size="small"
+                                  htmlType="submit"
                                   type="primary"
                                   disabled={isRunning || advising}
                                   loading={llmSaving}
-                                  onClick={() => void handleSaveCustomLlm()}
+                                  style={{ borderRadius: 7, fontWeight: 600 }}
                                 >
                                   {agentStatus?.custom_llm?.configured && selectedSdkKey === CUSTOM_LLM_KEY
                                     ? '更新配置'
                                     : '保存并启用'}
                                 </Button>
                               </div>
-                            </>
-                          )}
+                            </form>
+                                )}
+                              </>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>

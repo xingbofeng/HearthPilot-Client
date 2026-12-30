@@ -371,6 +371,10 @@ def dispatch_request(
                 return agent.api_agent_install_mcp(payload)
             if path == "/api/agent/llm_config":
                 return agent.api_agent_save_llm_config(payload)
+            if path == "/api/agent/llm_models":
+                return agent.api_agent_fetch_llm_models(payload)
+            if path == "/api/agent/llm_test":
+                return agent.api_agent_test_llm_config(payload)
             if path == "/api/agent/wait_turn":
                 return agent.api_agent_wait_turn(payload)
             if path == "/api/agent/submit_action":

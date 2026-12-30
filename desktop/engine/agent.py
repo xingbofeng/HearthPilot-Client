@@ -16,7 +16,9 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
 import urllib.parse
+import urllib.request
 from typing import Any, Optional
 
 from hpc_protocol import DecisionSubmission, ProtocolActionError
@@ -767,11 +769,244 @@ def _custom_llm_dir() -> Path:
 
 
 def _normalize_api_base(raw_url: str) -> str:
-    url = str(raw_url or "").strip().rstrip("/")
-    for suffix in ("/chat/completions", "/completions"):
+    url = str(raw_url or "").replace("\u00a0", " ").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/completions", "/models"):
         if url.lower().endswith(suffix):
             url = url[: -len(suffix)].rstrip("/")
     return url
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else (80 if scheme == "http" else 0))
+    return (scheme, host, port)
+
+
+def _read_saved_llm_secret() -> dict[str, Any]:
+    cfg_file = _custom_llm_dir() / ".secret_config.json"
+    if not cfg_file.is_file():
+        return {}
+    try:
+        loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _resolve_llm_api_key(api_base: str, incoming_key: str, *, clear_key: bool = False) -> str:
+    if clear_key:
+        return ""
+    clean = str(incoming_key or "").replace("\u00a0", " ").strip()
+    if clean:
+        return clean
+    prev = _read_saved_llm_secret()
+    prev_key = str(prev.get("api_key") or "").strip()
+    if not prev_key:
+        return ""
+    prev_base = _normalize_api_base(str(prev.get("api_base") or ""))
+    if prev_base and _url_origin(prev_base) == _url_origin(api_base):
+        return prev_key
+    return ""
+
+
+def _format_llm_http_error(status_code: int, raw_body: str) -> str:
+    msg = ""
+    code = ""
+    try:
+        parsed = json.loads(raw_body)
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+            code = str(err_obj.get("code") or "").strip()
+            msg = str(err_obj.get("message_zh") or err_obj.get("message") or "").strip()
+    except Exception:
+        msg = ""
+    if not msg:
+        msg = raw_body.strip()[:220] or "请求被服务端拒绝"
+    code_part = f" ({code})" if code and code not in msg else ""
+    return f"HTTP {status_code}{code_part}：{msg}"
+
+
+def api_agent_fetch_llm_models(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
+    """Fetch available models from an OpenAI-compatible `GET {api_base}/models` endpoint."""
+    payload = body or {}
+    api_base = _normalize_api_base(str(payload.get("api_base") or ""))
+    if not api_base:
+        return {"ok": False, "error": "请先填写请求地址（Base URL）"}, 400
+    parsed = urllib.parse.urlsplit(api_base)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return {"ok": False, "error": "请求地址格式无效，需以 http:// 或 https:// 开头"}, 400
+
+    api_key = _resolve_llm_api_key(api_base, str(payload.get("api_key") or ""))
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    target_url = f"{api_base}/models"
+    req = urllib.request.Request(target_url, headers=headers, method="GET")
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+            latency_ms = round((time.perf_counter() - t0) * 1000.0)
+    except urllib.error.HTTPError as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0)
+        err_raw = exc.read(65536).decode("utf-8", errors="replace")
+        return {
+            "ok": False,
+            "status_code": int(exc.code),
+            "latency_ms": latency_ms,
+            "error": _format_llm_http_error(int(exc.code), err_raw),
+        }, 200
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0)
+        return {
+            "ok": False,
+            "latency_ms": latency_ms,
+            "error": f"拉取模型列表失败：{exc}",
+        }, 200
+
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {
+            "ok": False,
+            "latency_ms": latency_ms,
+            "error": "接口未返回有效 JSON，请确认请求地址是否为 OpenAI 兼容 /v1 地址",
+        }, 200
+
+    raw_items: list[Any] = []
+    if isinstance(data, dict):
+        if isinstance(data.get("data"), list):
+            raw_items = data["data"]
+        elif isinstance(data.get("models"), list):
+            raw_items = data["models"]
+    elif isinstance(data, list):
+        raw_items = data
+
+    models_out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw_items:
+        if len(models_out) >= 500:
+            break
+        if isinstance(item, str):
+            mid = item.strip()
+            mname = ""
+            ctx_len = None
+        elif isinstance(item, dict):
+            mid = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+            mname = str(item.get("name") or "").strip()
+            if mname == mid:
+                mname = ""
+            raw_ctx = item.get("context_length") or item.get("context_window")
+            ctx_len = int(raw_ctx) if isinstance(raw_ctx, (int, float)) and raw_ctx > 0 else None
+        else:
+            continue
+        if not mid or mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        models_out.append({
+            "id": mid,
+            "name": mname[:120],
+            "context_length": ctx_len,
+        })
+
+    return {
+        "ok": True,
+        "latency_ms": latency_ms,
+        "total": len(models_out),
+        "models": models_out,
+    }, 200
+
+
+def api_agent_test_llm_config(body: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], int]:
+    """Run a lightweight live connectivity & latency probe against `/chat/completions` (or `/models` if model empty)."""
+    payload = body or {}
+    api_base = _normalize_api_base(str(payload.get("api_base") or ""))
+    model = str(payload.get("model") or "").replace("\u00a0", " ").strip()
+    disable_thinking = bool(payload.get("disable_thinking", True))
+
+    if not api_base:
+        return {"ok": False, "error": "请先填写请求地址（Base URL）"}, 400
+    parsed = urllib.parse.urlsplit(api_base)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return {"ok": False, "error": "请求地址格式无效，需以 http:// 或 https:// 开头"}, 400
+
+    if not model:
+        res, code = api_agent_fetch_llm_models(payload)
+        if res.get("ok"):
+            res["message"] = f"接口连通成功（{res['latency_ms']} ms，获取到 {res['total']} 个模型）"
+        return res, code
+
+    api_key = _resolve_llm_api_key(api_base, str(payload.get("api_key") or ""))
+    is_local_host = (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+    if not api_key and not is_local_host:
+        return {"ok": False, "error": "请填写 API Key（或保留原地址以使用已保存密钥）"}, 400
+
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    base_req: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": "请只回复 OK"}],
+        "max_tokens": 16,
+        "temperature": 0,
+    }
+
+    def _send(req_body: dict[str, Any]) -> tuple[int, str, int]:
+        req = urllib.request.Request(
+            f"{api_base}/chat/completions",
+            data=json.dumps(req_body, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                txt = resp.read(262144).decode("utf-8", errors="replace")
+                return int(resp.status), txt, round((time.perf_counter() - t0) * 1000.0)
+        except urllib.error.HTTPError as exc:
+            txt = exc.read(65536).decode("utf-8", errors="replace")
+            return int(exc.code), txt, round((time.perf_counter() - t0) * 1000.0)
+
+    try:
+        if disable_thinking:
+            st_code, raw, latency_ms = _send({**base_req, "thinking": {"type": "disabled"}})
+            if st_code in (400, 422) and "thinking" in raw.lower():
+                st_code, raw, latency_ms = _send(base_req)
+        else:
+            st_code, raw, latency_ms = _send(base_req)
+    except Exception as exc:
+        return {"ok": False, "error": f"请求连接失败：{exc}"}, 200
+
+    if st_code >= 400:
+        return {
+            "ok": False,
+            "status_code": st_code,
+            "latency_ms": latency_ms,
+            "error": _format_llm_http_error(st_code, raw),
+        }, 200
+
+    try:
+        parsed_resp = json.loads(raw)
+        choice = (parsed_resp.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        reply = str(msg.get("content") or msg.get("reasoning_content") or "").strip()[:80]
+        used_model = str(parsed_resp.get("model") or model)
+    except Exception:
+        reply = ""
+        used_model = model
+
+    return {
+        "ok": True,
+        "status_code": st_code,
+        "latency_ms": latency_ms,
+        "model_used": used_model,
+        "reply": reply,
+        "message": f"连通成功 · {latency_ms} ms" + (f" · 回复：{reply}" if reply else ""),
+    }, 200
 
 
 def api_agent_get_llm_config() -> dict[str, Any]:

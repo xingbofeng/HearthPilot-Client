@@ -1071,6 +1071,69 @@ def test_zero_preset_custom_llm_api_save_masking_and_reload(tmp_path: Path, monk
             close_fn = getattr(prov, "close", None)
             if callable(close_fn):
                 close_fn()
+
+        # Verify model listing & connectivity probe reuse saved key ONLY on same origin
+        seen_auth: list[tuple[str, str]] = []
+
+        class _FakeResp:
+            def __init__(self, status: int, body: dict) -> None:
+                self.status = status
+                self._raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+            def read(self, _n: int = -1) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_urlopen(req, timeout=10.0):
+            url = req.full_url
+            auth = req.get_header("Authorization") or ""
+            seen_auth.append((url, auth))
+            if url.endswith("/models"):
+                return _FakeResp(
+                    200,
+                    {
+                        "data": [
+                            {"id": "deepseek-v4.1-flash-1214", "name": "DeepSeek Flash", "context_length": 1024000},
+                            {"id": "hy4-flash", "name": "Hy4 Flash", "context_length": 256000},
+                        ]
+                    },
+                )
+            return _FakeResp(
+                200,
+                {
+                    "model": "deepseek-v4.1-flash-1214",
+                    "choices": [{"message": {"content": "OK"}}],
+                },
+            )
+
+        monkeypatch.setattr(desktop_agent.urllib.request, "urlopen", _fake_urlopen)
+
+        # Same-origin with trailing NBSP reuses saved key
+        m_res, m_code = desktop_agent.api_agent_fetch_llm_models(
+            {"api_base": "https://api.example.invalid/v1/\u00a0"}
+        )
+        assert m_code == 200 and m_res["ok"] is True
+        assert m_res["total"] == 2
+        assert m_res["models"][0]["id"] == "deepseek-v4.1-flash-1214"
+        assert seen_auth[-1] == ("https://api.example.invalid/v1/models", "Bearer sk-unitTestDummySecret9876")
+
+        # Cross-origin must NOT leak saved key
+        m_other, _ = desktop_agent.api_agent_fetch_llm_models({"api_base": "https://other.example.invalid/v1"})
+        assert m_other["ok"] is True
+        assert seen_auth[-1] == ("https://other.example.invalid/v1/models", "")
+
+        # Live chat/completions connectivity test
+        t_res, t_code = desktop_agent.api_agent_test_llm_config(
+            {"api_base": "https://api.example.invalid/v1", "model": "deepseek-v4.1-flash-1214"}
+        )
+        assert t_code == 200 and t_res["ok"] is True
+        assert t_res["reply"] == "OK"
+        assert "连通成功" in t_res["message"]
     finally:
         sdk_host._REGISTRY_SINGLETON = None
         sdk_host._REGISTRY_HOME = None
