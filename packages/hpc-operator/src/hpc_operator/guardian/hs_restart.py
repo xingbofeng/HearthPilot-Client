@@ -201,6 +201,37 @@ def launch_hearthstone_direct(
 ) -> dict:
     """通过战网直接拉起《炉石传说》（若战网未开则由战网同步启动）。"""
     if _IS_MACOS:
+        bnet_app = (find_exe or find_battlenet_executable)(log_root)
+        bnet_bin: Optional[Path] = None
+        if bnet_app is not None:
+            cand = (
+                bnet_app / "Contents" / "MacOS" / "Battle.net"
+                if str(bnet_app).endswith(".app")
+                else bnet_app
+            )
+            if cand.is_file() or spawner is not None:
+                bnet_bin = cand
+        if bnet_bin is not None:
+            cmd = [str(bnet_bin), "--exec=launch WTCG"]
+            try:
+                if spawner is not None:
+                    spawner(cmd)
+                else:
+                    subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                return {
+                    "ok": True,
+                    "exe_path": str(bnet_bin),
+                    "message": "已通过战网拉起《炉石传说》，请稍候游戏窗口启动。",
+                }
+            except Exception as exc:
+                return {"ok": False, "exe_path": str(bnet_bin), "error": f"通过战网拉起炉石失败：{exc}"}
         try:
             if spawner is not None:
                 spawner(["open", "battlenet://WTCG"])
@@ -212,7 +243,7 @@ def launch_hearthstone_direct(
                 )
         except Exception as exc:
             return {"ok": False, "exe_path": "", "error": f"通过战网拉起炉石失败：{exc}"}
-        return {"ok": True, "exe_path": "battlenet://WTCG", "message": "已通过战网拉起《炉石传说》，请稍候游戏窗口启动。"}
+        return {"ok": True, "exe_path": "battlenet://WTCG", "message": "已通过战网协议拉起《炉石传说》，请稍候游戏窗口启动。"}
 
     exe = (find_exe or find_battlenet_executable)(log_root)
     if exe is not None:
