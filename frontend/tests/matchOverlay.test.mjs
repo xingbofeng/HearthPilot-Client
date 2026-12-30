@@ -45,7 +45,7 @@ test('read-only choices come from live advice even with an empty log buffer', ()
   assert.equal(matchView({ ...advisor, in_game: false }, []), null);
 });
 
-test('box DOM and OCR modes populate overlay recommendations, deck labels, win rate, and dock right', () => {
+test('box DOM and OCR modes populate overlay recommendations, deck labels, win rate, and stay docked left like macOS', () => {
   const boxDomStatus = {
     ...status,
     strategy: { key: 'hsbox' },
@@ -60,7 +60,7 @@ test('box DOM and OCR modes populate overlay recommendations, deck labels, win r
   ];
   const domView = matchView(boxDomStatus, boxLogs);
   assert.equal(domView.deck, '盒子 DOM');
-  assert.equal(domView.dockRight, true);
+  assert.equal(domView.dockRight, false);
   assert.deepEqual(domView.plan.steps, ['打出2号位随从「机械跃迁者」']);
   assert.equal(domView.plan.winProb, 57.75);
   assert.equal(domView.operations.length, 1);
@@ -81,7 +81,7 @@ test('box DOM and OCR modes populate overlay recommendations, deck labels, win r
   };
   const ocrView = matchView(boxOcrStatus, [log('[推荐] 原文：结束回合')]);
   assert.equal(ocrView.deck, '盒子 OCR');
-  assert.equal(ocrView.dockRight, true);
+  assert.equal(ocrView.dockRight, false);
   assert.deepEqual(ocrView.plan.steps, ['结束回合']);
   assert.equal(ocrView.plan.winProb, 43.2);
 });
@@ -178,10 +178,23 @@ const monitor = {
   workArea: { x: 0, y: 0, width: 1920, height: 1040 },
 };
 
-test('Windows match overlay prefers the right side and clears the outer game frame', () => {
+test('Windows match overlay docks outside-left by default (matching macOS) and outside-right when dockRight is requested', () => {
+  // Default AI / LLM / Agent mode (dockRight=false): docks outside-left so right stays dedicated to Player Deck Tracker
+  const centeredClient = { x: 260, y: 100, width: 1360, height: 820 };
+  const centeredFrame = { x: 252, y: 66, width: 1376, height: 862 };
+  assert.deepEqual(windowsOverlayLayout(centeredClient, centeredFrame, monitor, [monitor], false), {
+    x: 40, y: 108, width: 204, maxHeight: 924, compact: false,
+  });
+
+  // Compact width still fits outside-left when frame.x=192 (192 - 174 - 8 = 10 >= 8)
   const client = { x: 200, y: 100, width: 1400, height: 820 };
   const frame = { x: 192, y: 66, width: 1416, height: 862 };
   assert.deepEqual(windowsOverlayLayout(client, frame, monitor, [monitor], false), {
+    x: 10, y: 108, width: 174, maxHeight: 924, compact: true,
+  });
+
+  // Explicit dockRight=true (HSBox mode): prefers outside-right
+  assert.deepEqual(windowsOverlayLayout(client, frame, monitor, [monitor], true), {
     x: 1616, y: 108, width: 204, maxHeight: 924, compact: false,
   });
 });

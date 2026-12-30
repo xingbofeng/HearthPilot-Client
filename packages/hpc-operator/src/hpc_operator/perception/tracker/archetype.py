@@ -529,18 +529,35 @@ def fetch_arena_high_win_runs(
 
     cls_filter = str(hero_class or "").strip().upper()
     raw_runs = data.get("runs") if isinstance(data.get("runs"), list) else []
-    filtered: list[dict[str, Any]] = []
+    # Pre-filter & sort lightweight metadata FIRST so we only decode/summarize the top `limit`
+    # deckstrings instead of decoding thousands of runs (which previously exceeded 12s RPC timeout).
+    eligible: list[tuple[tuple[int, int, float, str], dict[str, Any]]] = []
     for row in raw_runs:
         if not isinstance(row, dict):
             continue
         pcls = str(row.get("playerClass") or "").strip().upper()
         if cls_filter and cls_filter != "ALL" and pcls != cls_filter:
             continue
-        wins = int(row.get("wins") or 0)
-        losses = int(row.get("losses") or 0)
         code = str(row.get("decklist") or "").strip()
         if not code:
             continue
+        wins = int(row.get("wins") or 0)
+        losses = int(row.get("losses") or 0)
+        score = round(float(row.get("deckScore") or 0.0), 1)
+        created_at = str(row.get("creationDate") or "")
+        eligible.append(((wins, -losses, score, created_at), row))
+
+    total_available = len(eligible)
+    eligible.sort(key=lambda item: item[0], reverse=True)
+    max_out = max(1, min(100, int(limit or 30)))
+
+    filtered: list[dict[str, Any]] = []
+    for (wins, _neg_losses, deck_score, created_at), row in eligible[: max_out * 2]:
+        if len(filtered) >= max_out:
+            break
+        pcls = str(row.get("playerClass") or "").strip().upper()
+        losses = int(row.get("losses") or 0)
+        code = str(row.get("decklist") or "").strip()
 
         decoded_cids: list[str] = []
         dec = decode_hearthstone_deckstring(code)
@@ -575,12 +592,12 @@ def fetch_arena_high_win_runs(
 
         filtered.append({
             "id": str(row.get("id") or ""),
-            "created_at": str(row.get("creationDate") or ""),
+            "created_at": created_at,
             "hero_class": pcls,
             "hero_class_zh": CLASS_ZH_MAP.get(pcls, pcls),
             "wins": wins,
             "losses": losses,
-            "deck_score": round(float(row.get("deckScore") or 0.0), 1),
+            "deck_score": deck_score,
             "deck_code": code,
             "card_count": len(decoded_cids) or 30,
             "dust_cost": dust_cost,
@@ -590,14 +607,13 @@ def fetch_arena_high_win_runs(
             "cards_preview": cards_preview,
         })
 
-    filtered.sort(key=lambda r: (r["wins"], -r["losses"], r["deck_score"], r["created_at"]), reverse=True)
     return {
         "ok": True,
         "source": source,
         "last_updated": data.get("lastUpdated"),
         "time_period": data.get("timePeriod") or "last-patch",
-        "total_available": len(filtered),
-        "runs": filtered[: max(1, min(100, int(limit or 30)))],
+        "total_available": total_available,
+        "runs": filtered[:max_out],
     }
 
 

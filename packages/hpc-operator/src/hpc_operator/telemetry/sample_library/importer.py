@@ -32,6 +32,7 @@ from hpc_operator.perception.log_state import CardEntity, LogState, update_state
 from hpc_operator.perception.power_log import CREATE_GAME_MARKER, find_latest_power_log
 from hpc_operator.perception.strategy import StrategyState
 
+from .opponent_observer import OpponentActionObserver
 from .snapshot import build_snapshot_from_state
 from .store import (
     MAX_STEPS_PER_MATCH,
@@ -300,6 +301,9 @@ def parse_power_log_game_slice(
         action_text: str,
         played_cid: str = "",
         precomputed: Optional[tuple[Any, dict[str, Any], set[str], set[str], int]] = None,
+        extra: Optional[dict[str, Any]] = None,
+        channel_override: Optional[str] = None,
+        plan_override: Optional[str] = None,
     ) -> None:
         nonlocal my_class, my_class_zh, opp_class, opp_class_zh, going_first, max_seen_turn
         if len(steps_out) >= max_steps:
@@ -347,29 +351,55 @@ def parse_power_log_game_slice(
         for cid in opp_c:
             if len(opp_seen) < MAX_TRACKED_CARDS_PER_SIDE:
                 opp_seen.add(cid)
-        if played_cid and len(played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
-            played_cards.add(played_cid)
-            if len(own_seen) < MAX_TRACKED_CARDS_PER_SIDE:
-                own_seen.add(played_cid)
+        if played_cid:
+            if phase == "OPP_ACTION":
+                if len(opp_seen) < MAX_TRACKED_CARDS_PER_SIDE:
+                    opp_seen.add(played_cid)
+            elif len(played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                played_cards.add(played_cid)
+                if len(own_seen) < MAX_TRACKED_CARDS_PER_SIDE:
+                    own_seen.add(played_cid)
 
         step_idx = len(steps_out) + 1
-        steps_out.append({
+        step_dict: dict[str, Any] = {
             "step_index": step_idx,
             "ts": round(ts0 + step_idx * 2.0, 3),
             "turn": turn_no,
             "phase": phase,
-            "channel": step_channel,
+            "channel": channel_override or step_channel,
             "action_type": action_type,
             "action_text": action_text[:260],
             "raw_instruction": action_text[:260],
-            "plan_line": plan_hint_default[:300],
+            "plan_line": (plan_override if plan_override is not None else plan_hint_default)[:300],
             "winrate": None,
             "winrate_delta": None,
             "lethal": False,
             "latency_ms": None,
             "candidates": [],
             "board": board_snap,
-        })
+        }
+        if extra:
+            step_dict["extra"] = extra
+        steps_out.append(step_dict)
+
+    opp_observer = OpponentActionObserver(
+        on_action=lambda ev: _emit_step(
+            phase="OPP_ACTION",
+            action_type=str(ev.get("action_type") or "OPP_PLAY_CARD"),
+            action_text=str(ev.get("action_text") or ""),
+            played_cid=str(ev.get("played_cid") or ""),
+            precomputed=(
+                None,
+                ev.get("board_snap") or {},
+                set(ev.get("own_seen") or ()),
+                set(ev.get("opp_seen") or ()),
+                int(ev.get("turn") or 0),
+            ),
+            extra=ev.get("extra") if isinstance(ev.get("extra"), dict) else {"actor": "opponent"},
+            channel_override="opponent",
+            plan_override="对手回合动作（Power.log 自动记录）",
+        )
+    )
 
     def _flush_pending_choice() -> None:
         nonlocal pending_send_choice
@@ -521,7 +551,9 @@ def parse_power_log_game_slice(
                         action_text="结束回合",
                     )
 
+            opp_observer.observe_before_update(state, rec)
             update_state(state, rec)
+        opp_observer.flush(state)
         _flush_pending_choice()
 
     for p_name in state.player_names.values():
@@ -775,6 +807,9 @@ def import_power_log_file(
                 action_text: str,
                 played_cid: str = "",
                 precomputed: Optional[tuple[Any, dict[str, Any], set[str], set[str], int]] = None,
+                extra: Optional[dict[str, Any]] = None,
+                channel_override: Optional[str] = None,
+                plan_override: Optional[str] = None,
             ) -> None:
                 nonlocal staging_fh
                 if buf.steps_count >= lib.max_steps_per_match:
@@ -820,14 +855,18 @@ def import_power_log_file(
                 for cid in opp_c:
                     if len(buf.opp_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
                         buf.opp_seen_cards.add(cid)
-                if played_cid and len(buf.played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
-                    buf.played_cards.add(played_cid)
-                    if len(buf.own_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
-                        buf.own_seen_cards.add(played_cid)
+                if played_cid:
+                    if phase == "OPP_ACTION":
+                        if len(buf.opp_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                            buf.opp_seen_cards.add(played_cid)
+                    elif len(buf.played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                        buf.played_cards.add(played_cid)
+                        if len(buf.own_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                            buf.own_seen_cards.add(played_cid)
 
                 wr_pct: Optional[float] = None
                 cands_list: list[dict[str, Any]] = []
-                plan_hint = ""
+                plan_hint = plan_override or ""
                 if eval_bridge is not None and phase in ("MAIN_ACTION", "MULLIGAN", "CHOICE"):
                     try:
                         from hpc_operator.perception.observation_adapter import observation_from_strategy_state
@@ -882,12 +921,12 @@ def import_power_log_file(
                     if has_wall_clock
                     else (base_ts + step_idx * 3.0)
                 )
-                step_obj = {
+                step_obj: dict[str, Any] = {
                     "step_index": step_idx,
                     "ts": round(step_ts, 3),
                     "turn": turn_no,
                     "phase": phase,
-                    "channel": "offline_import",
+                    "channel": channel_override or "offline_import",
                     "action_type": action_type,
                     "action_text": action_text[:260],
                     "raw_instruction": action_text[:260],
@@ -899,6 +938,8 @@ def import_power_log_file(
                     "candidates": cands_list,
                     "board": board_snap,
                 }
+                if extra:
+                    step_obj["extra"] = extra
                 encoded = lib._serialize_step_bounded(step_obj)
                 if staging_fh is None:
                     lib.staging_dir.mkdir(parents=True, exist_ok=True)
@@ -906,6 +947,25 @@ def import_power_log_file(
                 staging_fh.write(encoded + b"\n")
                 buf.steps_count = step_idx
                 buf.updated_at = step_ts
+
+            opp_observer = OpponentActionObserver(
+                on_action=lambda ev: _write_offline_step(
+                    phase="OPP_ACTION",
+                    action_type=str(ev.get("action_type") or "OPP_PLAY_CARD"),
+                    action_text=str(ev.get("action_text") or ""),
+                    played_cid=str(ev.get("played_cid") or ""),
+                    precomputed=(
+                        None,
+                        ev.get("board_snap") or {},
+                        set(ev.get("own_seen") or ()),
+                        set(ev.get("opp_seen") or ()),
+                        int(ev.get("turn") or 0),
+                    ),
+                    extra=ev.get("extra") if isinstance(ev.get("extra"), dict) else {"actor": "opponent"},
+                    channel_override="opponent",
+                    plan_override="对手回合动作（Power.log 自动记录）",
+                )
+            )
 
             def _flush_pending_send_choice() -> None:
                 nonlocal pending_send_choice
@@ -1067,7 +1127,9 @@ def import_power_log_file(
                                     action_text="结束回合",
                                 )
 
+                        opp_observer.observe_before_update(state, rec)
                         update_state(state, rec)
+                    opp_observer.flush(state)
                     _flush_pending_send_choice()
 
                 if staging_fh is not None:

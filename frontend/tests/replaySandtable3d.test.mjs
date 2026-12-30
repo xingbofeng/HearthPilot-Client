@@ -13,6 +13,7 @@ import {
   formatPlayerRoundLong,
   formatPlayerRoundShort,
   formatPlayerRoundTooltip,
+  isOpponentStep,
   resolveReplayActionArc,
   resolveTopDownCombatArc,
   toPlayerRound,
@@ -318,4 +319,146 @@ test('toPlayerRound and formatPlayerRound* convert Hearthstone half-turn TAG_TUR
   assert.equal(toPlayerRoundCount(15), 8);
   assert.equal(toPlayerRoundCount(11), 6);
   assert.equal(toPlayerRoundCount(0), 0);
+});
+
+test('opponent-turn replay steps resolve top-down opponent slam, downward attack, hero power, end turn & settlement', () => {
+  const me = {
+    hero_class: 'MAGE',
+    hero_class_zh: '法师',
+    hp: 30,
+    armor: 0,
+    atk: 0,
+    mana: 1,
+    max_mana: 1,
+    hand_count: 4,
+    deck_count: 25,
+    board: [
+      { slot: 1, entity_id: 62, card_id: 'CORE_DRG_107', name_zh: '紫罗兰魔翼鸦', atk: 1, hp: 1, max_hp: 1 },
+    ],
+    hand: [],
+  };
+  const opp = {
+    hero_class: 'DRUID',
+    hero_class_zh: '德鲁伊',
+    hp: 30,
+    armor: 1,
+    atk: 1,
+    mana: 2,
+    max_mana: 2,
+    hand_count: 4,
+    deck_count: 25,
+    hero_power: { card_id: 'HERO_06bp', name_zh: '变形', cost: 2 },
+    board: [],
+  };
+
+  const oppPlayStep = {
+    step_index: 6,
+    ts: 100,
+    turn: 3,
+    phase: 'OPP_ACTION',
+    channel: 'opponent',
+    action_type: 'OPP_PLAY_CARD',
+    action_text: '对手打出「小蜘蛛」',
+    winrate: null,
+    winrate_delta: null,
+    extra: { actor: 'opponent', card_id: 'JAIL_202', card_type: 'MINION' },
+    board: { is_my_turn: false, me, opponent: opp },
+  };
+  const oppAfterPlayStep = {
+    ...oppPlayStep,
+    step_index: 7,
+    action_type: 'OPP_ATTACK',
+    action_text: '对手「玛法里奥·怒风」攻击 → 紫罗兰魔翼鸦',
+    extra: { actor: 'opponent', card_id: 'HERO_06', card_type: 'HERO' },
+    board: {
+      is_my_turn: false,
+      me,
+      opponent: {
+        ...opp,
+        hand_count: 3,
+        board: [{ slot: 1, entity_id: 37, card_id: 'JAIL_202', name_zh: '小蜘蛛', atk: 1, hp: 1, max_hp: 1 }],
+      },
+    },
+  };
+  const oppEndTurnStep = {
+    ...oppAfterPlayStep,
+    step_index: 8,
+    action_type: 'OPP_END_TURN',
+    action_text: '对手结束回合',
+    board: {
+      is_my_turn: false,
+      me: { ...me, board: [] },
+      opponent: oppAfterPlayStep.board.opponent,
+    },
+  };
+
+  assert.equal(isOpponentStep(oppPlayStep), true);
+  assert.match(formatPlayerRoundTooltip(3, 'OPP_ACTION'), /对手第 2 回合.*TAG_TURN = 3/);
+
+  const L = computeTopDownBattlefieldLayout(me, opp);
+  const slamArc = resolveTopDownCombatArc(
+    oppPlayStep.action_text,
+    me,
+    opp,
+    L,
+    oppPlayStep.action_type,
+    { actor: 'opponent', cardId: 'JAIL_202', cardType: 'MINION' },
+  );
+  assert.ok(slamArc);
+  assert.equal(slamArc.actor, 'opponent');
+  assert.equal(slamArc.kind, 'slam');
+  assert.equal(slamArc.cardId, 'JAIL_202');
+  assert.ok(slamArc.from.y < 10);
+  assert.equal(slamArc.to.y, L.oppSummonSlot.y);
+
+  const settledOppPlay = computeSettledStepBoard(oppPlayStep, oppAfterPlayStep, slamArc, L);
+  assert.equal(settledOppPlay.spawnedOppIndices.has(0), true);
+  assert.ok(settledOppPlay.exactSlamPoint);
+
+  // Opponent hero attack downward into our 1/1 minion
+  const L2 = computeTopDownBattlefieldLayout(oppAfterPlayStep.board.me, oppAfterPlayStep.board.opponent);
+  const oppAtkArc = resolveTopDownCombatArc(
+    oppAfterPlayStep.action_text,
+    oppAfterPlayStep.board.me,
+    oppAfterPlayStep.board.opponent,
+    L2,
+    oppAfterPlayStep.action_type,
+    { actor: 'opponent', cardId: 'HERO_06', cardType: 'HERO' },
+  );
+  assert.ok(oppAtkArc);
+  assert.equal(oppAtkArc.actor, 'opponent');
+  assert.equal(oppAtkArc.kind, 'attack');
+  assert.equal(oppAtkArc.sourceEntityKey, 'opp-hero');
+  assert.equal(oppAtkArc.targetEntityKey, 'my-m-0');
+
+  const settledOppAtk = computeSettledStepBoard(oppAfterPlayStep, oppEndTurnStep, oppAtkArc, L2);
+  assert.equal(settledOppAtk.dyingMinions.length, 1);
+  assert.equal(settledOppAtk.dyingMinions[0].friendly, true);
+  assert.equal(settledOppAtk.dyingMinions[0].minion.name_zh, '紫罗兰魔翼鸦');
+
+  // Opponent Hero Power & Opponent End Turn
+  const oppHpArc = resolveTopDownCombatArc(
+    '对手使用英雄技能「变形」',
+    me,
+    opp,
+    L,
+    'OPP_HERO_POWER',
+    { actor: 'opponent', cardId: 'HERO_06bp', cardType: 'HERO_POWER' },
+  );
+  assert.ok(oppHpArc);
+  assert.equal(oppHpArc.actor, 'opponent');
+  assert.equal(oppHpArc.kind, 'power');
+  assert.equal(oppHpArc.sourceEntityKey, 'opp-power');
+
+  const oppEndArc = resolveTopDownCombatArc(
+    oppEndTurnStep.action_text,
+    oppEndTurnStep.board.me,
+    oppEndTurnStep.board.opponent,
+    L2,
+    oppEndTurnStep.action_type,
+    { actor: 'opponent' },
+  );
+  assert.ok(oppEndArc);
+  assert.equal(oppEndArc.kind, 'end_turn');
+  assert.equal(oppEndArc.actor, 'opponent');
 });

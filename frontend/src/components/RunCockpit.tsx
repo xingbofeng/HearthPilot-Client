@@ -40,7 +40,6 @@ import {
   Lightning,
   MagnifyingGlass,
   Play,
-  PlugsConnected,
   Question,
   Robot,
   ShieldWarning,
@@ -58,7 +57,6 @@ import { AccountLogModal, AccountLogTrigger } from './AccountLogSettings';
 import { ArenaCockpitPanel, prefetchArenaStatus } from './ArenaCockpitPanel';
 import { DeckCardRowItem } from './DeckCardRowItem';
 import { HearthPilotEngineModal } from './HearthPilotEngineModal';
-import { ExternalStrategyModal } from './ExternalStrategyModal';
 import { OfficialWeightsCard } from './OfficialWeightsCard';
 import { parseLatestStrategy, type matchView } from '../matchView';
 import {
@@ -324,7 +322,6 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
   const llmModelsReqIdRef = useRef<number>(0);
   const llmAutoFetchedKeyRef = useRef<string>('');
   const llmHydratedRef = useRef<boolean>(false);
-  const [extModalOpen, setExtModalOpen] = useState<boolean>(false);
   const [regionModalOpen, setRegionModalOpen] = useState(false);
   const [regionLoading, setRegionLoading] = useState(false);
   const [regionPreview, setRegionPreview] = useState<RegionsPreviewResponse | null>(null);
@@ -2461,16 +2458,6 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                             <span>大模型 API / SDK</span>
                           </button>
                         </Space>
-
-                        <Button
-                          size="small"
-                          type="text"
-                          icon={<PlugsConnected size={13} weight="bold" />}
-                          style={{ fontSize: 11.5, paddingInline: 6 }}
-                          onClick={() => setExtModalOpen(true)}
-                        >
-                          高级 / 沙盒
-                        </Button>
                       </div>
 
                       {agentSubMode === 'mcp' ? (
@@ -4458,12 +4445,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
         open={engineModalOpen}
         pilotInfo={pilotInfo}
         activeEnginePath={activeEnginePath}
-        externalPluginCount={sdkStrategyOptions.length}
-        activeStrategyKey={serverKey || startStrategy}
-        automationBusy={isRunning || advising}
         onClose={() => setEngineModalOpen(false)}
-        onSelectExternalStrategy={handleSelectDeck}
-        onRefreshStatus={onRefreshStatus}
         onEngineChange={async (syncedStrategy) => {
           if (syncedStrategy) {
             setSelectedDeck(syncedStrategy);
@@ -4472,17 +4454,6 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
           }
           await Promise.all([onRefreshPilot?.(), onRefreshStatus()]);
         }}
-      />
-
-      <ExternalStrategyModal
-        open={extModalOpen}
-        activeStrategyKey={serverKey || startStrategy}
-        disabled={isRunning || advising}
-        onClose={() => setExtModalOpen(false)}
-        onSelectStrategy={async (k) => {
-          await handleSelectDeck(k);
-        }}
-        onRefreshStatus={onRefreshStatus}
       />
 
       <Modal

@@ -103,7 +103,8 @@ const PROMPT_TEMPLATES = [
 
 const PHASE_LABELS: Record<string, string> = {
   MULLIGAN: '起手留牌',
-  MAIN_ACTION: '回合行动',
+  MAIN_ACTION: '我方行动',
+  OPP_ACTION: '对手回合',
   CHOICE: '发现/抉择',
   TIMELINE: '时间线回溯',
   REWIND: '时间线回溯',
@@ -353,15 +354,8 @@ export const SampleLibraryPanel: React.FC<SampleLibraryPanelProps> = ({
       setEditAttribution(sample.attribution || '');
       setEditNotes(sample.notes || '');
       setLastRedactionHits(null);
-      const dropStep = sample.max_drop_step || 0;
-      const defaultIdx =
-        dropStep > 0
-          ? Math.max(
-              0,
-              sample.steps.findIndex((s) => s.step_index === dropStep)
-            )
-          : 0;
-      setSelectedStepIdx(defaultIdx >= 0 ? defaultIdx : 0);
+      // Always open replay from Step 1 (start of match); users can jump to max_drop_step via the toolbar button.
+      setSelectedStepIdx(0);
     } catch (err) {
       if (reqId !== detailReqSeqRef.current) return;
       message.error(err instanceof Error ? err.message : '读取样本详情异常');

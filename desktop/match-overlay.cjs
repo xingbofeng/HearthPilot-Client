@@ -54,7 +54,13 @@ function windowsOverlayLayout(client, frame, gameDisplay, displays, dockRight) {
   ].every(distance => Math.abs(distance) <= 2);
 
   if (!fullscreen) {
-    for (const side of ['right', 'left']) {
+    // Match macOS layout: when `dockRight` is false (HearthPilot / LLM / Coding Agent / Rules),
+    // anchor the AI overlay strictly on the LEFT (outside-left preferred, falling back to inside
+    // top-left rather than jumping right) so the RIGHT outer edge stays exclusively dedicated to
+    // the Player Deck Tracker with zero two-column clutter. Only prefer right when `dockRight`
+    // is explicitly requested (e.g. NetEase HSBox mode).
+    const sideOrder = dockRight ? ['right', 'left'] : ['left'];
+    for (const side of sideOrder) {
       for (const width of [SIDE_WIDTH, COMPACT_WIDTH]) {
         const compact = width === COMPACT_WIDTH;
         const minHeight = compact ? 116 : 240;
@@ -68,6 +74,9 @@ function windowsOverlayLayout(client, frame, gameDisplay, displays, dockRight) {
           if (client.y >= bottomEdge || bottom(client) <= topEdge || bottomEdge - topEdge < minHeight) continue;
           const x = side === 'right' ? Math.max(adjacentX, leftEdge) : Math.min(adjacentX, rightEdge - width);
           if (x < leftEdge || x + width > rightEdge) continue;
+          // Ensure an outer-docked panel truly stays outside the game frame on its intended side
+          if (side === 'left' && x + width > frame.x - WINDOW_GAP + 1) continue;
+          if (side === 'right' && x < right(frame) + WINDOW_GAP - 1) continue;
           const y = Math.max(topEdge, Math.min(client.y + WINDOW_GAP, bottomEdge - minHeight));
           if (!nearest || Math.abs(x - adjacentX) < Math.abs(nearest.x - adjacentX)) {
             nearest = { x, y, width, maxHeight: bottomEdge - y, compact };

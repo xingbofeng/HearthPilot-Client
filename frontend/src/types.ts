@@ -285,6 +285,7 @@ export interface StatusSnapshot {
   tracker?: {
     enabled: boolean;
     unlocked?: boolean;
+    config?: TrackerConfig;
     running: boolean;
     in_game: boolean;
     is_arena: boolean;
@@ -1361,9 +1362,18 @@ export interface SampleStepRecord {
   latency_ms?: number | null;
   candidates?: Array<{ action: string; winrate?: number | null; note?: string }>;
   board?: {
+    is_my_turn?: boolean;
     me?: SampleBoardSide;
     opponent?: SampleBoardSide;
     choices?: Array<{ slot: number; entity_id?: number; card_id: string; name_zh: string }>;
+  };
+  extra?: {
+    actor?: 'me' | 'opponent' | string;
+    card_id?: string;
+    card_type?: string;
+    source_entity_id?: string;
+    target_entity_id?: string;
+    [key: string]: unknown;
   };
 }
 

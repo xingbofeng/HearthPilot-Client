@@ -1264,20 +1264,26 @@ class SampleLibraryStore:
         dedup_token: Any = None,
         extra: Optional[dict[str, Any]] = None,
         observed_names: Optional[Iterable[str]] = None,
+        require_active: bool = False,
     ) -> Optional[str]:
         """Append one decision step directly to disk staging with strict memory & size bounds."""
         with self._lock:
-            buf = self._ensure_active_buffer(
-                session_key=session_key,
-                channel=channel,
-                source_mode=source_mode,
-                strategy_key=strategy_key,
-                strategy_label=strategy_label,
-                model_name=model_name,
-                game_mode=game_mode,
-                my_deck_name=my_deck_name,
-                my_deck_code=my_deck_code,
-            )
+            if require_active:
+                buf = self._active_by_mode.get(str(source_mode or "auto"))
+                if buf is None:
+                    return None
+            else:
+                buf = self._ensure_active_buffer(
+                    session_key=session_key,
+                    channel=channel,
+                    source_mode=source_mode,
+                    strategy_key=strategy_key,
+                    strategy_label=strategy_label,
+                    model_name=model_name,
+                    game_mode=game_mode,
+                    my_deck_name=my_deck_name,
+                    my_deck_code=my_deck_code,
+                )
             if observed_names:
                 for n in observed_names:
                     if n and len(buf.observed_player_names) < 8:
@@ -1351,11 +1357,15 @@ class SampleLibraryStore:
             for cid in (opp_seen_cards or ()):
                 if cid and len(buf.opp_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
                     buf.opp_seen_cards.add(str(cid).strip()[:48])
-            if played_card_id and len(buf.played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+            if played_card_id:
                 pc = str(played_card_id).strip()[:48]
-                buf.played_cards.add(pc)
-                if len(buf.own_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
-                    buf.own_seen_cards.add(pc)
+                if str(phase or "") == "OPP_ACTION":
+                    if len(buf.opp_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                        buf.opp_seen_cards.add(pc)
+                elif len(buf.played_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                    buf.played_cards.add(pc)
+                    if len(buf.own_seen_cards) < MAX_TRACKED_CARDS_PER_SIDE:
+                        buf.own_seen_cards.add(pc)
 
             # Normalize winrate using explicit scale ("pct" in [0, 100] vs "ratio" in [0, 1])
             wr_pct: Optional[float] = None

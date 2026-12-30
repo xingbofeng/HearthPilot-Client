@@ -181,6 +181,7 @@ def run_mcp_stdio_server(*, toolset: Optional[HpcMcpToolset] = None) -> int:
                 )
 
     in_buf = sys.stdin.buffer
+    interrupted = False
     try:
         while True:
             try:
@@ -201,7 +202,7 @@ def run_mcp_stdio_server(*, toolset: Optional[HpcMcpToolset] = None) -> int:
                 continue
             pool.submit(_dispatch, msg, framing)
     except KeyboardInterrupt:
-        pass
+        interrupted = True
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(wait=not interrupted, cancel_futures=interrupted)
     return 0

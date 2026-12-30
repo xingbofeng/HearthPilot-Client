@@ -20,6 +20,7 @@ import threading
 import time
 from typing import Any, Optional
 
+from hpc_operator.perception import config as cfg_mod
 from hpc_operator.perception import log_op
 from hpc_operator.perception.arena_log import ArenaLogTracker
 from hpc_operator.perception.card_catalog import default_catalog
@@ -210,6 +211,7 @@ class DeckTrackerService:
 
     def __init__(self, *, stats_db_path: Optional[Path] = None, enable_sample_archive: Optional[bool] = None) -> None:
         self._lock = threading.RLock()
+        self._engine_lock = threading.RLock()
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._config: dict[str, Any] = self._load_persisted_config()
@@ -289,7 +291,6 @@ class DeckTrackerService:
 
         def _archive_worker() -> None:
             try:
-                time.sleep(1.0 if ai_was_active else 0.25)
                 from hpc_operator.telemetry.sample_library.importer import import_power_log_file
                 from hpc_operator.telemetry.sample_library.store import get_sample_library
 
@@ -301,10 +302,19 @@ class DeckTrackerService:
                     "played_at": rec_played_at,
                     "turns": int(record.get("turns") or 0),
                 }
-                recent_items = lib.query_matches(limit=15).get("items") or []
-                sample_mid = _match_sample_for_tracker_row(
-                    probe_row, recent_items, max_skew_sec=240.0
-                )
+                # Wait briefly for live AI recorder (which may finish post-game emote & save 2-4s
+                # after PLAYSTATE=WON/LOST) so we link the rich live sample instead of creating an
+                # offline_import duplicate.
+                wait_steps = (1.0, 1.5, 2.0) if ai_was_active else (0.25,)
+                sample_mid = ""
+                for delay in wait_steps:
+                    time.sleep(delay)
+                    recent_items = lib.query_matches(limit=15).get("items") or []
+                    sample_mid = _match_sample_for_tracker_row(
+                        probe_row, recent_items, max_skew_sec=240.0
+                    )
+                    if sample_mid:
+                        break
                 if not sample_mid and power_log.is_file():
                     import_power_log_file(power_log, store=lib, max_games=2)
                     recent_items = lib.query_matches(limit=15).get("items") or []
@@ -324,6 +334,9 @@ class DeckTrackerService:
         self._feeds_warmed = True
 
         def _worker() -> None:
+            # Defer background public feed fetches briefly so initial UI RPC burst finishes with zero contention.
+            if self._stop_evt.wait(1.5):
+                return
             try:
                 default_arena_stats_feed().snapshot(allow_network=True)
             except Exception:
@@ -442,9 +455,12 @@ class DeckTrackerService:
             return
         resolved = power_path.resolve()
 
-        with self._lock:
+        # Parse Power.log under `_engine_lock` (NOT `_lock`) so `/api/status`, `/api/tracker/state`,
+        # and `/api/tracker/dashboard` read `_latest_snapshot`/`_config` without ever waiting on log parsing.
+        with self._engine_lock:
             if self._tailed_path != resolved:
-                self._tailed_path = resolved
+                with self._lock:
+                    self._tailed_path = resolved
                 self._log_state = LogState()
                 self._log_state.session_id = resolved.parent.name
                 self._engine._reset_match_state()
@@ -479,7 +495,9 @@ class DeckTrackerService:
                 except OSError:
                     return
 
-            self._latest_snapshot = self._engine.snapshot(self._log_state)
+            snap = self._engine.snapshot(self._log_state)
+        with self._lock:
+            self._latest_snapshot = snap
             self._last_poll_error = ""
 
     def _run_loop(self) -> None:
@@ -508,7 +526,20 @@ class DeckTrackerService:
 
                 pt = _POINT()
                 if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
-                    return {"x": int(pt.x), "y": int(pt.y)}
+                    # Convert physical cursor pixels to logical DIP pixels so high-DPI
+                    # (125%-200%) fallback coordinates align with Electron `layout.x/y`.
+                    scale = 1.0
+                    try:
+                        hmon = ctypes.windll.user32.MonitorFromPoint(pt, 2)
+                        if hmon:
+                            dpi_x = ctypes.c_uint(96)
+                            dpi_y = ctypes.c_uint(96)
+                            if ctypes.windll.shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0:
+                                if dpi_x.value >= 96:
+                                    scale = dpi_x.value / 96.0
+                    except Exception:
+                        scale = 1.0
+                    return {"x": int(round(pt.x / scale)), "y": int(round(pt.y / scale))}
         except Exception:
             pass
         return None
@@ -520,14 +551,20 @@ class DeckTrackerService:
             running = self.is_running()
             err = self._last_poll_error
         window = system.game_window_bounds() if (cfg.get("enabled") and snap.get("in_game")) else None
-        auto_running = bool(state.CTRL.automation_thread is not None or state.CTRL.starting)
+        arena_auto = False
+        try:
+            from . import arena as _arena_mod
+
+            arena_auto = bool(_arena_mod.is_arena_automation_active())
+        except Exception:
+            arena_auto = False
+        auto_running = bool(state.CTRL.automation_thread is not None or state.CTRL.starting or arena_auto)
         ai_active = bool(auto_running or state.CTRL.advisor is not None)
         box_ocr_active = False
-        if auto_running:
+        if auto_running and sys.platform == "win32":
             try:
-                ucfg = state.load_config()
-                src_mode = str(ucfg.get("recommendation_source") or "").strip().lower()
-                box_ocr_active = src_mode in ("ocr", "box_ocr", "hsbox_ocr")
+                if cfg_mod.uses_box_ai():
+                    box_ocr_active = not bool(cfg_mod.box_dom_settings().get("enabled", True))
             except Exception:
                 box_ocr_active = False
         return {
@@ -546,17 +583,21 @@ class DeckTrackerService:
         }
 
     def secret_manual_exclude(self, body: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
+        with self._engine_lock:
             if body.get("reset"):
                 self._engine.clear_secret_manual_excludes()
-                self._latest_snapshot = self._engine.snapshot(self._log_state)
+                snap = self._engine.snapshot(self._log_state)
+                with self._lock:
+                    self._latest_snapshot = snap
                 return {"ok": True, "excluded": False, "reset": True}
             cid = str(body.get("card_id") or "").strip()
             if not cid:
                 return {"ok": False, "error": "缺少 card_id"}
             excluded = self._engine.toggle_secret_manual_exclude(cid)
-            self._latest_snapshot = self._engine.snapshot(self._log_state)
-            return {"ok": True, "card_id": cid, "excluded": excluded}
+            snap = self._engine.snapshot(self._log_state)
+        with self._lock:
+            self._latest_snapshot = snap
+        return {"ok": True, "card_id": cid, "excluded": excluded}
 
     def brief_status(self) -> dict[str, Any]:
         with self._lock:
@@ -568,6 +609,7 @@ class DeckTrackerService:
             return {
                 "enabled": bool(cfg.get("enabled")),
                 "unlocked": bool(cfg.get("unlocked")),
+                "config": dict(cfg),
                 "running": running,
                 "in_game": bool(snap.get("in_game")),
                 "is_arena": bool(snap.get("is_arena")),

@@ -89,36 +89,42 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  height: 16px;
-  min-height: 16px;
-  max-height: 16px;
+  gap: 4px;
+  height: 18px;
+  min-height: 18px;
+  max-height: 18px;
   margin-top: 3px;
-  font-size: 10.5px;
+  font-size: 10px;
   color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
 }
 
 .tk-drag-hint {
   color: #60a5fa;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .tk-oppo-view-tabs {
   display: inline-flex;
   gap: 2px;
+  flex-shrink: 0;
   background: rgba(15, 23, 42, 0.72);
   border: 1px solid rgba(148, 163, 184, 0.24);
   border-radius: 5px;
   padding: 1px;
   pointer-events: auto;
+  white-space: nowrap;
 }
 .tk-oppo-vtab {
-  padding: 0 5px;
+  padding: 0 4px;
   border-radius: 4px;
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 700;
   color: #94a3b8;
   cursor: pointer;
+  white-space: nowrap;
 }
 .tk-oppo-vtab.is-active {
   background: rgba(16, 185, 129, 0.26);
@@ -128,8 +134,11 @@
 .tk-subline-stats {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tk-coin-pill {

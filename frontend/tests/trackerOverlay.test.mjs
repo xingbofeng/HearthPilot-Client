@@ -88,19 +88,40 @@ test('computeTrackerOverlayLayout places panel 8px below live measured tall AI m
   assert.equal(macLayout.rightPanel.top, 8);
   assert.equal(macLayout.rightPanel.anchorBottom, false);
 
-  // Windows windowed outer-right dock where both AI overlay and Tracker right panel share the outer-right column
+  // Windows default layout (matching macOS): AI overlay docks outside-left on top,
+  // Opponent Tracker stacks 8px cleanly BELOW AI overlay in a single left column,
+  // and Player Deck Tracker owns the full-height single RIGHT outer column!
   const client = { x: 300, y: 100, width: 1120, height: 630 };
   const frame = { x: 292, y: 70, width: 1136, height: 668 };
-  const displays = [{ workArea: { x: 0, y: 0, width: 1920, height: 1040 } }];
-  const winLayout = computeTrackerOverlayLayout(client, frame, displays, {
+  const wideDisplays = [{ workArea: { x: 0, y: 0, width: 2560, height: 1400 } }];
+  const aiLeftBox = { x: frame.x - 204 - 8, y: 108, width: 204, height: 320 };
+  const winMacAligned = computeTrackerOverlayLayout(client, frame, wideDisplays, {
+    win32: true,
+    aiOverlayOnLeft: true,
+    aiOverlayBounds: aiLeftBox,
+  });
+  assert.ok(winMacAligned);
+  assert.equal(winMacAligned.leftDockedOutside, true);
+  assert.equal(winMacAligned.rightDockedOutside, true);
+  // Left column: AI overlay bottom in tracker coords is (108 + 320) - 100 = 328 -> Opponent Tracker starts at 336!
+  assert.equal(winMacAligned.leftPanel.top, 336);
+  assert.equal(winMacAligned.leftPanel.anchorBottom, true);
+  // Right column: Player Deck Tracker sits flush outside right edge at full height (NEVER a 2nd horizontal column!)
+  assert.equal(winMacAligned.rightPanel.top, 8);
+  assert.equal(winMacAligned.rightPanel.anchorBottom, false);
+  assert.equal(winMacAligned.x + winMacAligned.rightPanel.left, frame.x + frame.width + 8);
+
+  // When AI overlay is explicitly on the right (HSBox dockRight=true), stack vertically below it (never 2 columns!)
+  const aiRightBox = { x: frame.x + frame.width + 8, y: 108, width: 204, height: 320 };
+  const winRightStacked = computeTrackerOverlayLayout(client, frame, wideDisplays, {
     win32: true,
     aiOverlayOnRight: true,
-    aiOverlayBounds: { x: frame.x + frame.width + 8, y: 108, width: 204, height: 320 },
+    aiOverlayBounds: aiRightBox,
   });
-  assert.ok(winLayout);
-  // AI overlay bottom in tracker window coords is (108 + 320) - 100 = 328 -> rightPanel.top = 336!
-  assert.equal(winLayout.rightPanel.top, 336);
-  assert.equal(winLayout.leftPanel.top, 8);
+  assert.ok(winRightStacked);
+  assert.equal(winRightStacked.rightPanel.top, 336);
+  assert.equal(winRightStacked.x + winRightStacked.rightPanel.left, frame.x + frame.width + 8);
+  assert.equal(winRightStacked.leftPanel.top, 8);
 });
 
 test('macOS tracker overlay destroys detached NSPanel on hide and recreates cleanly on Fullscreen Space', () => {

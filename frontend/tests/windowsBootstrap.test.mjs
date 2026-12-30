@@ -61,6 +61,19 @@ test('findRealWindowsPython skips WindowsApps stubs in PATH and picks real Pytho
     }),
     null
   );
+
+  // When no venv or system Python exists, fall back to installed bundled HearthPilot-Client Python
+  const bundledPy = 'C:\\Program Files\\HearthPilot-Client\\resources\\runtime\\python\\python.exe';
+  const withBundled = new Set([storeStub.toLowerCase(), bundledPy.toLowerCase()]);
+  assert.equal(
+    findRealWindowsPython({
+      projectRoot: 'C:\\App\\runtime',
+      env,
+      existsSync: (p) => withBundled.has(String(p).toLowerCase()),
+      pathMod: path.win32,
+    }),
+    bundledPy
+  );
 });
 
 test('findWindowsUv discovers uv in .local/bin, .cargo/bin, WinGet Links, and PATH', () => {

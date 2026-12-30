@@ -23,13 +23,11 @@ import {
   FolderOpen,
   GitBranch,
   Hammer,
-  PlugsConnected,
   Trash,
   UploadSimple,
 } from '@phosphor-icons/react';
 import { api, detectHostPlatform } from '../api';
 import type { CustomPilotEngineItem, HearthPilotEndpointInfo } from '../types';
-import { ExternalStrategyModal } from './ExternalStrategyModal';
 
 const { Text } = Typography;
 
@@ -37,12 +35,7 @@ interface HearthPilotEngineModalProps {
   open: boolean;
   pilotInfo: HearthPilotEndpointInfo | null;
   activeEnginePath: string;
-  externalPluginCount: number;
-  activeStrategyKey: string;
-  automationBusy: boolean;
   onClose: () => void;
-  onSelectExternalStrategy: (strategyKey: string) => Promise<void>;
-  onRefreshStatus: () => Promise<void>;
   onEngineChange: (syncedStrategy?: string | null) => Promise<void>;
 }
 
@@ -50,12 +43,7 @@ export function HearthPilotEngineModal({
   open,
   pilotInfo,
   activeEnginePath,
-  externalPluginCount,
-  activeStrategyKey,
-  automationBusy,
   onClose,
-  onSelectExternalStrategy,
-  onRefreshStatus,
   onEngineChange,
 }: HearthPilotEngineModalProps) {
   const { message } = AntdApp.useApp();
@@ -84,7 +72,6 @@ export function HearthPilotEngineModal({
   const [gitBusy, setGitBusy] = useState(false);
 
   const [engineBusyId, setEngineBusyId] = useState('');
-  const [externalModalOpen, setExternalModalOpen] = useState(false);
   const customEngines = pilotInfo?.custom_engines || [];
   const activeEngineId = customEngines.find((engine) => engine.is_active)?.id || '';
   const isCustomEngineActive = Boolean(pilotInfo?.environment?.is_custom_pilot_root);
@@ -92,7 +79,7 @@ export function HearthPilotEngineModal({
   const [switchingEngineBusy, setSwitchingEngineBusy] = useState<'apply' | 'revert' | null>(null);
   const pickedEngineId = engineSelection ?? activeEngineId;
   const busy = zipBusy || gitBusy || Boolean(engineBusyId || switchingEngineBusy) || savingHp;
-  const childDialogOpen = zipModalOpen || gitModalOpen || externalModalOpen;
+  const childDialogOpen = zipModalOpen || gitModalOpen;
 
   const lastPilotSyncKeyRef = useRef<string>('');
   useEffect(() => {
@@ -737,51 +724,6 @@ export function HearthPilotEngineModal({
         </Button>
       </div>
 
-      <Divider style={{ margin: '14px 0 12px' }} />
-
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 10,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div>
-          <Space size={6} align="center">
-            <PlugsConnected size={14} weight="bold" style={{ color: 'var(--hs-accent)' }} />
-            <Text strong style={{ fontSize: 12.5 }}>
-              开放 SDK · 外部策略插件（开发者扩展）
-            </Text>
-            {externalPluginCount > 0 && (
-              <Tag bordered={false} color="blue" style={{ margin: 0, fontSize: 11 }}>
-                已挂载 {externalPluginCount} 个
-              </Tag>
-            )}
-          </Space>
-          <div>
-            <Text type="secondary" style={{ fontSize: 11.5 }}>
-              用于挂载非 HearthPilot 的第三方自定义算法（本地目录 / .zip / 远程 HTTP），挂载后可在主页决策模式切换。
-            </Text>
-          </div>
-        </div>
-        <Button
-          size="small"
-          icon={<PlugsConnected size={13} weight="bold" />}
-          onClick={() => setExternalModalOpen(true)}
-        >
-          管理外部策略
-        </Button>
-      </div>
-      <ExternalStrategyModal
-        open={externalModalOpen}
-        activeStrategyKey={activeStrategyKey}
-        disabled={automationBusy}
-        onClose={() => setExternalModalOpen(false)}
-        onSelectStrategy={onSelectExternalStrategy}
-        onRefreshStatus={onRefreshStatus}
-      />
       <Modal
         open={zipModalOpen}
         title="上传 HearthPilot 实验引擎压缩包 (.zip)"

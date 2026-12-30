@@ -601,7 +601,8 @@ class MatchCountersTracker:
             if my_ent is not None
             else 0
         )
-        if cls_u == "DEATHKNIGHT" or corpses_total > 0 or corpses_spent > 0:
+        has_corpse_card = any("尸体" in str(m.get("text") or "") for m in deck_metas)
+        if cls_u == "DEATHKNIGHT" or corpses_spent > 0 or has_corpse_card:
             avail = max(0, corpses_total - corpses_spent)
             items.append({
                 "key": "corpses",

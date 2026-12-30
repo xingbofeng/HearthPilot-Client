@@ -20,6 +20,7 @@ export interface TopDownBattlefieldLayout {
   oppDeck: Point2DPct;
   oppHand: Array<Point2DPct & { rotDeg: number }>;
   oppMinions: Point2DPct[];
+  oppSummonSlot: Point2DPct;
   myMinions: Point2DPct[];
   mySummonSlot: Point2DPct;
   myHero: Point2DPct;
@@ -34,16 +35,39 @@ export interface TopDownBattlefieldLayout {
 
 export interface TopDownCombatArc {
   kind: 'attack' | 'slam' | 'spell' | 'weapon' | 'power' | 'end_turn';
+  actor?: 'me' | 'opponent';
   label: string;
   from: Point2DPct;
   to: Point2DPct;
   sourceEntityKey?: string;
   targetEntityKey?: string;
   handIndex?: number;
+  oppHandIndex?: number;
   myMinionIndex?: number;
   oppMinionIndex?: number;
   damage?: number;
   cardId?: string;
+}
+
+export interface StepCombatMeta {
+  actor?: 'me' | 'opponent';
+  cardId?: string;
+  cardType?: string;
+}
+
+export function isOpponentStep(
+  step?: Pick<
+    SampleStepRecord,
+    'phase' | 'channel' | 'action_type' | 'action_text' | 'extra' | 'board'
+  > | null,
+): boolean {
+  if (!step) return false;
+  if (step.phase === 'OPP_ACTION' || step.channel === 'opponent') return true;
+  if (step.extra?.actor === 'opponent') return true;
+  if (String(step.action_type || '').toUpperCase().startsWith('OPP_')) return true;
+  if (String(step.action_text || '').trim().startsWith('对手')) return true;
+  if (step.board && step.board.is_my_turn === false && step.phase !== 'MULLIGAN') return true;
+  return false;
 }
 
 /**
@@ -72,6 +96,12 @@ export function computeTopDownBattlefieldLayout(
 
   const oppMinions = buildLane(oppBoard.length, 35.6);
   const myMinions = buildLane(myBoard.length, 56.2);
+
+  let oppSummonX = 48.2;
+  if (oppBoard.length > 0 && oppMinions.length > 0) {
+    const stepX = Math.min(7.5, 49.0 / Math.max(2, oppBoard.length + 1));
+    oppSummonX = Math.min(71.5, oppMinions[oppMinions.length - 1].x + stepX * 0.92);
+  }
 
   let summonX = 48.2;
   if (myBoard.length > 0 && myMinions.length > 0) {
@@ -109,6 +139,7 @@ export function computeTopDownBattlefieldLayout(
     oppDeck: { x: 83.0, y: 32.5 },
     oppHand,
     oppMinions,
+    oppSummonSlot: { x: Number(oppSummonX.toFixed(2)), y: 35.6 },
     myMinions,
     mySummonSlot: { x: Number(summonX.toFixed(2)), y: 56.2 },
     myHero: { x: 49.3, y: 75.0 },
@@ -159,20 +190,30 @@ export function resolveTopDownCombatArc(
   opp: SampleBoardSide | undefined,
   layout?: TopDownBattlefieldLayout,
   actionType?: string | null,
+  stepMeta?: StepCombatMeta,
 ): TopDownCombatArc | null {
   const raw = String(actionText || '').trim();
   const actType = String(actionType || '').trim().toUpperCase();
-  if (!raw && actType !== 'END_TURN') return null;
+  const isOppActor =
+    stepMeta?.actor === 'opponent' ||
+    actType.startsWith('OPP_') ||
+    raw.startsWith('对手');
+  if (!raw && actType !== 'END_TURN' && actType !== 'OPP_END_TURN') return null;
   for (const pat of PASSIVE_STEP_PATTERNS) {
     if (pat.test(raw)) return null;
   }
 
   const L = layout || computeTopDownBattlefieldLayout(me, opp);
 
-  if (actType === 'END_TURN' || /结束回合|\bend[\s_-]*turn\b/i.test(raw)) {
+  if (
+    actType === 'END_TURN' ||
+    actType === 'OPP_END_TURN' ||
+    /结束回合|\bend[\s_-]*turn\b/i.test(raw)
+  ) {
     return {
       kind: 'end_turn',
-      label: raw || '结束回合',
+      actor: isOppActor ? 'opponent' : 'me',
+      label: raw || (isOppActor ? '对手结束回合' : '结束回合'),
       from: L.endTurnBtn,
       to: L.endTurnBtn,
       targetEntityKey: 'end-turn',
@@ -189,6 +230,167 @@ export function resolveTopDownCombatArc(
   if (splitMatch) {
     sourceClause = splitMatch[1].trim();
     targetClause = splitMatch[2].trim();
+  }
+
+  // Opponent-turn combat, card play, weapon equip & hero power choreography (top -> bottom)
+  if (isOppActor) {
+    const oppResolveTarget = (
+      clause: string,
+      excludeName?: string,
+    ): {
+      pos: Point2DPct;
+      entityKey: string;
+      myMinionIndex?: number;
+      oppMinionIndex?: number;
+    } | null => {
+      const searchStr = clause.trim();
+      if (!searchStr) return null;
+      const filtered = excludeName ? searchStr.replace(excludeName, ' ') : searchStr;
+
+      const myHit = findNamedIndex(filtered, myBoard);
+      if (myHit && L.myMinions[myHit.index]) {
+        return {
+          pos: L.myMinions[myHit.index],
+          entityKey: `my-m-${myHit.index}`,
+          myMinionIndex: myHit.index,
+        };
+      }
+      const oppHit = findNamedIndex(filtered, oppBoard);
+      if (oppHit && L.oppMinions[oppHit.index]) {
+        return {
+          pos: L.oppMinions[oppHit.index],
+          entityKey: `opp-m-${oppHit.index}`,
+          oppMinionIndex: oppHit.index,
+        };
+      }
+      if (/敌方英雄|对方英雄|对面英雄|对手英雄/.test(filtered)) {
+        return { pos: L.oppHero, entityKey: 'opp-hero' };
+      }
+      // If a target name was specified (e.g. our hero name like "玛里苟斯" / "吉安娜") and isn't a minion, default to our hero!
+      return { pos: L.myHero, entityKey: 'my-hero' };
+    };
+
+    const oppHpName = String(opp?.hero_power?.name_zh || '').trim();
+    if (
+      actType === 'OPP_HERO_POWER' ||
+      /英雄技能/.test(sourceClause) ||
+      (oppHpName && oppHpName.length >= 2 && sourceClause.includes(oppHpName))
+    ) {
+      const tgt = targetClause ? oppResolveTarget(targetClause, oppHpName || undefined) : null;
+      const cls = String(opp?.hero_class || '').toUpperCase();
+      const powerDmg =
+        tgt && ['MAGE', 'HUNTER', 'DEMONHUNTER', 'DEATHKNIGHT', 'DRUID'].includes(cls)
+          ? 1
+          : undefined;
+      return {
+        kind: 'power',
+        actor: 'opponent',
+        label: raw,
+        from: L.oppPower,
+        to: tgt ? tgt.pos : L.centerArena,
+        sourceEntityKey: 'opp-power',
+        targetEntityKey: tgt?.entityKey,
+        myMinionIndex: tgt?.myMinionIndex,
+        oppMinionIndex: tgt?.oppMinionIndex,
+        damage: powerDmg,
+        cardId: stepMeta?.cardId || opp?.hero_power?.card_id,
+      };
+    }
+
+    if (actType === 'OPP_ATTACK' || /攻击|\battack\b/i.test(raw)) {
+      const oppMinionHit = findNamedIndex(sourceClause, oppBoard);
+      if (oppMinionHit && L.oppMinions[oppMinionHit.index]) {
+        const attacker = oppBoard[oppMinionHit.index];
+        const tgt = oppResolveTarget(targetClause, attacker.name_zh);
+        return {
+          kind: 'attack',
+          actor: 'opponent',
+          label: raw,
+          from: L.oppMinions[oppMinionHit.index],
+          to: tgt ? tgt.pos : L.myHero,
+          sourceEntityKey: `opp-m-${oppMinionHit.index}`,
+          targetEntityKey: tgt ? tgt.entityKey : 'my-hero',
+          oppMinionIndex: oppMinionHit.index,
+          myMinionIndex: tgt?.myMinionIndex,
+          damage: Math.max(1, Number(attacker.atk || 1)),
+        };
+      }
+      // Opponent Hero attack (weapon / Druid Shapeshift / DH claws)
+      const tgt = oppResolveTarget(targetClause);
+      const heroAtk = Math.max(1, Number(opp?.atk || opp?.weapon?.atk || 1));
+      return {
+        kind: 'attack',
+        actor: 'opponent',
+        label: raw,
+        from: L.oppHero,
+        to: tgt ? tgt.pos : L.myHero,
+        sourceEntityKey: 'opp-hero',
+        targetEntityKey: tgt ? tgt.entityKey : 'my-hero',
+        myMinionIndex: tgt?.myMinionIndex,
+        damage: heroAtk,
+      };
+    }
+
+    if (actType === 'OPP_USE_LOCATION' || /地标/.test(sourceClause)) {
+      const locHit = findNamedIndex(sourceClause, oppBoard);
+      const from =
+        locHit && L.oppMinions[locHit.index] ? L.oppMinions[locHit.index] : L.centerArena;
+      const tgt = targetClause ? oppResolveTarget(targetClause) : null;
+      return {
+        kind: 'spell',
+        actor: 'opponent',
+        label: raw,
+        from,
+        to: tgt ? tgt.pos : L.centerArena,
+        sourceEntityKey: locHit ? `opp-m-${locHit.index}` : undefined,
+        targetEntityKey: tgt?.entityKey,
+        myMinionIndex: tgt?.myMinionIndex,
+        cardId: stepMeta?.cardId,
+      };
+    }
+
+    // Opponent plays a card from top hand (minion slam / weapon equip / spell cast)
+    const oppHandIdx = L.oppHand.length > 0 ? Math.floor((L.oppHand.length - 1) / 2) : undefined;
+    const from: Point2DPct =
+      oppHandIdx !== undefined && L.oppHand[oppHandIdx]
+        ? { x: L.oppHand[oppHandIdx].x, y: L.oppHand[oppHandIdx].y }
+        : { x: 49.3, y: 4.0 };
+    const ctype = String(stepMeta?.cardType || '').toUpperCase();
+    const tgt = targetClause ? oppResolveTarget(targetClause) : null;
+    if (ctype === 'WEAPON') {
+      return {
+        kind: 'weapon',
+        actor: 'opponent',
+        label: raw,
+        from,
+        to: L.oppWeapon,
+        targetEntityKey: 'opp-weapon',
+        oppHandIndex: oppHandIdx,
+        cardId: stepMeta?.cardId,
+      };
+    }
+    if (tgt || ctype === 'SPELL' || ctype === 'SECRET' || /奥秘|幸运币|硬币/.test(raw)) {
+      return {
+        kind: 'spell',
+        actor: 'opponent',
+        label: raw,
+        from,
+        to: tgt ? tgt.pos : L.centerArena,
+        targetEntityKey: tgt?.entityKey,
+        myMinionIndex: tgt?.myMinionIndex,
+        oppHandIndex: oppHandIdx,
+        cardId: stepMeta?.cardId,
+      };
+    }
+    return {
+      kind: 'slam',
+      actor: 'opponent',
+      label: raw,
+      from,
+      to: L.oppSummonSlot,
+      oppHandIndex: oppHandIdx,
+      cardId: stepMeta?.cardId,
+    };
   }
 
   const resolveTarget = (
@@ -560,6 +762,8 @@ export interface SettledBoardResult {
   settledLayout: TopDownBattlefieldLayout;
   /** Indices in `settledMe.board` that newly entered play on this step */
   spawnedMyIndices: Set<number>;
+  /** Indices in `settledOpp.board` that newly entered play on this step */
+  spawnedOppIndices: Set<number>;
   /** Exact target point where a summoned minion lands in `settledLayout` */
   exactSlamPoint: Point2DPct | null;
   /** Minions killed by this step's attack/spell so they play a death-shatter animation */
@@ -669,6 +873,7 @@ export function computeSettledStepBoard(
       settledOpp: preOpp,
       settledLayout: L0,
       spawnedMyIndices: new Set(),
+      spawnedOppIndices: new Set(),
       exactSlamPoint: null,
       dyingMinions: [],
     };
@@ -688,6 +893,10 @@ export function computeSettledStepBoard(
       preMe?.board || [],
       sMe.board || [],
     );
+    const spawnedOppIndices = collectSpawnedIndices(
+      preOpp?.board || [],
+      sOpp.board || [],
+    );
     const dyingMinions = [
       ...collectKilledMinions(
         preOpp?.board || [],
@@ -705,9 +914,16 @@ export function computeSettledStepBoard(
 
     let exactSlamPoint: Point2DPct | null = null;
     if (arc.kind === 'slam') {
-      const firstSpawn = Array.from(spawnedMyIndices)[0];
-      if (firstSpawn !== undefined && sLayout.myMinions[firstSpawn]) {
-        exactSlamPoint = sLayout.myMinions[firstSpawn];
+      if (arc.actor === 'opponent') {
+        const firstOppSpawn = Array.from(spawnedOppIndices)[0];
+        if (firstOppSpawn !== undefined && sLayout.oppMinions[firstOppSpawn]) {
+          exactSlamPoint = sLayout.oppMinions[firstOppSpawn];
+        }
+      } else {
+        const firstSpawn = Array.from(spawnedMyIndices)[0];
+        if (firstSpawn !== undefined && sLayout.myMinions[firstSpawn]) {
+          exactSlamPoint = sLayout.myMinions[firstSpawn];
+        }
       }
     }
 
@@ -716,6 +932,7 @@ export function computeSettledStepBoard(
       settledOpp: sOpp,
       settledLayout: sLayout,
       spawnedMyIndices,
+      spawnedOppIndices,
       exactSlamPoint,
       dyingMinions,
     };
@@ -725,7 +942,105 @@ export function computeSettledStepBoard(
   const sMe = cloneSide(preMe);
   const sOpp = cloneSide(preOpp);
   const spawnedMyIndices = new Set<number>();
+  const spawnedOppIndices = new Set<number>();
   const dyingMinions: DyingMinionGhost[] = [];
+
+  if (arc.actor === 'opponent' && sOpp) {
+    const oppBoard = sOpp.board || [];
+    const myBoard = sMe?.board || [];
+    if (arc.kind === 'slam' || arc.kind === 'spell' || arc.kind === 'weapon') {
+      if ((sOpp.hand_count ?? 0) > 0) {
+        sOpp.hand_count = Math.max(0, (sOpp.hand_count || 0) - 1);
+      }
+      if (arc.kind === 'slam' && oppBoard.length < 7 && arc.cardId) {
+        const later = (nextStep?.board?.opponent?.board || []).find(
+          (m) => m.card_id === arc.cardId,
+        );
+        if (later) {
+          oppBoard.push({ ...later, slot: oppBoard.length + 1 });
+          spawnedOppIndices.add(oppBoard.length - 1);
+        }
+      }
+    } else if (arc.kind === 'attack') {
+      const dmg = Math.max(1, arc.damage ?? 1);
+      const attackerMinion =
+        arc.oppMinionIndex !== undefined ? oppBoard[arc.oppMinionIndex] : undefined;
+      if (arc.myMinionIndex !== undefined && myBoard[arc.myMinionIndex]) {
+        const targetMinion = myBoard[arc.myMinionIndex];
+        const counterAtk = Math.max(0, targetMinion.atk || 0);
+        if (targetMinion.divine_shield) targetMinion.divine_shield = false;
+        else targetMinion.hp = attackerMinion?.poisonous && dmg > 0 ? 0 : targetMinion.hp - dmg;
+        if (counterAtk > 0) {
+          if (attackerMinion) {
+            if (attackerMinion.divine_shield) attackerMinion.divine_shield = false;
+            else attackerMinion.hp = targetMinion.poisonous ? 0 : attackerMinion.hp - counterAtk;
+          } else {
+            const absorb = Math.min(sOpp.armor || 0, counterAtk);
+            sOpp.armor = (sOpp.armor || 0) - absorb;
+            sOpp.hp = (sOpp.hp ?? 30) - (counterAtk - absorb);
+          }
+        }
+      } else if (sMe && arc.targetEntityKey === 'my-hero') {
+        const absorb = Math.min(sMe.armor || 0, dmg);
+        sMe.armor = (sMe.armor || 0) - absorb;
+        sMe.hp = (sMe.hp ?? 30) - (dmg - absorb);
+      }
+      if (sMe && sMe.board) {
+        const nextMy: SampleBoardMinion[] = [];
+        sMe.board.forEach((m, idx) => {
+          if (m.hp <= 0) {
+            if (L0.myMinions[idx]) {
+              dyingMinions.push({
+                key: `my-die-${m.entity_id ?? `${m.card_id}-${idx}`}`,
+                minion: { ...(preMe?.board?.[idx] || m) },
+                pos: L0.myMinions[idx],
+                friendly: true,
+              });
+            }
+            if (m.reborn) nextMy.push({ ...m, hp: 1, reborn: false, divine_shield: false });
+          } else {
+            nextMy.push(m);
+          }
+        });
+        sMe.board = nextMy;
+      }
+      const nextOpp: SampleBoardMinion[] = [];
+      oppBoard.forEach((m, idx) => {
+        if (m.hp <= 0) {
+          if (L0.oppMinions[idx]) {
+            dyingMinions.push({
+              key: `opp-die-${m.entity_id ?? `${m.card_id}-${idx}`}`,
+              minion: { ...(preOpp?.board?.[idx] || m) },
+              pos: L0.oppMinions[idx],
+              friendly: false,
+            });
+          }
+          if (m.reborn) nextOpp.push({ ...m, hp: 1, reborn: false, divine_shield: false });
+        } else {
+          nextOpp.push(m);
+        }
+      });
+      sOpp.board = nextOpp;
+    }
+
+    const sLayout = computeTopDownBattlefieldLayout(sMe, sOpp);
+    let exactSlamPoint: Point2DPct | null = null;
+    if (arc.kind === 'slam') {
+      const firstOppSpawn = Array.from(spawnedOppIndices)[0];
+      if (firstOppSpawn !== undefined && sLayout.oppMinions[firstOppSpawn]) {
+        exactSlamPoint = sLayout.oppMinions[firstOppSpawn];
+      }
+    }
+    return {
+      settledMe: sMe,
+      settledOpp: sOpp,
+      settledLayout: sLayout,
+      spawnedMyIndices,
+      spawnedOppIndices,
+      exactSlamPoint,
+      dyingMinions,
+    };
+  }
 
   if (sMe) {
     const myHand = sMe.hand || [];
@@ -971,6 +1286,7 @@ export function computeSettledStepBoard(
     settledOpp: sOpp,
     settledLayout: sLayout,
     spawnedMyIndices,
+    spawnedOppIndices,
     exactSlamPoint,
     dyingMinions,
   };
@@ -1014,5 +1330,6 @@ export function formatPlayerRoundTooltip(rawTurn?: number | null, phase?: string
   if (round <= 0) {
     return '起手留牌阶段（TAG_TURN = 0）';
   }
-  return `我方第 ${round} 回合（底层半回合 TAG_TURN = ${raw}）`;
+  const sideLabel = phase === 'OPP_ACTION' ? '对手' : '我方';
+  return `${sideLabel}第 ${round} 回合（底层半回合 TAG_TURN = ${raw}）`;
 }

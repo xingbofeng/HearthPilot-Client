@@ -312,6 +312,7 @@ class SdkReadOnlyAdvisor:
         self._pending_revision: int = 0
         self._last_choice_seq_logged: int = 0
         self._reports: list[str] = []
+        self._opp_observer: Any = None
 
     def stop(self) -> None:
         self.stopped.set()
@@ -407,6 +408,19 @@ class SdkReadOnlyAdvisor:
         for line in lines:
             rec = log_op.parse_line(line)
             if rec is not None:
+                try:
+                    if self._opp_observer is None:
+                        from hpc_operator.telemetry.sample_library import (
+                            OpponentActionObserver,
+                            record_opponent_step,
+                        )
+
+                        self._opp_observer = OpponentActionObserver(
+                            on_action=lambda ev: record_opponent_step(event=ev, source_mode="readonly")
+                        )
+                    self._opp_observer.observe_before_update(self._state, rec)
+                except Exception:
+                    pass
                 update_state(self._state, rec)
         if start or any(line.endswith(" - CREATE_GAME") for line in lines):
             self.match = None

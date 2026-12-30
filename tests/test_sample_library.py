@@ -878,3 +878,51 @@ def test_hot_restart_resumes_incomplete_first_half_into_single_complete_match(tm
     assert any(s.get("winrate") == 57.2 for s in det["steps"])
     assert det["steps"][-1]["winrate"] == 66.4
     assert det["steps"][0]["turn"] <= 1
+
+
+def test_opponent_action_observer_captures_hidden_hand_play_attack_and_end_turn(tmp_path: Path) -> None:
+    """Power.log importer and OpponentActionObserver must capture opponent plays (resolved via SHOW_ENTITY), attacks & end turn."""
+    from hpc_operator.telemetry.sample_library.importer import (
+        find_create_game_offsets,
+        parse_power_log_game_slice,
+    )
+
+    src_fixture = REPO_ROOT / "tests" / "fixtures" / "standard_cthun_druid_match.power.log"
+    dst_log = tmp_path / "opp_turns.power.log"
+    lines_out: list[str] = []
+    injected = False
+    for raw in src_fixture.read_text(encoding="utf-8").splitlines():
+        if not injected and "TAG_CHANGE Entity=GameEntity tag=TURN value=7" in raw:
+            lines_out.extend(
+                [
+                    # Opponent (player=2) plays a hidden card from hand revealed via SHOW_ENTITY, then ends turn
+                    "D 23:00:14.9000000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=999 CardID=",
+                    "D 23:00:14.9000001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+                    "D 23:00:14.9000002 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+                    "D 23:00:15.0000000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=4 ",
+                    "D 23:00:15.0000001 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=0 ",
+                    "D 23:00:15.0000002 GameState.DebugPrintPower() - TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1 ",
+                    "D 23:00:15.1000000 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=[entityName=UNKNOWN ENTITY [cardType=INVALID] id=999 zone=HAND zonePos=1 cardId= player=2] EffectCardId=System.Collections.Generic.List`1[System.String] EffectIndex=0 Target=0 SubOption=-1 ",
+                    "D 23:00:15.1000001 GameState.DebugPrintPower() -     SHOW_ENTITY - Updating Entity=[entityName=UNKNOWN ENTITY [cardType=INVALID] id=999 zone=HAND zonePos=1 cardId= player=2] CardID=CS2_029",
+                    "D 23:00:15.1000002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+                    "D 23:00:15.1000003 GameState.DebugPrintPower() - BLOCK_END",
+                    "D 23:00:16.0000000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_END ",
+                ]
+            )
+            injected = True
+        lines_out.append(raw)
+    dst_log.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+
+    offs = find_create_game_offsets(dst_log, max_games=1)
+    assert offs
+    parsed = parse_power_log_game_slice(dst_log, offs[0][0], offs[0][1])
+    opp_steps = [s for s in parsed["steps"] if s.get("phase") == "OPP_ACTION"]
+    assert opp_steps, "Expected OPP_ACTION steps to be captured from Power.log"
+    play_steps = [s for s in opp_steps if s.get("action_type") == "OPP_PLAY_CARD"]
+    assert play_steps, "Expected hidden opponent hand card play to be captured"
+    assert play_steps[0]["extra"]["card_id"] == "CS2_029"
+    assert "对手打出" in play_steps[0]["action_text"]
+    assert "CS2_029" in parsed["opp_seen_cards"]
+    assert "CS2_029" not in parsed["played_cards"]
+    assert any(s.get("action_type") == "OPP_END_TURN" for s in opp_steps)
+

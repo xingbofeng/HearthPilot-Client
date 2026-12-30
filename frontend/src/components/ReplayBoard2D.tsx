@@ -16,6 +16,7 @@ import {
   formatPlayerRoundLong,
   formatPlayerRoundShort,
   formatPlayerRoundTooltip,
+  isOpponentStep,
   toPlayerRound,
 } from '../utils/replayTrajectory';
 import type { SampleMatchDetail, SampleStepRecord } from '../types';
@@ -64,6 +65,12 @@ export const ReplayBoard2D: React.FC<ReplayBoard2DProps> = ({
     });
     return out;
   }, [steps]);
+
+  const maxDropIdx = useMemo(() => {
+    const dropStep = detail.max_drop_step || 0;
+    if (dropStep <= 0) return -1;
+    return steps.findIndex((s) => s.step_index === dropStep);
+  }, [detail.max_drop_step, steps]);
 
   const navPool = useMemo(() => {
     if (onlySwingSteps && swingIndices.length > 0) return swingIndices;
@@ -243,10 +250,11 @@ export const ReplayBoard2D: React.FC<ReplayBoard2DProps> = ({
     step.lethal || (oppEffHp > 0 && !oppHasTaunt && myReadyAtk >= oppEffHp),
   );
 
-  const recommended = step.candidates?.[0]?.action || '';
+  const isOppCurrentStep = isOpponentStep(step);
+  const recommended = isOppCurrentStep ? '' : step.candidates?.[0]?.action || '';
   const actual = step.action_text || '';
-  const hasDivergence = isStepDivergent(step);
-  const topCandidates = (step.candidates || []).slice(0, 3);
+  const hasDivergence = !isOppCurrentStep && isStepDivergent(step);
+  const topCandidates = isOppCurrentStep ? [] : (step.candidates || []).slice(0, 3);
 
   // Scrubber SVG geometry (never empty — renders winrate curve OR board tempo bars!)
   const chartW = 680;
@@ -363,6 +371,22 @@ export const ReplayBoard2D: React.FC<ReplayBoard2DProps> = ({
                 { value: 2.0, label: '2.0x' },
               ]}
             />
+            {maxDropIdx > 0 && (
+              <Tooltip title="一键跳到本局最大胜率波动步">
+                <Button
+                  size="small"
+                  icon={<Warning size={13} />}
+                  disabled={safeIdx === maxDropIdx}
+                  onClick={() => {
+                    setPlaying(false);
+                    setOnlySwingSteps(false);
+                    onSelectStep(maxDropIdx);
+                  }}
+                >
+                  最大波动步 (#{maxDropIdx + 1})
+                </Button>
+              </Tooltip>
+            )}
             {swingIndices.length > 0 && (
               <Button
                 size="small"
@@ -597,7 +621,9 @@ export const ReplayBoard2D: React.FC<ReplayBoard2DProps> = ({
 
             <div className={`hs-r2d-box ${hasDivergence ? 'is-warn' : 'is-actual'}`}>
               <div className="hs-r2d-box-top">
-                <span className="hs-r2d-box-lbl">实盘执行</span>
+                <span className="hs-r2d-box-lbl">
+                  {isOppCurrentStep ? '对手回合实盘动作' : '实盘执行'}
+                </span>
                 {typeof step.winrate === 'number' && (
                   <span className="hs-r2d-box-badge">
                     胜率 {step.winrate.toFixed(1)}%
@@ -611,7 +637,11 @@ export const ReplayBoard2D: React.FC<ReplayBoard2DProps> = ({
               <div className="hs-r2d-box-val">{actual || '状态观测 / 等待'}</div>
             </div>
 
-            {recommended ? (
+            {isOppCurrentStep ? (
+              <div className="hs-r2d-offline-tip">
+                对手回合行动轨迹（由 Power.log 自动捕获并还原敌方出牌与攻击动画）
+              </div>
+            ) : recommended ? (
               <div className="hs-r2d-box is-rec">
                 <div className="hs-r2d-box-top">
                   <span className="hs-r2d-box-lbl">
@@ -706,11 +736,12 @@ export const ReplayBoard2D: React.FC<ReplayBoard2DProps> = ({
             <div className="hs-r2d-step-feed">
               {feedRows.map(({ s, idx }) => {
                 const isActive = idx === safeIdx;
+                const isOppRow = isOpponentStep(s);
                 const delta = typeof s.winrate_delta === 'number' ? s.winrate_delta : 0;
-                const divergent = isStepDivergent(s);
-                const isDrop = delta <= -10;
+                const divergent = !isOppRow && isStepDivergent(s);
+                const isDrop = !isOppRow && delta <= -10;
                 const isBackfilledStep =
-                  detail.channel !== 'offline_import' && s.channel === 'offline_import';
+                  !isOppRow && detail.channel !== 'offline_import' && s.channel === 'offline_import';
                 return (
                   <div
                     key={s.step_index ?? idx}
@@ -720,6 +751,11 @@ export const ReplayBoard2D: React.FC<ReplayBoard2DProps> = ({
                     className={`hs-r2d-feed-row ${isActive ? 'is-active' : ''} ${
                       isDrop ? 'is-drop' : ''
                     }`}
+                    style={
+                      isOppRow && !isActive
+                        ? { background: 'rgba(239, 68, 68, 0.05)' }
+                        : undefined
+                    }
                     onClick={() => {
                       setPlaying(false);
                       onSelectStep(idx);
@@ -741,7 +777,14 @@ export const ReplayBoard2D: React.FC<ReplayBoard2DProps> = ({
                       {s.action_text || '局面观测'}
                     </span>
                     <span className="hs-r2d-feed-tag">
-                      {isDrop ? (
+                      {isOppRow ? (
+                        <span
+                          className="tag-neutral"
+                          style={{ color: '#dc2626', background: 'rgba(239, 68, 68, 0.12)' }}
+                        >
+                          敌方
+                        </span>
+                      ) : isDrop ? (
                         <span className="tag-drop">
                           <Warning size={11} weight="fill" /> {delta.toFixed(1)}%
                         </span>

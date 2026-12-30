@@ -367,6 +367,7 @@ class DeckTrackerEngine:
         self._going_first: Optional[bool] = None
         self._my_hero_class: str = ""
         self._oppo_hero_class: str = ""
+        self._last_oppo_archetype: str = ""
         self._my_hero_power_cid: str = ""
         self._oppo_hero_power_cid: str = ""
         self._mulligan_entity_ids: list[str] = []
@@ -1276,6 +1277,7 @@ class DeckTrackerEngine:
             return
         self._match_recorded = True
         self._sync_heroes(log_state)
+        self._opponent.sync_from_state(log_state)
         gt = str(getattr(log_state, "game_type", "") or "").upper()
         game_mode = _classify_game_mode(gt)
         is_arena = game_mode == "arena"
@@ -1288,6 +1290,7 @@ class DeckTrackerEngine:
                 seen_card_counts=self._opponent.original_seen_card_counts(),
                 format_type=str(getattr(log_state, "format_type", "") or ""),
             )
+        cached_arch = str(getattr(self, "_last_oppo_archetype", "") or "")
         record = {
             "match_key": f"{getattr(log_state, 'session_id', 's')}:{getattr(log_state, 'game_generation', 0)}",
             "played_at": time.time(),
@@ -1298,7 +1301,7 @@ class DeckTrackerEngine:
             "oppo_class": self._oppo_hero_class or "UNKNOWN",
             "deck_name": self._deck_name,
             "deck_code": self._deck_code,
-            "oppo_archetype": str((pred or {}).get("name") or ""),
+            "oppo_archetype": str((pred or {}).get("name") or cached_arch),
             "result": playstate,
             "going_first": self._going_first,
             "turns": max(1, (int(getattr(log_state, "game_num_turns_in_play", 1) or 1) + 1) // 2),
@@ -1905,6 +1908,8 @@ class DeckTrackerEngine:
                 seen_card_counts=self._opponent.original_seen_card_counts(),
                 format_type=ft,
             )
+            if isinstance(archetype_pred, dict) and archetype_pred.get("name"):
+                self._last_oppo_archetype = str(archetype_pred["name"])
             if isinstance(archetype_pred, dict) and archetype_pred.get("predicted_deck") and oppo_deck_injected_rows:
                 injected_pred = [
                     {

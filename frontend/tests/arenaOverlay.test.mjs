@@ -58,7 +58,7 @@ test('draft overlay preserves per-source scores alongside weighted total score',
     },
   }, []);
   assert.equal(view?.kind, 'arena');
-  assert.equal(view.dockRight, true);
+  assert.equal(view.dockRight, false);
   assert.equal(view.cards[0].final_score, 82.4);
   assert.deepEqual(
     view.cards[0].source_scores?.map((s) => [s.key, s.short_label, s.score, s.active]),
@@ -243,7 +243,7 @@ test('arena post-draft phases (READY_UP / MATCHING / POST_GAME / REWARDS) keep s
   }
 });
 
-test('live Arena combat with HSBox DOM routes to match overlay, docks right, shows box winrate, and ignores draft logs', () => {
+test('live Arena combat with HSBox DOM routes to match overlay, docks left like macOS, shows box winrate, and ignores draft logs', () => {
   const logs = [
     { level: 'INFO', t: '11:00:01', msg: '[策略推荐][竞技场] CARD_PICK 第 30 抓：★[1]火球术(65.0) → 推荐「火球术」' },
     { level: 'INFO', t: '11:00:10', msg: '[执行][竞技场] 点击「开始」进入第 1 局竞技场匹配 (1050, 885)' },
@@ -280,7 +280,7 @@ test('live Arena combat with HSBox DOM routes to match overlay, docks right, sho
   assert.equal(view?.kind, 'match');
   assert.equal(view.arena, true);
   assert.equal(view.stopAfterGame, true);
-  assert.equal(view.dockRight, true);
+  assert.equal(view.dockRight, false);
   assert.equal(view.deck, '竞技场 · 法师 · 盒子 DOM');
   assert.equal(view.plan.winProb, 64.2);
   assert.deepEqual(view.plan.steps, ['打出 2 号位随从']);

@@ -9,6 +9,7 @@ import {
   computeSettledStepBoard,
   computeTopDownBattlefieldLayout,
   formatPlayerRoundLong,
+  isOpponentStep,
   resolveTopDownCombatArc,
   toPlayerRound,
   type DyingMinionGhost,
@@ -278,6 +279,7 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
   const vfxCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const entityDomRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevTurnRef = useRef<number | null>(null);
+  const prevSideRef = useRef<'me' | 'opponent' | null>(null);
   const prevMatchIdRef = useRef<string>('');
 
   const setEntityRef = useCallback(
@@ -308,15 +310,30 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
     [preMe, preOpp],
   );
 
-  const recommendedText = step.candidates?.[0]?.action || '';
+  const isOppStep = isOpponentStep(step);
+  const recommendedText = isOppStep ? '' : step.candidates?.[0]?.action || '';
   const actualText = step.action_text || '';
   const hasDivergence = Boolean(
-    recommendedText && actualText && recommendedText.trim() !== actualText.trim(),
+    !isOppStep && recommendedText && actualText && recommendedText.trim() !== actualText.trim(),
   );
 
   const rawActualArc = useMemo(
-    () => resolveTopDownCombatArc(actualText, preMe, preOpp, preLayout, step.action_type),
-    [actualText, preLayout, preMe, preOpp, step.action_type],
+    () =>
+      resolveTopDownCombatArc(actualText, preMe, preOpp, preLayout, step.action_type, {
+        actor: isOppStep ? 'opponent' : 'me',
+        cardId: step.extra?.card_id,
+        cardType: step.extra?.card_type,
+      }),
+    [
+      actualText,
+      isOppStep,
+      preLayout,
+      preMe,
+      preOpp,
+      step.action_type,
+      step.extra?.card_id,
+      step.extra?.card_type,
+    ],
   );
 
   const settled = useMemo(
@@ -362,11 +379,16 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
 
     const sameMatch = prevMatchIdRef.current === detail.match_id;
     const prevTurn = sameMatch ? prevTurnRef.current : null;
+    const prevSide = sameMatch ? prevSideRef.current : null;
     const curRound = toPlayerRound(step.turn, step.phase);
+    const curSide: 'me' | 'opponent' = isOppStep ? 'opponent' : 'me';
     prevMatchIdRef.current = detail.match_id;
     prevTurnRef.current = curRound;
+    prevSideRef.current = curSide;
     const turnChanged =
-      prevTurn !== null && curRound > 0 && curRound !== prevTurn;
+      prevTurn !== null &&
+      curRound > 0 &&
+      (curRound !== prevTurn || (prevSide !== null && prevSide !== curSide));
 
     // Start step in pre-impact stage (card lifts out of hand immediately if card play!)
     setIsSettled(!actualArc || actualArc.kind === 'end_turn');
@@ -377,17 +399,19 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
     setManaRefillPulse(false);
 
     if (actualArc?.kind !== 'end_turn') {
-      setEndTurnPhase('idle');
+      setEndTurnPhase(isOppStep ? 'flipped' : 'idle');
     }
 
     if (turnChanged && actualArc?.kind !== 'end_turn') {
       setTurnBanner({
-        kind: 'start',
-        title: formatPlayerRoundLong(step.turn, step.phase),
-        subtitle: `法力水晶充能 ${preMe?.mana ?? 0}/${preMe?.max_mana ?? 0} · 我方行动`,
+        kind: isOppStep ? 'end' : 'start',
+        title: isOppStep ? '对手回合' : formatPlayerRoundLong(step.turn, step.phase),
+        subtitle: isOppStep
+          ? `${formatPlayerRoundLong(step.turn, step.phase)} · 敌方行动中`
+          : `法力水晶充能 ${preMe?.mana ?? 0}/${preMe?.max_mana ?? 0} · 我方行动`,
         key: Date.now(),
       });
-      setManaRefillPulse(true);
+      setManaRefillPulse(!isOppStep);
       timers.push(
         window.setTimeout(() => {
           if (!disposed) {
@@ -898,7 +922,11 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
             false,
           );
           if (actualArc.kind === 'weapon') {
-            triggerTargetJolt('my-weapon', 0, 12);
+            triggerTargetJolt(
+              actualArc.actor === 'opponent' ? 'opp-weapon' : 'my-weapon',
+              0,
+              actualArc.actor === 'opponent' ? -12 : 12,
+            );
           }
           startLoop();
         }, 640),
@@ -935,32 +963,37 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
     }
     // 4. END TURN: Mechanical Lever Press -> 180° Drum Flip -> Battle-Line Wave + Turn Banner
     else if (actualArc.kind === 'end_turn') {
+      const oppEnding = actualArc.actor === 'opponent';
       setEndTurnPhase('pressing');
       chargeRing = {
         x: toPx.x,
         y: toPx.y,
         startMs: performance.now(),
         durMs: 260,
-        color: '#fde047',
+        color: oppEnding ? '#38bdf8' : '#fde047',
       };
       startLoop();
 
       timers.push(
         window.setTimeout(() => {
           if (disposed) return;
-          setEndTurnPhase('flipped');
+          setEndTurnPhase(oppEnding ? 'idle' : 'flipped');
           setTurnWaveKey(Date.now());
           setTurnBanner({
-            kind: 'end',
-            title: '回合结束',
-            subtitle: `${formatPlayerRoundLong(step.turn, step.phase)}行动完毕 · 移交对手回合`,
+            kind: oppEnding ? 'start' : 'end',
+            title: oppEnding ? '对手回合结束' : '回合结束',
+            subtitle: oppEnding
+              ? `${formatPlayerRoundLong(step.turn, step.phase)}对手行动完毕 · 轮到我方回合`
+              : `${formatPlayerRoundLong(step.turn, step.phase)}行动完毕 · 移交对手回合`,
             key: Date.now(),
           });
           triggerScreenShake(6.5, 380);
           spawnImpactExplosion(
             toPx.x,
             toPx.y,
-            ['#fde047', '#34d399', '#f59e0b', '#ffffff'],
+            oppEnding
+              ? ['#38bdf8', '#fde047', '#34d399', '#ffffff']
+              : ['#fde047', '#34d399', '#f59e0b', '#ffffff'],
             32,
             78,
             false,
@@ -986,11 +1019,13 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
   }, [
     actualArc,
     detail.match_id,
+    isOppStep,
     preMe?.hand,
     preMe?.mana,
     preMe?.max_mana,
     resetSignal,
     settled.dyingMinions,
+    step.phase,
     step.step_index,
     step.turn,
   ]);
@@ -998,7 +1033,16 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
   // Select active board state (`isSettled` shows true post-action minions/weapons/HP; pre-impact already removes lifted card from hand!)
   const isCardLiftingFromHand =
     !isSettled &&
+    actualArc?.actor !== 'opponent' &&
     actualArc?.handIndex !== undefined &&
+    (actualArc.kind === 'slam' ||
+      actualArc.kind === 'weapon' ||
+      actualArc.kind === 'spell');
+
+  const isCardLiftingFromOppHand =
+    !isSettled &&
+    actualArc?.actor === 'opponent' &&
+    actualArc?.oppHandIndex !== undefined &&
     (actualArc.kind === 'slam' ||
       actualArc.kind === 'weapon' ||
       actualArc.kind === 'spell');
@@ -1020,34 +1064,57 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
 
   const displayLayout = useMemo(() => {
     if (isSettled) return settled.settledLayout;
-    // When `boardParting` activates at 170ms during `slam`, shift existing friendly minions aside to open the landing gap!
+    // When `boardParting` activates at 170ms during `slam`, shift existing minions aside to open the landing gap!
     const base = computeTopDownBattlefieldLayout(
       { ...(preMe || ({} as any)), hand: displayMyHand },
       preOpp,
     );
-    if (boardParting && actualArc?.kind === 'slam' && settled.settledMe) {
-      const preList = preMe?.board || [];
-      const postList = settled.settledMe.board || [];
-      if (postList.length > preList.length) {
-        const partedPos: Point2DPct[] = [];
-        let postCursor = 0;
-        for (let i = 0; i < preList.length; i++) {
-          while (
-            postCursor < postList.length &&
-            settled.spawnedMyIndices.has(postCursor)
-          ) {
+    if (boardParting && actualArc?.kind === 'slam') {
+      if (actualArc.actor === 'opponent' && settled.settledOpp) {
+        const preList = preOpp?.board || [];
+        const postList = settled.settledOpp.board || [];
+        if (postList.length > preList.length) {
+          const partedPos: Point2DPct[] = [];
+          let postCursor = 0;
+          for (let i = 0; i < preList.length; i++) {
+            while (
+              postCursor < postList.length &&
+              settled.spawnedOppIndices.has(postCursor)
+            ) {
+              postCursor++;
+            }
+            partedPos.push(
+              settled.settledLayout.oppMinions[postCursor] || base.oppMinions[i],
+            );
             postCursor++;
           }
-          partedPos.push(
-            settled.settledLayout.myMinions[postCursor] || base.myMinions[i],
-          );
-          postCursor++;
+          return { ...base, oppMinions: partedPos };
         }
-        return { ...base, myMinions: partedPos };
+      } else if (settled.settledMe) {
+        const preList = preMe?.board || [];
+        const postList = settled.settledMe.board || [];
+        if (postList.length > preList.length) {
+          const partedPos: Point2DPct[] = [];
+          let postCursor = 0;
+          for (let i = 0; i < preList.length; i++) {
+            while (
+              postCursor < postList.length &&
+              settled.spawnedMyIndices.has(postCursor)
+            ) {
+              postCursor++;
+            }
+            partedPos.push(
+              settled.settledLayout.myMinions[postCursor] || base.myMinions[i],
+            );
+            postCursor++;
+          }
+          return { ...base, myMinions: partedPos };
+        }
       }
     }
     return base;
   }, [
+    actualArc?.actor,
     actualArc?.kind,
     boardParting,
     displayMyHand,
@@ -1056,7 +1123,9 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
     preOpp,
     settled.settledLayout,
     settled.settledMe,
+    settled.settledOpp,
     settled.spawnedMyIndices,
+    settled.spawnedOppIndices,
   ]);
 
   const oppSecretsCount =
@@ -1202,20 +1271,23 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
 
         {/* 2. Opponent Top-Edge Fanned Card Backs */}
         <div className="hs-bf-opp-hand-layer">
-          {displayLayout.oppHand.map((pos, i) => (
-            <div
-              key={`oh-${i}`}
-              className="hs-bf-cardback"
-              style={{
-                left: `${pos.x}%`,
-                top: `${pos.y}%`,
-                transform: `translate(-50%, -42%) rotate(${pos.rotDeg}deg)`,
-              }}
-            >
-              <div className="hs-bf-cardback-swirl" />
-              <span className="hs-bf-cardback-idx">#{i + 1}</span>
-            </div>
-          ))}
+          {displayLayout.oppHand.map((pos, i) => {
+            if (isCardLiftingFromOppHand && actualArc?.oppHandIndex === i) return null;
+            return (
+              <div
+                key={`oh-${i}`}
+                className="hs-bf-cardback"
+                style={{
+                  left: `${pos.x}%`,
+                  top: `${pos.y}%`,
+                  transform: `translate(-50%, -42%) rotate(${pos.rotDeg}deg)`,
+                }}
+              >
+                <div className="hs-bf-cardback-swirl" />
+                <span className="hs-bf-cardback-idx">#{i + 1}</span>
+              </div>
+            );
+          })}
         </div>
 
         {/* 3. Right-Wall Vertical Deck Spine Slots */}
@@ -1352,7 +1424,11 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
         {displayOpp?.weapon ? (
           <div
             ref={setEntityRef('opp-weapon')}
-            className="hs-bf-medallion is-weapon"
+            className={`hs-bf-medallion is-weapon ${
+              isSettled && actualArc?.kind === 'weapon' && actualArc.actor === 'opponent'
+                ? 'is-spawning'
+                : ''
+            }`}
             style={{
               left: `${displayLayout.oppWeapon.x}%`,
               top: `${displayLayout.oppWeapon.y}%`,
@@ -1563,13 +1639,14 @@ export const ReplaySandtable3D: React.FC<ReplaySandtable3DProps> = ({
               : m.max_hp && m.hp > m.max_hp
                 ? 'buffed'
                 : 'normal';
+          const isOppJustSpawned = isSettled && settled.spawnedOppIndices.has(i);
           return (
             <div
               key={oppStableKeys[i]}
               ref={setEntityRef(`opp-m-${i}`)}
               className={`hs-bf-minion is-opp ${m.taunt ? 'has-taunt' : ''} ${
-                m.frozen ? 'is-frozen' : ''
-              } ${m.stealth ? 'is-stealth' : ''} ${
+                isOppJustSpawned ? 'is-spawning' : ''
+              } ${m.frozen ? 'is-frozen' : ''} ${m.stealth ? 'is-stealth' : ''} ${
                 aiArc?.oppMinionIndex === i ? 'is-ai-target' : ''
               }`}
               style={{ left: `${pos.x}%`, top: `${pos.y}%` }}

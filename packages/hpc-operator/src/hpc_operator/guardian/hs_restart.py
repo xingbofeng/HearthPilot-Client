@@ -198,6 +198,7 @@ def launch_hearthstone_direct(
     find_exe: Optional[Callable[[str], Optional[Path]]] = None,
     opener: Optional[Callable[[str], None]] = None,
     spawner: Optional[Callable[[list[str]], Any]] = None,
+    prefer_client_exe: bool = False,
 ) -> dict:
     """通过战网直接拉起《炉石传说》（若战网未开则由战网同步启动）。"""
     if _IS_MACOS:
@@ -247,7 +248,15 @@ def launch_hearthstone_direct(
 
     exe = (find_exe or find_battlenet_executable)(log_root)
     if exe is not None:
-        cmd = [str(exe), "--exec=launch WTCG"]
+        target_exe = exe
+        # When Battle.net is already warm on Windows, invoking `Battle.net.exe` directly
+        # delivers `--exec=launch WTCG` straight to the running client IPC instead of going
+        # through `Battle.net Launcher.exe` (which frequently drops the arg during cold boot).
+        if prefer_client_exe and target_exe.name.lower() == "battle.net launcher.exe":
+            sibling = target_exe.parent / "Battle.net.exe"
+            if sibling.is_file():
+                target_exe = sibling
+        cmd = [str(target_exe), "--exec=launch WTCG"]
         try:
             if spawner is not None:
                 spawner(cmd)
@@ -257,7 +266,7 @@ def launch_hearthstone_direct(
                 )
                 subprocess.Popen(
                     cmd,
-                    cwd=str(exe.parent),
+                    cwd=str(target_exe.parent),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -266,11 +275,11 @@ def launch_hearthstone_direct(
                 )
             return {
                 "ok": True,
-                "exe_path": str(exe),
+                "exe_path": str(target_exe),
                 "message": "已通过战网拉起《炉石传说》，请稍候游戏窗口启动。",
             }
         except Exception as exc:
-            return {"ok": False, "exe_path": str(exe), "error": f"通过战网拉起炉石失败：{exc}"}
+            return {"ok": False, "exe_path": str(target_exe), "error": f"通过战网拉起炉石失败：{exc}"}
     try:
         (opener or _default_opener)("battlenet://WTCG")
         return {
@@ -284,6 +293,122 @@ def launch_hearthstone_direct(
             "exe_path": "",
             "error": f"未找到战网启动器且协议拉起失败：{exc}",
         }
+
+
+def followup_launch_hearthstone_when_battlenet_ready(
+    log_root: str = "",
+    *,
+    is_hs_running: Optional[Callable[[], Optional[bool]]] = None,
+    hs_window_ready: Optional[Callable[[], bool]] = None,
+    bnet_window_ready: Optional[Callable[[], bool]] = None,
+    launch_direct: Optional[Callable[..., dict]] = None,
+    focus_hs: Optional[Callable[[], Any]] = None,
+    logger: Optional[Callable[[str], None]] = None,
+    timeout: float = 75.0,
+    settle_after_bnet: float = 3.0,
+    warm_grace: float = 6.0,
+    bnet_ready_fallback: float = 15.0,
+    retry_interval: float = 7.0,
+    max_retries: int = 4,
+    poll_interval: float = 1.0,
+    sleeper: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> dict:
+    """Wait for cold-starting Battle.net to become ready, then re-dispatch `--exec=launch WTCG`.
+
+    On Windows, invoking `Battle.net Launcher.exe --exec=launch WTCG` when Battle.net is not
+    yet running boots Battle.net but frequently drops the `--exec=launch WTCG` command before
+    the Battle.net IPC listener is ready, forcing users to click launch a second time.
+    This follow-up loop eliminates the second click while immediately exiting with 0 retries
+    if Hearthstone already started from the initial command.
+    """
+    hs_probe = is_hs_running or _process_running
+    direct_fn = launch_direct or launch_hearthstone_direct
+
+    def _log(msg: str) -> None:
+        if logger is not None:
+            try:
+                logger(msg)
+            except Exception:
+                pass
+
+    def _hs_up() -> bool:
+        try:
+            if hs_window_ready is not None and hs_window_ready():
+                return True
+        except Exception:
+            pass
+        try:
+            if hs_probe() is True:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _bnet_up() -> bool:
+        if bnet_window_ready is None:
+            return True
+        try:
+            return bool(bnet_window_ready())
+        except Exception:
+            return False
+
+    start_ts = monotonic()
+    deadline = start_ts + max(1.0, float(timeout))
+    initially_warm = _bnet_up()
+    bnet_ready_at: Optional[float] = start_ts if initially_warm else None
+    retries = 0
+    next_retry_at: Optional[float] = (
+        start_ts + max(0.0, float(warm_grace)) if initially_warm else None
+    )
+
+    while monotonic() < deadline:
+        if _hs_up():
+            if focus_hs is not None:
+                try:
+                    focus_hs()
+                except Exception:
+                    pass
+            return {"ok": True, "retries": retries, "message": "《炉石传说》已启动。"}
+
+        now = monotonic()
+        if bnet_ready_at is None:
+            if _bnet_up():
+                bnet_ready_at = now
+                next_retry_at = now + max(0.0, float(settle_after_bnet))
+                _log("检测到战网客户端已就绪，稍候自动补发《炉石传说》启动指令……")
+            elif float(bnet_ready_fallback) > 0 and (now - start_ts) >= float(bnet_ready_fallback):
+                # Fallback if Battle.net launched minimized to tray or with an unrecognized window title.
+                bnet_ready_at = now
+                next_retry_at = now
+                _log("等待战网窗口超时（可能已最小化到托盘），尝试自动补发《炉石传说》启动指令……")
+        if bnet_ready_at is not None:
+            if next_retry_at is None:
+                next_retry_at = bnet_ready_at + max(0.0, float(settle_after_bnet))
+            if now >= next_retry_at and retries < max(0, int(max_retries)):
+                retries += 1
+                next_retry_at = now + max(1.0, float(retry_interval))
+                prefer_client = (retries % 2 == 1)
+                _log(f"战网已就绪但炉石尚未拉起，正在自动补发启动指令（第 {retries}/{max_retries} 次）……")
+                try:
+                    direct_fn(log_root, prefer_client_exe=prefer_client)
+                except TypeError:
+                    try:
+                        direct_fn(log_root)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+        sleeper(max(0.05, float(poll_interval)))
+
+    if _hs_up():
+        return {"ok": True, "retries": retries, "message": "《炉石传说》已启动。"}
+    return {
+        "ok": False,
+        "retries": retries,
+        "error": f"等待 {float(timeout):.0f}s 后仍未检测到《炉石传说》启动（已自动补发 {retries} 次）。",
+    }
 
 
 def _bundle_or_file_exists(path: Path) -> bool:

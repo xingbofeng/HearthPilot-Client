@@ -69,6 +69,17 @@ def clamp_width(width: int) -> int:
 def _hwnd(hwnd: Optional[int] = None) -> int:
     if hwnd:
         return int(hwnd)
+    if sys.platform == "win32":
+        try:
+            import win32gui
+
+            for title in ("炉石传说", "《爐石戰記》", "Hearthstone"):
+                h = win32gui.FindWindow(None, title)
+                if h:
+                    return int(h)
+            return 0
+        except Exception:
+            pass
     try:
         from hpc_operator.viewport.get_screen import get_HS_hwnd
 

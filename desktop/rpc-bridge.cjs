@@ -31,6 +31,16 @@ class RpcBridge {
     return Boolean(this.proc && this.ready && this.proc.exitCode === null);
   }
 
+  _failPendingAll(reason, code = '') {
+    for (const [, entry] of this._pending.entries()) {
+      clearTimeout(entry.timer);
+      const err = new Error(reason);
+      if (code) err.code = code;
+      entry.reject(err);
+    }
+    this._pending.clear();
+  }
+
   async start({ projectRoot, cmd, args, env, timeoutMs = 25000, onUnexpectedExit = null }) {
     if (this.isRunning() && this.projectRoot === projectRoot) {
       return this.getInfo();
@@ -67,14 +77,6 @@ class RpcBridge {
           )
         );
       }, timeoutMs);
-
-      const failPendingAll = (reason) => {
-        for (const [, entry] of this._pending.entries()) {
-          clearTimeout(entry.timer);
-          entry.reject(new Error(reason));
-        }
-        this._pending.clear();
-      };
 
       const handleLine = (line) => {
         const trimmed = line.trim();
@@ -143,7 +145,7 @@ class RpcBridge {
       child.on('error', (err) => {
         this.ready = false;
         if (this.proc === child) this.proc = null;
-        failPendingAll(`桌面引擎启动失败: ${err.message}`);
+        this._failPendingAll(`桌面引擎启动失败: ${err.message}`, 'RPC_START_FAILED');
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -155,7 +157,7 @@ class RpcBridge {
         this.ready = false;
         if (this.proc === child) this.proc = null;
         const tail = this.stderrBuf ? `\n${this.stderrBuf.slice(-2000)}` : '';
-        failPendingAll(`桌面引擎已退出 (code=${code}, signal=${sig || 'none'})${tail}`);
+        this._failPendingAll(`桌面引擎已退出 (code=${code}, signal=${sig || 'none'})${tail}`, 'RPC_EXITED');
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -246,7 +248,14 @@ class RpcBridge {
     });
   }
 
-  async stop({ forceKillProcessTree, hardKillIfStillAlive, isPidAlive, keepIntent = false, timeoutMs = 2000 } = {}) {
+  async stop({
+    forceKillProcessTree,
+    hardKillIfStillAlive,
+    isPidAlive,
+    keepIntent = false,
+    timeoutMs = 2000,
+    reason = '桌面引擎已停止',
+  } = {}) {
     const child = this.proc;
     const targetPid = this.groupPid || this.pid || (child && child.pid) || 0;
     const serverPid = this.pid || targetPid;
@@ -273,6 +282,7 @@ class RpcBridge {
     }
 
     this.ready = false;
+    this._failPendingAll(reason, 'RPC_STOPPED');
     try {
       if (child && child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
         child.stdin.end();
@@ -332,11 +342,7 @@ class RpcBridge {
       });
     }
 
-    for (const [, entry] of this._pending.entries()) {
-      clearTimeout(entry.timer);
-      entry.reject(new Error('桌面引擎已停止'));
-    }
-    this._pending.clear();
+    this._failPendingAll(reason, 'RPC_STOPPED');
     this.proc = null;
     this.ready = false;
     this.pid = 0;

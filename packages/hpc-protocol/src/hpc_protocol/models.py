@@ -754,6 +754,116 @@ class GameObservation:
             metadata=dict(data.get("metadata") or {}),
         )
 
+    def build_tactical_hints(self) -> dict[str, Any]:
+        """Compute deterministic <0.1ms tactical arithmetic (lethal, threat, spell power, Coin, overdraw)."""
+        me = self.me
+        opp = self.opponent
+        my_hp = int(me.hero.health + me.hero.armor) if (me and me.hero) else 30
+        opp_hp = int(opp.hero.health + opp.hero.armor) if (opp and opp.hero) else 30
+
+        my_ready_face_atk = 0
+        my_ready_all_atk = 0
+        my_spell_power = 0
+        if me is not None:
+            for m in me.board:
+                if not m.dormant:
+                    my_spell_power += max(0, int(m.spell_power))
+                if m.can_attack and not m.dormant and not m.frozen:
+                    mult = 2 if m.windfury else 1
+                    dmg = max(0, int(m.atk)) * mult
+                    my_ready_all_atk += dmg
+                    if not m.rush_only:
+                        my_ready_face_atk += dmg
+            if me.hero and me.hero.can_attack and int(me.hero.atk) > 0 and not me.hero.frozen:
+                my_ready_face_atk += int(me.hero.atk)
+                my_ready_all_atk += int(me.hero.atk)
+
+        opp_board_atk = 0
+        opp_has_taunt = False
+        opp_taunt_hp_sum = 0
+        scored_threats: list[tuple[float, str]] = []
+        if opp is not None:
+            for m in opp.board:
+                if not m.dormant and not m.frozen:
+                    mult = 2 if m.windfury else 1
+                    opp_board_atk += max(0, int(m.atk)) * mult
+                if m.taunt and not m.dormant and not m.stealth:
+                    opp_has_taunt = True
+                    opp_taunt_hp_sum += max(0, int(m.health)) + (1 if m.divine_shield else 0)
+                if not m.dormant:
+                    score = float(max(0, int(m.atk))) * (1.8 if m.windfury else 1.0)
+                    if m.taunt:
+                        score += 2.0
+                    if m.lifesteal or m.poisonous:
+                        score += 2.5
+                    if m.spell_power > 0:
+                        score += 2.5 * m.spell_power
+                    if m.deathrattle:
+                        score += 1.0
+                    scored_threats.append((score, f"{m.name_zh or m.card_id}({m.atk}/{m.health})"))
+            if opp.weapon and int(opp.weapon.atk) > 0:
+                opp_board_atk += int(opp.weapon.atk)
+        scored_threats.sort(key=lambda item: item[0], reverse=True)
+
+        survival_warning = bool(
+            self.phase != "MULLIGAN"
+            and (
+                opp_board_atk >= max(4, my_hp - 6)
+                or (my_hp <= 12 and opp_board_atk >= 5)
+            )
+        )
+        hints: dict[str, Any] = {
+            "my_hp_plus_armor": my_hp,
+            "opp_hp_plus_armor": opp_hp,
+            "my_spell_power": my_spell_power,
+            "my_ready_board_attack": my_ready_face_atk,
+            "my_ready_total_attack": my_ready_all_atk,
+            "opp_visible_board_attack": opp_board_atk,
+            "opp_has_taunt": opp_has_taunt,
+            "board_lethal_available": bool((not opp_has_taunt) and my_ready_face_atk >= opp_hp and opp_hp > 0),
+            "survival_warning": survival_warning,
+        }
+        if opp_has_taunt:
+            hints["opp_taunt_hp_sum"] = opp_taunt_hp_sum
+        if scored_threats:
+            hints["opp_top_threats"] = [label for _, label in scored_threats[:2]]
+        if survival_warning:
+            hints["survival_note"] = (
+                f"危险：我方总血甲仅 {my_hp}，对手可见场攻/武器达 {opp_board_atk}，优先解高攻威胁/嘲讽/冻结/回血，严禁盲目打脸！"
+            )
+
+        if me is not None:
+            hand_cnt = max(len(me.hand), int(me.hand_count or 0))
+            if hand_cnt >= 9 and self.phase != "MULLIGAN":
+                hints["overdraw_warning"] = f"当前手牌 {hand_cnt}/10 张，注意过牌可能爆牌！"
+
+            if self.phase != "MULLIGAN" and any(c.is_coin for c in me.hand):
+                mana = int(me.mana)
+                non_coins = [c for c in me.hand if not c.is_coin]
+                unlocks_single = any(mana < int(c.cost) <= mana + 1 for c in non_coins)
+                unlocks_hp = bool(
+                    me.hero_power is not None
+                    and me.hero_power.can_use
+                    and mana < int(me.hero_power.cost) <= mana + 1
+                )
+                unlocks_pair = False
+                if not (unlocks_single or unlocks_hp):
+                    costs = [int(c.cost) for c in non_coins if 0 <= int(c.cost) <= mana + 1]
+                    for i in range(len(costs)):
+                        for j in range(i + 1, len(costs)):
+                            if costs[i] + costs[j] == mana + 1:
+                                unlocks_pair = True
+                                break
+                        if unlocks_pair:
+                            break
+                coin_useful = bool(unlocks_single or unlocks_hp or unlocks_pair)
+                hints["coin_unlocks_play"] = coin_useful
+                if not coin_useful:
+                    hints["coin_warning"] = (
+                        f"当前可用法力 {mana}，使用幸运币后({mana + 1}费)没有新解锁的手牌/组合，严禁空打幸运币！"
+                    )
+        return hints
+
     def to_compact_prompt_view(self, *, include_card_text: bool = True) -> dict[str, Any]:
         """Produce a compact, hallucination-resistant view for MCP / LLM agents."""
 
@@ -854,6 +964,7 @@ class GameObservation:
             "legal_actions_source": self.legal_actions_source,
             "me": me_view,
             "opponent": opp_view,
+            "tactical_hints": self.build_tactical_hints(),
             "legal_actions_menu": menu,
         }
         if self.blocked_action_keys:

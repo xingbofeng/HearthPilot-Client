@@ -84,6 +84,15 @@ function findRealWindowsPython({
     candidates.push(pathMod.join(dir, 'python3.exe'));
   }
 
+  if (localAppData) {
+    candidates.push(
+      pathMod.join(localAppData, 'Programs', 'HearthPilot-Client', 'resources', 'runtime', 'python', 'python.exe')
+    );
+  }
+  candidates.push(
+    pathMod.join(programFiles, 'HearthPilot-Client', 'resources', 'runtime', 'python', 'python.exe')
+  );
+
   const seen = new Set();
   for (const cand of candidates) {
     if (!cand || isWindowsStorePythonAlias(cand)) continue;

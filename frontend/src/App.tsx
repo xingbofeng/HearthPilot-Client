@@ -684,6 +684,8 @@ function InnerShell({
                 ))}
                 {activeTab === 'tracker' && (
                   <TrackerDashboardPanel
+                    initialConfig={status?.tracker?.config}
+                    initialEnabled={status?.tracker?.enabled}
                     onConfigChanged={() => void fetchStatus()}
                     onOpenSampleReplay={(matchId) => {
                       if (matchId) setPendingOpenSampleId(matchId);

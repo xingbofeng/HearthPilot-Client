@@ -863,7 +863,10 @@ export function TrackerOverlay() {
     lastDy: number;
   } | null>(null);
 
-  useEffect(() => window.hsDesktop?.onTrackerOverlay?.(setData), []);
+  useEffect(() => {
+    document.title = 'HPC · 记牌器';
+    return window.hsDesktop?.onTrackerOverlay?.(setData);
+  }, []);
 
   const automationActive = Boolean(data?.automationActive);
   // Allow purely visual click-through hover previews even during live evaluation/MCP runs

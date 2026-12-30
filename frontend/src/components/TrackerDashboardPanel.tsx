@@ -370,11 +370,19 @@ type StudioModalState =
       loading: boolean;
     };
 
+let _cachedDashboard: TrackerDashboardResponse | null = null;
+let _cachedTrackerConfig: TrackerConfig | null = null;
+let _cachedHighWins: TrackerArenaHighWinRun[] = [];
+let _cachedHighWinsSource = '';
+let _cachedMetaDecks: TrackerStandardMetaDeck[] = [];
+
 export const TrackerDashboardPanel: React.FC<{
+  initialConfig?: TrackerConfig | null;
+  initialEnabled?: boolean;
   onConfigChanged?: (cfg: TrackerConfig) => void;
   onOpenSampleReplay?: (sampleMatchId?: string) => void;
   onTrainWithHandoff?: (handoff: SampleTrainingHandoff) => void;
-}> = ({ onConfigChanged, onOpenSampleReplay, onTrainWithHandoff }) => {
+}> = ({ initialConfig, initialEnabled, onConfigChanged, onOpenSampleReplay, onTrainWithHandoff }) => {
   const { message } = AntdApp.useApp();
   const [importingReplayKey, setImportingReplayKey] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<SubTab>('matrix');
@@ -398,17 +406,27 @@ export const TrackerDashboardPanel: React.FC<{
   const [arenaSortBy, setArenaSortBy] = useState<'crown' | 'score' | 'recent'>('crown');
   const [arenaSearch, setArenaSearch] = useState<string>('');
 
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(() => _cachedDashboard === null);
   const [savingCfg, setSavingCfg] = useState<boolean>(false);
-  const [dashboard, setDashboard] = useState<TrackerDashboardResponse | null>(null);
-  const [highWins, setHighWins] = useState<TrackerArenaHighWinRun[]>([]);
+  const [dashboard, setDashboard] = useState<TrackerDashboardResponse | null>(() => _cachedDashboard);
+  const [trackerCfg, setTrackerCfg] = useState<TrackerConfig | null>(
+    () => _cachedTrackerConfig ?? initialConfig ?? _cachedDashboard?.config ?? null
+  );
+  const [highWins, setHighWins] = useState<TrackerArenaHighWinRun[]>(() => _cachedHighWins);
   const [highWinsLoading, setHighWinsLoading] = useState<boolean>(false);
-  const [highWinsSource, setHighWinsSource] = useState<string>('');
-  const [metaDecks, setMetaDecks] = useState<TrackerStandardMetaDeck[]>([]);
+  const [highWinsSource, setHighWinsSource] = useState<string>(() => _cachedHighWinsSource);
+  const [metaDecks, setMetaDecks] = useState<TrackerStandardMetaDeck[]>(() => _cachedMetaDecks);
   const [metaDecksLoading, setMetaDecksLoading] = useState<boolean>(false);
 
   // Unified Rich 2-Column 30-Card Studio Modal (zero side occlusion!)
   const [studioModal, setStudioModal] = useState<StudioModalState>({ open: false });
+
+  useEffect(() => {
+    if (initialConfig && !trackerCfg) {
+      _cachedTrackerConfig = initialConfig;
+      setTrackerCfg(initialConfig);
+    }
+  }, [initialConfig, trackerCfg]);
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
@@ -419,7 +437,14 @@ export const TrackerDashboardPanel: React.FC<{
         days: daysFilter,
         patch: patchOnly,
       });
-      if (res?.ok) setDashboard(res);
+      if (res?.ok) {
+        _cachedDashboard = res;
+        setDashboard(res);
+        if (res.config) {
+          _cachedTrackerConfig = res.config;
+          setTrackerCfg(res.config);
+        }
+      }
     } catch (err) {
       message.error(err instanceof Error ? err.message : '加载记牌器统计失败');
     } finally {
@@ -436,8 +461,12 @@ export const TrackerDashboardPanel: React.FC<{
         refresh,
       });
       if (res?.ok) {
-        setHighWins(res.runs || []);
-        setHighWinsSource(res.source || '');
+        const nextRuns = res.runs || [];
+        const nextSource = res.source || '';
+        _cachedHighWins = nextRuns;
+        _cachedHighWinsSource = nextSource;
+        setHighWins(nextRuns);
+        setHighWinsSource(nextSource);
       }
     } catch {
       // fail-soft offline
@@ -458,7 +487,9 @@ export const TrackerDashboardPanel: React.FC<{
           refresh,
         });
         if (res?.ok) {
-          setMetaDecks(res.decks || []);
+          const nextDecks = res.decks || [];
+          _cachedMetaDecks = nextDecks;
+          setMetaDecks(nextDecks);
         }
       } catch {
         // fail-soft offline
@@ -481,7 +512,8 @@ export const TrackerDashboardPanel: React.FC<{
     void loadMetaDecks(false);
   }, [loadMetaDecks]);
 
-  const cfg = dashboard?.config;
+  const cfg = trackerCfg ?? dashboard?.config ?? initialConfig ?? null;
+  const resolvedEnabled = cfg ? Boolean(cfg.enabled) : initialEnabled;
 
   const patchConfig = useCallback(
     async (patch: Partial<TrackerConfig>, toast?: string) => {
@@ -489,9 +521,13 @@ export const TrackerDashboardPanel: React.FC<{
       try {
         const res = await api.saveTrackerConfig(patch);
         if (res?.ok && res.config) {
-          setDashboard((prev) =>
-            prev ? { ...prev, config: res.config, running: res.running } : prev
-          );
+          _cachedTrackerConfig = res.config;
+          setTrackerCfg(res.config);
+          setDashboard((prev) => {
+            const next = prev ? { ...prev, config: res.config, running: res.running } : prev;
+            if (next) _cachedDashboard = next;
+            return next;
+          });
           onConfigChanged?.(res.config);
           if (toast) message.success(toast);
         } else {
@@ -875,20 +911,33 @@ export const TrackerDashboardPanel: React.FC<{
             <Text strong style={{ fontSize: 15 }}>
               独立纯日志记牌器 HUD
             </Text>
-            <span className={`hs-tk-live-pill ${cfg?.enabled ? 'is-on' : 'is-off'}`}>
+            <span
+              className={`hs-tk-live-pill ${
+                resolvedEnabled === undefined ? 'is-off' : resolvedEnabled ? 'is-on' : 'is-off'
+              }`}
+              style={resolvedEnabled === undefined ? { opacity: 0.6 } : undefined}
+            >
               <span className="hs-tk-live-dot" />
-              {cfg?.enabled ? '纯日志常驻运行中 · 零内存注入' : '未启用 · 点击开关即可独立常驻'}
+              {resolvedEnabled === undefined
+                ? '正在同步记牌器状态…'
+                : resolvedEnabled
+                  ? '纯日志常驻运行中 · 零内存注入'
+                  : '未启用 · 点击开关即可独立常驻'}
             </span>
-            <Switch
-              checked={Boolean(cfg?.enabled)}
-              loading={savingCfg}
-              onChange={(checked) =>
-                void patchConfig(
-                  { enabled: checked },
-                  checked ? '纯日志记牌器 HUD 已开启，进入对局自动显示' : '已关闭记牌器 HUD'
-                )
-              }
-            />
+            {resolvedEnabled !== undefined ? (
+              <Switch
+                checked={resolvedEnabled}
+                loading={savingCfg}
+                onChange={(checked) =>
+                  void patchConfig(
+                    { enabled: checked },
+                    checked ? '纯日志记牌器 HUD 已开启，进入对局自动显示' : '已关闭记牌器 HUD'
+                  )
+                }
+              />
+            ) : (
+              <span style={{ display: 'inline-block', width: 44, height: 22 }} aria-hidden="true" />
+            )}
           </div>
 
           <div className="hs-tk-ctrl-right">
@@ -922,13 +971,15 @@ export const TrackerDashboardPanel: React.FC<{
 
         <div className="hs-tk-pill-row">
           {MODULE_PILLS.map((item) => {
-            const active = Boolean(cfg?.[item.key]);
+            const active = cfg ? Boolean(cfg[item.key]) : false;
             return (
               <Tooltip key={item.key} title={item.tip}>
                 <button
                   type="button"
+                  disabled={!cfg}
                   className={`hs-tk-mod-pill ${active ? 'is-active' : ''}`}
-                  onClick={() => void patchConfig({ [item.key]: !active })}
+                  style={!cfg ? { opacity: 0.45 } : undefined}
+                  onClick={() => cfg && void patchConfig({ [item.key]: !active })}
                 >
                   {active && <Check size={12} weight="bold" />}
                   <span>{item.label}</span>
@@ -1745,7 +1796,13 @@ export const TrackerDashboardPanel: React.FC<{
                 onClick={async () => {
                   const res = await api.resetTrackerPositions();
                   if (res?.config) {
-                    setDashboard((prev) => (prev ? { ...prev, config: res.config } : prev));
+                    _cachedTrackerConfig = res.config;
+                    setTrackerCfg(res.config);
+                    setDashboard((prev) => {
+                      const next = prev ? { ...prev, config: res.config } : prev;
+                      if (next) _cachedDashboard = next;
+                      return next;
+                    });
                     onConfigChanged?.(res.config);
                     message.success('已重置左右浮窗至默认停靠位置');
                   }

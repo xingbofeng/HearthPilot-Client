@@ -530,7 +530,10 @@ function ArenaDraftPanel({ data }: { data: Extract<OverlayData, { kind: 'arena' 
 
 export function MatchOverlay() {
   const [data, setData] = useState<OverlayData | null>(null);
-  useEffect(() => window.hsDesktop?.onOverlay?.(setData), []);
+  useEffect(() => {
+    document.title = 'HPC · 对局';
+    return window.hsDesktop?.onOverlay?.(setData);
+  }, []);
   if (!data) return null;
   return data.kind === 'arena' ? <ArenaDraftPanel data={data} /> : <MatchPanel key={data.id} data={data} />;
 }

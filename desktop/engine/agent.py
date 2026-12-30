@@ -39,16 +39,28 @@ CUSTOM_LLM_PLUGIN_KEY = f"ext:{CUSTOM_LLM_STRATEGY_ID}"
 
 MCP_PLAY_PROMPT_ZH = (
     "请通过 hearthpilot-client MCP 接管当前《炉石传说》对局："
-    "持续循环调用 hpc_live_wait_turn(timeout_sec=45) 获取盘面与合法动作菜单"
+    "持续循环调用 hpc_live_wait_turn(timeout_sec=45) 获取盘面、tactical_hints 与合法动作菜单"
     "（若匹配或对手回合较长返回 WAIT_TIMEOUT 请继续等待）；"
     "轮到我方时严禁调用 hpc_cards_lookup 等额外工具、切勿长篇思考，"
     "必须在 3 秒内直接调用 hpc_live_submit_action 提交最优动作（reason 用18字以内简短中文），"
+    "战术优先级：1)先核对 tactical_hints 算场攻+武器+法强直伤斩杀，能杀必杀；"
+    "2)survival_warning 或低血时优先解高攻/光环随从、下嘲讽、冻结或回血，严禁低血盲目打脸或卖脸自杀；"
+    "3)先打抽牌/发现/减费/法强触发牌再打后续牌与攻击（手牌>=9防爆牌）；"
+    "4)严禁空打幸运币（coin_unlocks_play 为 false 时禁止用币），严禁对己方随从/英雄施放纯伤害解牌（敌方空场时宁可留牌结束回合）；5)对战优先优势交换并高效用费。"
     "直到收到 MATCH_ENDED / ABORTED 或 match_ended 为 true。"
 )
 
 _TOML_HEADER_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
 
-_CUSTOM_LLM_STRATEGY_PY = '''"""User-configured OpenAI-compatible LLM StrategyProvider (`hpc-protocol v1.1`)."""
+_CUSTOM_LLM_STRATEGY_PY = '''"""User-configured OpenAI-compatible LLM StrategyProvider (`hpc-protocol v1.1`).
+
+Incorporates open-source Hearthstone LLM agent best practices (AutoTavern / hearthstone-ai-coach):
+- Plan-first micro-CoT JSON schema (`plan` before `action_index`) for zero-blunder sequencing even with thinking disabled
+- Deterministic `tactical_hints` (lethal math, survival alert, spell power, top threats, Coin unlock check, overdraw guard)
+- Same-turn working memory (`turn_context`) so multi-card combos execute coherently across steps
+- LLM-driven Mulligan reading actual opening card texts & matchup
+- 1-shot self-correction retry on invalid index / JSON glitch / empty-Coin blunder (zero silent rule-bot fallback)
+"""
 
 from __future__ import annotations
 
@@ -69,11 +81,23 @@ from hpc_protocol import (
 _CFG_PATH = Path(__file__).resolve().parent / ".secret_config.json"
 
 SYSTEM_PROMPT = (
-    "你是《炉石传说》标准天梯实战智能体。根据盘面 JSON 与 legal_actions_menu，"
-    "直接输出唯一一行紧凑 JSON（严禁输出任何 Markdown 代码块或多余解释）："
-    "{\\"action_index\\": <整数>, \\"winrate\\": <0到1小数>, \\"reason\\": \\"<18字以内简短中文战术理由>\\"}。"
-    "规则：action_index 必须在 legal_actions_menu 的 index 中；reason 必须使用简体中文；"
-    "优先场攻斩杀与随从优势交换，当英雄生命值偏低且武器攻击力不足以击杀高攻随从时严禁盲目卖脸自杀。"
+    "你是《炉石传说》大师级实战智能体。根据盘面 JSON、tactical_hints、turn_context 与 legal_actions_menu，"
+    "严格输出唯一一行紧凑 JSON（严禁 Markdown 代码块或任何多余解释），且必须先写 plan 再选 action_index：\\n"
+    "{\\"plan\\": \\"<12~30字本回合整体连招规划>\\", \\"action_index\\": <整数>, \\"winrate\\": <0到1小数>, \\"reason\\": \\"<18字以内本步简短中文理由>\\"}\\n"
+    "核心决策优先级（严格按序）：\\n"
+    "1. 斩杀检验(P1)：核对 tactical_hints.my_ready_board_attack + 武器 + 英雄技能 + 手牌直伤（计入 my_spell_power 与嘲讽/圣盾）；"
+    "若本回合可斩杀敌方英雄，必须立刻走脸斩杀，禁止多余随从交换。\\n"
+    "2. 生存与防斩杀(P2)：核对 tactical_hints.opp_visible_board_attack 与 my_hp_plus_armor；"
+    "当 survival_warning 为 true 或面临下回合被斩杀风险时，优先解 opp_top_threats 高攻/光环/吸血随从、下嘲讽、冻结敌方大怪或回血，"
+    "严禁低血盲目打脸，严禁低血时用武器卖脸撞大怪自杀。\\n"
+    "3. 出牌顺序(P3)：参考 turn_context 保持本回合连招一致；未爆牌(无 overdraw_warning)且未确认斩杀时，"
+    "抽牌/发现/减费/法强/地标/光环触发牌优先于受其影响的后续法术与攻击。\\n"
+    "4. 幸运币与法力纪律(P4)：严禁空打幸运币！当 tactical_hints.coin_unlocks_play 为 false 时绝对禁止选择打出幸运币；"
+    "仅当+1费能立刻打出原本费用不够的目标牌或组合时才用币。\\n"
+    "5. 优势交换与防友伤(P5)：对战优先白吃/小换大并高效用费，避免用高伤直伤打残血杂毛；"
+    "严禁对己方随从或己方英雄施放纯伤害/消灭类解牌（如火球/初始之火/传承之火/暗影箭等，除非明确可斩杀或有明确自残增益）；"
+    "若敌方空场且伤害法术只能点己方目标，必须放弃打出该法术并结束回合。\\n"
+    "输出约束：action_index 必须在 legal_actions_menu 的 index 中；plan 与 reason 必须为简体中文。"
 )
 
 
@@ -98,8 +122,46 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+def _build_tactical_hints(obs: GameObservation) -> dict[str, Any]:
+    """Delegate to authoritative `GameObservation.build_tactical_hints()`."""
+    return obs.build_tactical_hints()
+
+
+def _is_coin_play_action(action: GameAction) -> bool:
+    if action.type != "PLAY_CARD" or action.source is None:
+        return False
+    cid = str(action.source.card_id or "").upper()
+    name = str(action.source.name or "")
+    return cid == "GAME_005" or cid.endswith("_COIN") or "幸运币" in name or name.lower() == "the coin"
+
+
+def _is_friendly_damage_spell_blunder(obs: GameObservation, action: GameAction) -> bool:
+    """Detect casting a pure damage/removal spell onto our own minion or hero."""
+    if action.type != "PLAY_CARD" or action.source is None or action.target is None:
+        return False
+    if str(action.target.zone or "").upper() not in ("MY_BOARD", "MY_HERO"):
+        return False
+    hand = obs.me.hand if obs.me else ()
+    card = None
+    for c in hand:
+        if action.source.entity_id is not None and c.entity_id == action.source.entity_id:
+            card = c
+            break
+        if action.source.slot is not None and c.slot == action.source.slot:
+            card = c
+            break
+    if card is None or str(card.card_type or "").upper() != "SPELL":
+        return False
+    txt = str(card.card_text_zh or "")
+    if not txt:
+        return False
+    has_harm = any(k in txt for k in ("点伤害", "造成伤害", "消灭一个", "消灭该", "deal ", "destroy "))
+    has_ally_benefit = any(k in txt for k in ("恢复", "护甲", "圣盾", "复制", "使其获得", "友方", "抽", "免疫", "restore", "gain ", "buff"))
+    return has_harm and not has_ally_benefit
+
+
 class CustomOpenAiCompatibleStrategy(StrategyProvider):
-    """Fast Keep-Alive OpenAI-compatible `/chat/completions` strategy with zero silent fallback."""
+    """Fast Keep-Alive OpenAI-compatible `/chat/completions` strategy with plan-first CoT & self-correction."""
 
     provider_id = "custom.llm-api"
 
@@ -114,6 +176,10 @@ class CustomOpenAiCompatibleStrategy(StrategyProvider):
         self._thinking_param_supported = True
         self._conn: http.client.HTTPConnection | None = None
         self._conn_key: tuple[str, str, int] | None = None
+        # Same-turn working memory so multi-card combos remain coherent across sequential steps
+        self._turn_key: tuple[str, int] | None = None
+        self._turn_plan: str = ""
+        self._turn_done: list[str] = []
 
     def _reset_conn(self) -> None:
         try:
@@ -153,7 +219,7 @@ class CustomOpenAiCompatibleStrategy(StrategyProvider):
                     raise
         raise RuntimeError("LLM HTTP 连接失败")
 
-    def _call_llm(self, user_payload: dict[str, Any]) -> dict[str, Any]:
+    def _call_llm(self, user_payload: dict[str, Any], *, correction: str = "") -> dict[str, Any]:
         if not self.api_base or not self.model:
             raise RuntimeError("大模型 API 尚未填写完整的 Base URL 或 Model")
         headers = {
@@ -163,14 +229,18 @@ class CustomOpenAiCompatibleStrategy(StrategyProvider):
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ]
+        if correction:
+            messages.append({"role": "user", "content": f"纠错提示：{correction} 请严格重新输出唯一一行合法 JSON。"})
+
         base_payload: dict[str, Any] = {
             "model": self.model,
             "temperature": 0.1,
             "max_tokens": 512,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
+            "messages": messages,
         }
         use_no_think = self.disable_thinking and self._thinking_param_supported
         if use_no_think:
@@ -192,19 +262,44 @@ class CustomOpenAiCompatibleStrategy(StrategyProvider):
             content = str(msg.get("reasoning_content") or "").strip()
         return _extract_json_object(content)
 
-    def decide(self, obs: GameObservation) -> DecisionTrace:
-        if obs.phase == "MULLIGAN":
-            hand = obs.me.hand if obs.me else ()
-            keep = tuple(c.slot for c in hand if c.is_coin or c.cost <= 2)
-            replace = tuple(c.slot for c in hand if c.slot not in keep)
-            return DecisionTrace(
-                action=GameAction.keep_mulligan(keep, replace_slots=replace),
-                winrate=0.52,
-                reason="起手保留2费及以下前期节奏牌",
-                provider_id=self.provider_id,
-            )
+    def _fallback_curve_mulligan(self, obs: GameObservation) -> DecisionTrace:
+        hand = obs.me.hand if obs.me else ()
+        has_coin = any(c.is_coin for c in hand)
+        keep_list: list[int] = [c.slot for c in hand if c.is_coin or c.cost <= 2]
+        has_early = any((not c.is_coin) and c.cost <= 2 for c in hand)
+        if has_early or has_coin:
+            for c in hand:
+                if not c.is_coin and c.cost == 3 and c.card_type == "MINION" and c.slot not in keep_list:
+                    keep_list.append(c.slot)
+                    break
+        keep = tuple(sorted(keep_list))
+        replace = tuple(c.slot for c in hand if c.slot not in keep)
+        return DecisionTrace(
+            action=GameAction.keep_mulligan(keep, replace_slots=replace),
+            winrate=0.52,
+            reason="起手按曲线保留前期低费与衔接节奏牌",
+            provider_id=self.provider_id,
+        )
 
+    def decide(self, obs: GameObservation) -> DecisionTrace:
         legal = obs.legal_actions or ()
+
+        if obs.phase == "MULLIGAN":
+            if not legal:
+                return self._fallback_curve_mulligan(obs)
+            try:
+                prompt_obs = obs.to_compact_prompt_view(include_card_text=True)
+                llm_out = self._call_llm(prompt_obs)
+                plan_txt = str(llm_out.get("plan") or "").strip()
+                sub = DecisionSubmission.from_dict({
+                    **llm_out,
+                    "plan_preview": [plan_txt] if plan_txt else [],
+                    "provider_id": self.provider_id,
+                })
+                return sub.resolve_trace(obs)
+            except Exception:
+                return self._fallback_curve_mulligan(obs)
+
         if (
             len(legal) == 1
             and obs.phase not in ("CHOICE", "TIMELINE")
@@ -217,10 +312,67 @@ class CustomOpenAiCompatibleStrategy(StrategyProvider):
                 provider_id=self.provider_id,
             ).resolve_trace(obs)
 
-        prompt_obs = obs.to_agent_prompt_dict(include_card_text=True)
-        llm_out = self._call_llm(prompt_obs)
-        sub = DecisionSubmission.from_dict({**llm_out, "provider_id": self.provider_id})
-        return sub.resolve_trace(obs)
+        tkey = (str(obs.match_id or ""), int(obs.turn or 0))
+        if self._turn_key != tkey:
+            self._turn_key = tkey
+            self._turn_plan = ""
+            self._turn_done = []
+
+        prompt_obs = obs.to_compact_prompt_view(include_card_text=True)
+        hints = prompt_obs.get("tactical_hints") or {}
+        if self._turn_plan or self._turn_done:
+            prompt_obs["turn_context"] = {
+                "previous_plan": self._turn_plan,
+                "done_this_turn": list(self._turn_done[-6:]),
+            }
+
+        correction = ""
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                llm_out = self._call_llm(prompt_obs, correction=correction)
+                plan_txt = str(llm_out.get("plan") or "").strip()
+                sub = DecisionSubmission.from_dict({
+                    **llm_out,
+                    "plan_preview": [plan_txt] if plan_txt else [],
+                    "provider_id": self.provider_id,
+                })
+                trace = sub.resolve_trace(obs)
+                # Guardrail 1: if Coin unlocks nothing and another legal action exists, run a 1-shot self-correction
+                if (
+                    attempt == 0
+                    and hints.get("coin_unlocks_play") is False
+                    and _is_coin_play_action(trace.action)
+                    and any(not _is_coin_play_action(a) for a in legal)
+                ):
+                    correction = (
+                        f"你刚才选择了空打幸运币（index={sub.action_index}），但 tactical_hints.coin_unlocks_play=false，"
+                        "本回合+1费无法解锁任何原本费用不够的牌，严禁空打幸运币！请选择其他合法动作或结束回合。"
+                    )
+                    continue
+                # Guardrail 2: prevent casting pure damage/destroy spells on our own minions or hero
+                if (
+                    attempt == 0
+                    and _is_friendly_damage_spell_blunder(obs, trace.action)
+                    and any(not _is_friendly_damage_spell_blunder(obs, a) for a in legal)
+                ):
+                    correction = (
+                        f"你刚才对己方单位施放了纯伤害解牌（{trace.action.summary()}），这会误伤/打死己方随从或英雄！"
+                        "若敌方空场且该伤害法术只能点己方目标，严禁打出，请选择其他合法动作或直接结束回合。"
+                    )
+                    continue
+                if plan_txt:
+                    self._turn_plan = plan_txt[:60]
+                self._turn_done.append(trace.action.summary())
+                return trace
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    correction = f"上一次输出未通过合法性校验（{exc}），合法 index 范围为 0..{max(0, len(legal) - 1)}。"
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 '''
 
 
@@ -268,14 +420,24 @@ def _mcp_command_spec() -> tuple[str, list[str], dict[str, str]]:
         env_map["DOTNET_ROOT"] = os.environ["DOTNET_ROOT"]
 
     pkg_roots: list[str] = []
-    if (Path(repo_root) / "desktop").is_dir():
-        pkg_roots.append(str(Path(repo_root) / "desktop"))
-    for pkg in ("hpc-protocol", "hpc-operator", "hpc-strategies", "hpc-sim-pilot"):
-        src_dir = Path(repo_root) / "packages" / pkg / "src"
-        if src_dir.is_dir():
-            pkg_roots.append(str(src_dir))
-    if (Path(repo_root) / "scripts").is_dir():
-        pkg_roots.append(str(Path(repo_root) / "scripts"))
+    dev_root_raw = str(os.environ.get("HEARTHPILOT_DEV_ROOT") or "").strip()
+    search_roots = []
+    if dev_root_raw and not _paths_equal(dev_root_raw, repo_root):
+        search_roots.append(Path(dev_root_raw))
+    search_roots.append(Path(repo_root))
+    seen_roots: set[str] = set()
+    for root_dir in search_roots:
+        for cand in (
+            root_dir / "desktop",
+            *(root_dir / "packages" / pkg / "src" for pkg in ("hpc-protocol", "hpc-operator", "hpc-strategies", "hpc-sim-pilot")),
+            root_dir / "scripts",
+        ):
+            if cand.is_dir():
+                s = str(cand)
+                k = ntpath.normcase(ntpath.normpath(s)) if os.name == "nt" else os.path.normpath(s)
+                if k not in seen_roots:
+                    seen_roots.add(k)
+                    pkg_roots.append(s)
     if pkg_roots:
         env_map["PYTHONPATH"] = os.pathsep.join(pkg_roots)
     return cmd, args, env_map
@@ -454,11 +616,19 @@ def _resolve_client_config_paths(home: Path, *, use_env_overrides: bool) -> dict
         if use_env_overrides and os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
         else home / ".claude.json"
     )
+    # Antigravity 2.x migrated global MCP config from ~/.gemini/antigravity/mcp_config.json
+    # to ~/.gemini/config/mcp_config.json; prefer ~/.gemini/config/ whenever it exists.
+    agy_modern_dir = home / ".gemini" / "config"
+    agy_cfg = (
+        agy_modern_dir / "mcp_config.json"
+        if agy_modern_dir.is_dir()
+        else home / ".gemini" / "antigravity" / "mcp_config.json"
+    )
     return {
         "codex": codex_dir / "config.toml",
         "claude_code": claude_cfg,
         "cursor": home / ".cursor" / "mcp.json",
-        "antigravity": home / ".gemini" / "antigravity" / "mcp_config.json",
+        "antigravity": agy_cfg,
     }
 
 
@@ -585,6 +755,7 @@ def detect_mcp_clients(home_dir: Optional[Path] = None) -> list[dict[str, Any]]:
                     win_localappdata / "AnthropicClaude",
                 ]
             )
+            or bool(_find_ide_claude_binaries(home))
             or (use_env and bool(shutil.which("claude"))),
         },
         {
@@ -611,7 +782,8 @@ def detect_mcp_clients(home_dir: Optional[Path] = None) -> list[dict[str, Any]]:
             "config_path": cfg_paths["antigravity"],
             "detected": _any_path_exists(
                 [
-                    cfg_paths["antigravity"].parent,
+                    home / ".gemini" / "config" / "mcp_config.json",
+                    home / ".gemini" / "antigravity",
                     win_localappdata / "Programs" / "Antigravity" / "Antigravity.exe",
                     win_localappdata / "Programs" / "antigravity" / "Antigravity.exe",
                     win_progfiles / "Antigravity" / "Antigravity.exe",
@@ -726,6 +898,23 @@ def api_agent_install_mcp(
                     json.dumps(data, ensure_ascii=False, indent=2) + "\n",
                     default_mode=0o600,
                 )
+                # When removing Antigravity on 2.x (~/.gemini/config/mcp_config.json), also clean
+                # any leftover entry in legacy ~/.gemini/antigravity/mcp_config.json if present.
+                if write_mode == "remove" and client_id == "antigravity":
+                    legacy_agy = home / ".gemini" / "antigravity" / "mcp_config.json"
+                    if legacy_agy != cfg_path and legacy_agy.is_file():
+                        try:
+                            lraw = json.loads(legacy_agy.read_text(encoding="utf-8"))
+                            if isinstance(lraw, dict) and isinstance(lraw.get("mcpServers"), dict):
+                                if MCP_SERVER_NAME in lraw["mcpServers"]:
+                                    lraw["mcpServers"].pop(MCP_SERVER_NAME, None)
+                                    _atomic_write_text(
+                                        legacy_agy,
+                                        json.dumps(lraw, ensure_ascii=False, indent=2) + "\n",
+                                        default_mode=0o600,
+                                    )
+                        except Exception:
+                            pass
 
         if write_mode == "install":
             _set_saved_active_mcp_client(client_id, home_dir)
@@ -1339,6 +1528,28 @@ def api_plugins_sim_eval(body: Optional[dict[str, Any]] = None) -> tuple[dict[st
 
 
 # ---------------------------------------------------------------- Managed Headless CLI Agent Supervisor
+def _find_ide_claude_binaries(home: Path) -> list[Path]:
+    """Locate Anthropic's official Claude Code native CLI bundled inside VS Code / Cursor / Trae / Antigravity extensions."""
+    bin_name = "claude.exe" if os.name == "nt" else "claude"
+    found: list[Path] = []
+    for ext_root in (
+        home / ".vscode" / "extensions",
+        home / ".cursor" / "extensions",
+        home / ".antigravity" / "extensions",
+        home / ".trae" / "extensions",
+    ):
+        try:
+            if not ext_root.is_dir():
+                continue
+            for cand in ext_root.glob(f"anthropic.claude-code-*/resources/native-binary/{bin_name}"):
+                if cand.is_file():
+                    found.append(cand)
+        except OSError:
+            continue
+    found.sort(key=lambda p: (p.stat().st_mtime, str(p)), reverse=True)
+    return found
+
+
 def _find_mcp_cli_binary(client_id: str, *, home_dir: Optional[Path] = None) -> Optional[str]:
     """Locate `claude` or `codex` CLI binary across macOS, Windows, and Linux."""
     cid = str(client_id or "").strip().lower()
@@ -1358,7 +1569,7 @@ def _find_mcp_cli_binary(client_id: str, *, home_dir: Optional[Path] = None) -> 
     if cid == "claude_code":
         if use_env:
             found = shutil.which("claude")
-            if found:
+            if found and not (os.name == "nt" and found.lower().endswith(".ps1")):
                 return found
         candidates = [
             home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
@@ -1366,15 +1577,32 @@ def _find_mcp_cli_binary(client_id: str, *, home_dir: Optional[Path] = None) -> 
             home / ".local" / "bin" / "claude",
             win_appdata / "npm" / "claude.cmd",
             win_localappdata / "Programs" / "claude-code" / "claude.exe",
+            *_find_ide_claude_binaries(home),
             Path("/opt/homebrew/bin/claude"),
             Path("/usr/local/bin/claude"),
         ]
     elif cid == "codex":
+        native_codex_bins: list[Path] = []
+        if os.name == "nt":
+            try:
+                codex_bin_root = win_localappdata / "OpenAI" / "Codex" / "bin"
+                if codex_bin_root.is_dir():
+                    native_codex_bins = sorted(
+                        (p for p in codex_bin_root.glob("*/codex.exe") if p.is_file()),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+            except OSError:
+                native_codex_bins = []
         if use_env:
             found = shutil.which("codex")
-            if found:
+            if found and not (os.name == "nt" and found.lower().endswith(".ps1")):
+                # Prefer native codex.exe over cmd.exe wrapper when available on Windows
+                if os.name == "nt" and found.lower().endswith((".cmd", ".bat")) and native_codex_bins:
+                    return str(native_codex_bins[0])
                 return found
         candidates = [
+            *native_codex_bins,
             home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
             home / ".local" / "bin" / "codex.exe",
             home / ".local" / "bin" / "codex",
@@ -1446,7 +1674,7 @@ def _prepare_isolated_codex_home(runtime_root: Path, home: Path) -> Path:
                             preserved_lines.append(f"{pk} = {json.dumps(pv, ensure_ascii=False)}")
                         elif isinstance(pv, dict):
                             pairs = ", ".join(
-                                f"{ ik } = {json.dumps(str(iv), ensure_ascii=False)}"
+                                f"{json.dumps(str(ik), ensure_ascii=False)} = {json.dumps(str(iv), ensure_ascii=False)}"
                                 for ik, iv in pv.items()
                             )
                             preserved_lines.append(f"{pk} = {{ {pairs} }}")
@@ -1479,6 +1707,13 @@ def _build_auto_mcp_runner_spec(
     extra_bins = [str(home / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
     path_key = next((k for k in child_env if k.lower() == "path"), "PATH")
     child_env[path_key] = os.pathsep.join(extra_bins + [child_env.get(path_key, "")])
+
+    isolated_cwd = rt / "logs" / ".auto_agent_cwd"
+    try:
+        isolated_cwd.mkdir(parents=True, exist_ok=True)
+        run_cwd = str(isolated_cwd)
+    except OSError:
+        run_cwd = str(home)
 
     if cid == "claude_code":
         mcp_file = rt / "logs" / ".auto_claude_mcp.json"
@@ -1513,7 +1748,7 @@ def _build_auto_mcp_runner_spec(
         ]
         if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
             argv = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *argv]
-        return argv, str(home), child_env
+        return argv, run_cwd, child_env
 
     if cid == "codex":
         try:
@@ -1532,7 +1767,7 @@ def _build_auto_mcp_runner_spec(
         ]
         if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
             argv = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *argv]
-        return argv, str(home), child_env
+        return argv, run_cwd, child_env
 
     return None
 
@@ -1653,6 +1888,8 @@ class _ManagedMcpAgentSupervisor:
                     "stdout": subprocess.DEVNULL,
                     "stderr": subprocess.PIPE,
                     "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
                 }
                 if os.name == "nt":
                     popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -1667,6 +1904,29 @@ class _ManagedMcpAgentSupervisor:
 
                 state.log("SYS", f"[MCP] 已在后台自动拉起「{client_label}」纯净接管会话（无需手动开终端）。")
 
+                # Continuously drain stderr on a daemon thread so Windows's 4KB anonymous pipe
+                # buffer NEVER blocks `codex` / `claude` mid-match while logging tool calls!
+                stderr_lines: list[str] = []
+
+                def _drain_stderr(pipe: Any) -> None:
+                    try:
+                        for raw_ln in pipe:
+                            stderr_lines.append(raw_ln.rstrip("\r\n"))
+                            if len(stderr_lines) > 120:
+                                del stderr_lines[:40]
+                    except Exception:
+                        pass
+
+                drain_t: Optional[threading.Thread] = None
+                if proc.stderr is not None:
+                    drain_t = threading.Thread(
+                        target=_drain_stderr,
+                        args=(proc.stderr,),
+                        name="hs-mcp-stderr-drain",
+                        daemon=True,
+                    )
+                    drain_t.start()
+
                 err_tail = ""
                 try:
                     while proc.poll() is None:
@@ -1678,8 +1938,9 @@ class _ManagedMcpAgentSupervisor:
                             with self._lock:
                                 self._terminate_proc_locked()
                             return
-                    if proc.stderr is not None:
-                        err_tail = (proc.stderr.read() or "").strip()
+                    if drain_t is not None:
+                        drain_t.join(timeout=1.5)
+                    err_tail = "\n".join(stderr_lines).strip()
                 except Exception:
                     pass
 

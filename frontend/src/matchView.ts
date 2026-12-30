@@ -196,7 +196,9 @@ export function matchView(status: StatusSnapshot | null, logs: LogEntry[]) {
       statusHint: hint,
       automatic,
       deck: deckLabel,
-      dockRight: isBoxMode,
+      // Match macOS layout across all modes (including HSBox DOM/OCR): keep HPC HUD on top-left
+      // above Opponent Tracker, leaving the full-height right column exclusively for Player Deck.
+      dockRight: false,
       turn: null as number | null,
       phase,
       plan: parseLatestStrategy([]),
@@ -268,7 +270,9 @@ export function matchView(status: StatusSnapshot | null, logs: LogEntry[]) {
     statusHint: '',
     automatic,
     deck: deckLabel,
-    dockRight: isBoxMode,
+    // Match macOS layout across all modes (including HSBox DOM/OCR): keep HPC HUD on top-left
+    // above Opponent Tracker, leaving the full-height right column exclusively for Player Deck.
+    dockRight: false,
     turn: match.turn || plan.turn,
     phase: match.mulligan ? '起手换牌' : opponent ? '对手回合' : '我方回合',
     plan,
@@ -524,7 +528,8 @@ export function overlayView(status: StatusSnapshot | null, logs: LogEntry[]) {
       automatic,
       stopAfterGame: Boolean(arena.stop_after_game),
       deck,
-      dockRight: arena.draft_source === 'hsbox' || Boolean(arena.auto_battle),
+      // Keep Arena HUD consistently on the left side (matching Ladder & macOS) so the right side stays dedicated to Player Deck.
+      dockRight: false,
       window: draft.window,
       active,
       entryRequired,

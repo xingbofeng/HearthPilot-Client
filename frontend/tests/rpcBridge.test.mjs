@@ -67,3 +67,37 @@ test('RpcBridge spawns portless Python rpc_server.py and handles concurrent NDJS
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('RpcBridge.stop immediately rejects pending in-flight requests with RPC_STOPPED instead of timing out', async () => {
+  const bridge = new RpcBridge();
+  // Simulate a running bridge with a slow in-flight request (long 30s timeout)
+  const fakeChild = {
+    pid: 0,
+    exitCode: 0,
+    stdin: {
+      destroyed: false,
+      writableEnded: false,
+      writableFinished: false,
+      writable: true,
+      write(_chunk, _enc, cb) {
+        if (cb) cb(null);
+      },
+      end() {
+        this.writableEnded = true;
+      },
+    },
+    once() {},
+  };
+  bridge.proc = fakeChild;
+  bridge.ready = true;
+
+  const inflight = bridge.request({ method: 'GET', path: '/api/status', timeoutMs: 30000 });
+  const t0 = Date.now();
+  await bridge.stop({ reason: '桌面引擎正在热重载', timeoutMs: 500 });
+  await assert.rejects(inflight, (err) => {
+    assert.equal(err.code, 'RPC_STOPPED');
+    assert.match(err.message, /热重载/);
+    return true;
+  });
+  assert.ok(Date.now() - t0 < 2000, 'stop() must reject pending RPCs promptly instead of waiting for request timeout');
+});

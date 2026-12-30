@@ -121,6 +121,21 @@ class ReadOnlyAdvisor:
         for line in lines:
             record = log_op.parse_line(line)
             if record is not None:
+                try:
+                    obs_opp = getattr(self, "_opp_observer", None)
+                    if obs_opp is None:
+                        from hpc_operator.telemetry.sample_library import (
+                            OpponentActionObserver,
+                            record_opponent_step,
+                        )
+
+                        obs_opp = OpponentActionObserver(
+                            on_action=lambda ev: record_opponent_step(event=ev, source_mode="readonly")
+                        )
+                        self._opp_observer = obs_opp
+                    obs_opp.observe_before_update(self._state, record)
+                except Exception:
+                    pass
                 update_state(self._state, record)
         planner = self._planner
         if start or any(line.endswith(" - CREATE_GAME") for line in lines):

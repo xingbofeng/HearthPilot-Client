@@ -177,10 +177,32 @@ function createPythonReloader({
     }, debounceMs);
   }
 
+  const startedAtMs = Date.now();
+  const useRealFsStat = watchFn === fs.watch;
+  const fileStamps = new Map();
+  const hasRealFileModification = (dir, filename) => {
+    if (!useRealFsStat) return true;
+    try {
+      const fullPath = path.join(dir, String(filename));
+      const st = fs.statSync(fullPath);
+      const stamp = `${Math.trunc(st.mtimeMs)}:${st.size}`;
+      const prev = fileStamps.get(fullPath);
+      if (prev === stamp) return false;
+      fileStamps.set(fullPath, stamp);
+      // On Windows, fs.watch can fire spurious access/scan events on untouched files that
+      // have not been modified since watcher startup. Skip if mtime predates watcher boot.
+      if (prev === undefined && st.mtimeMs < startedAtMs - 1000) return false;
+      return true;
+    } catch {
+      return true;
+    }
+  };
+
   for (const dir of watchDirs) {
     try {
       const watcher = watchFn(dir, { recursive: true }, (_eventType, filename) => {
         if (!isWatchablePythonChange(filename)) return;
+        if (!hasRealFileModification(dir, filename)) return;
         scheduleReload(String(filename).replace(/\\/g, '/'));
       });
       if (watcher && typeof watcher.on === 'function') {

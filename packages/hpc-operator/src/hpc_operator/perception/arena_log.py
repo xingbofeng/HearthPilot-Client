@@ -184,6 +184,35 @@ def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("varint_truncated")
 
 
+_DBF_CACHE_LOCK = threading.Lock()
+_DBF_CACHE_SIG: tuple[int, int] = (0, 0)
+_DBF_CACHE_MAP: dict[int, str] = {}
+
+
+def _default_dbf_to_card_id() -> dict[int, str]:
+    """Cached dbfId -> cardId lookup so decoding 100+ deckstrings never rebuilds a 20k-card dict per call."""
+    global _DBF_CACHE_SIG, _DBF_CACHE_MAP
+    cat = default_catalog()
+    raw_db = cat.raw_cards_dict() if cat is not None else {}
+    sig = (id(raw_db), len(raw_db))
+    if sig == _DBF_CACHE_SIG and _DBF_CACHE_MAP:
+        return _DBF_CACHE_MAP
+    with _DBF_CACHE_LOCK:
+        if sig == _DBF_CACHE_SIG and _DBF_CACHE_MAP:
+            return _DBF_CACHE_MAP
+        lookup: dict[int, str] = {}
+        for cid, meta in raw_db.items():
+            dbf = meta.get("dbfId")
+            if dbf is not None:
+                try:
+                    lookup[int(dbf)] = cid
+                except (TypeError, ValueError):
+                    pass
+        _DBF_CACHE_MAP = lookup
+        _DBF_CACHE_SIG = sig
+        return lookup
+
+
 def decode_hearthstone_deckstring_full(
     deckstring: str,
     *,
@@ -245,16 +274,7 @@ def decode_hearthstone_deckstring_full(
 
     lookup = dbf_to_card_id
     if lookup is None:
-        cat = default_catalog()
-        raw_db = cat.raw_cards_dict() if cat is not None else {}
-        lookup = {}
-        for cid, meta in raw_db.items():
-            dbf = meta.get("dbfId")
-            if dbf is not None:
-                try:
-                    lookup[int(dbf)] = cid
-                except (TypeError, ValueError):
-                    pass
+        lookup = _default_dbf_to_card_id()
 
     hero_card_id = lookup.get(hero_dbfs[0], "") if hero_dbfs else ""
     cards_out: list[str] = []

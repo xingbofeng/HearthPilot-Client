@@ -49,6 +49,127 @@ def resolve_private_ipc_endpoint(runtime_dir: Optional[Path] = None) -> tuple[st
     return "AF_UNIX", str(sock_path)
 
 
+def _create_windows_pipe_listener(address: str) -> Any:
+    """Create a Windows Named Pipe listener allowing same-user Medium IL clients even when elevated.
+
+    When HearthPilot-Client runs elevated as Administrator (High IL), default `CreateNamedPipeW`
+    assigns a High Mandatory Label (`NO_WRITE_UP`) that blocks non-elevated MCP clients (e.g.
+    Antigravity IDE, Claude Code, Codex in a standard terminal) with `ERROR_ACCESS_DENIED (5)`.
+    An explicit owner-only DACL (`SYSTEM` + `Administrators` + current user SID) paired with a
+    Medium Mandatory Label SACL (`S:(ML;;NW;;;ME)`) keeps other local users and Low-IL sandboxes
+    blocked while allowing the same user's elevated and non-elevated processes to talk cleanly.
+    """
+    from multiprocessing.connection import Listener, PipeConnection
+
+    try:
+        import pywintypes
+        import win32api
+        import win32event
+        import win32file
+        import win32pipe
+        import win32security
+    except Exception:
+        return Listener(address, family="AF_PIPE")
+
+    try:
+        tok = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(),
+            win32security.TOKEN_QUERY,
+        )
+        user_sid = win32security.GetTokenInformation(tok, win32security.TokenUser)[0]
+        user_sid_str = win32security.ConvertSidToStringSid(user_sid)
+        sddl = f"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid_str})S:(ML;;NW;;;ME)"
+        sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            sddl,
+            win32security.SDDL_REVISION_1,
+        )
+        sa = win32security.SECURITY_ATTRIBUTES()
+        sa.SECURITY_DESCRIPTOR = sd
+        sa.bInheritHandle = False
+    except Exception:
+        return Listener(address, family="AF_PIPE")
+
+    class _WinOwnerMediumIlPipeListener:
+        def __init__(self, pipe_addr: str, sec_attr: Any) -> None:
+            self._address = pipe_addr
+            self._sa = sec_attr
+            self._closed = False
+            self._stop_evt = win32event.CreateEvent(None, True, False, None)
+            self._lock = threading.Lock()
+            self._pending = self._new_instance()
+
+        def _new_instance(self) -> Any:
+            return win32pipe.CreateNamedPipe(
+                self._address,
+                win32pipe.PIPE_ACCESS_DUPLEX | win32file.FILE_FLAG_OVERLAPPED,
+                win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT,
+                win32pipe.PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                self._sa,
+            )
+
+        def accept(self) -> Any:
+            with self._lock:
+                if self._closed:
+                    raise OSError("Listener closed")
+                h = self._pending
+                self._pending = self._new_instance()
+
+            ov = pywintypes.OVERLAPPED()
+            ov.hEvent = win32event.CreateEvent(None, True, False, None)
+            try:
+                err = win32pipe.ConnectNamedPipe(h, ov)
+                if err == 997:  # ERROR_IO_PENDING
+                    res = win32event.WaitForMultipleObjects([ov.hEvent, self._stop_evt], False, win32event.INFINITE)
+                    if res != win32event.WAIT_OBJECT_0:
+                        win32file.CancelIo(h)
+                        win32api.CloseHandle(h)
+                        raise OSError("Listener closed")
+                    win32file.GetOverlappedResult(h, ov, True)
+                elif err not in (0, 535):  # 535 = ERROR_PIPE_CONNECTED
+                    win32api.CloseHandle(h)
+                    raise OSError(f"ConnectNamedPipe failed: {err}")
+                raw_h = int(h.Detach())
+                return PipeConnection(raw_h)
+            except Exception:
+                try:
+                    if int(h):
+                        win32api.CloseHandle(h)
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    win32api.CloseHandle(ov.hEvent)
+                except Exception:
+                    pass
+
+        def close(self) -> None:
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
+                pending = self._pending
+                self._pending = None
+            try:
+                win32event.SetEvent(self._stop_evt)
+            except Exception:
+                pass
+            if pending is not None:
+                try:
+                    win32api.CloseHandle(pending)
+                except Exception:
+                    pass
+            try:
+                win32api.CloseHandle(self._stop_evt)
+            except Exception:
+                pass
+
+    return _WinOwnerMediumIlPipeListener(address, sa)
+
+
 class LocalEngineIpcServer:
     """Background private IPC listener multiplexing onto `rpc_server.dispatch_request`."""
 
@@ -156,9 +277,7 @@ class LocalEngineIpcServer:
                 pass
 
     def _start_windows_pipe(self) -> None:
-        from multiprocessing.connection import Listener
-
-        self._pipe_listener = Listener(self.address, family="AF_PIPE")
+        self._pipe_listener = _create_windows_pipe_listener(self.address)
         self._thread = threading.Thread(
             target=self._pipe_accept_loop,
             name="hpc-local-ipc-pipe",

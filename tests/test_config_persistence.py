@@ -166,3 +166,54 @@ def test_sqlite_config_row_level_update_preserves_unrelated_keys(tmp_path):
     assert out2["name"] == "Hero#7777"
     assert out2["theme_mode"] == "dark"
     assert out2["delays"]["post_action_delay_seconds"] == 0.8
+
+    # Subsequent reads hit stat-validated cache, and external JSON edits still invalidate and sync
+    out3, failed3 = config_store.read_all(cfg_path)
+    assert failed3 is False
+    assert out3["theme_mode"] == "dark"
+
+    external = dict(out3)
+    external["name"] = "ExternalEdit#9999"
+    cfg_path.write_text(json.dumps(external, ensure_ascii=False, indent=2), encoding="utf-8")
+    out4, failed4 = config_store.read_all(cfg_path)
+    assert failed4 is False
+    assert out4["name"] == "ExternalEdit#9999"
+
+
+def test_live_services_snapshot_never_blocks_on_slow_pilot_probe(monkeypatch):
+    import time
+    from engine import system
+    import hpc_sim_pilot.planner as planner_mod
+
+    probe_started = threading.Event()
+    release_probe = threading.Event()
+
+    def slow_probe():
+        probe_started.set()
+        release_probe.wait(timeout=3.0)
+        return {"ready": True, "summary": "HearthPilot 异步探测就绪"}
+
+    monkeypatch.setattr(cfg_mod, "uses_box_ai", lambda: False)
+    monkeypatch.setattr(planner_mod, "probe_hearthpilot_environment", slow_probe)
+    monkeypatch.setattr(system, "is_process_running_by_names", lambda _names: False)
+    monkeypatch.setattr(system, "_win_find_hs_hwnd", lambda: 0)
+    monkeypatch.setattr(system, "_win_find_bnet_hwnd", lambda: 0)
+    monkeypatch.setitem(state.LIVE_SERVICES_CACHE, "ts", 0.0)
+    monkeypatch.setitem(state.LIVE_SERVICES_CACHE, "pilot_ts", 0.0)
+    monkeypatch.setitem(state.LIVE_SERVICES_CACHE, "pilot_detail", "")
+    monkeypatch.setitem(state.LIVE_SERVICES_CACHE, "items", [])
+    monkeypatch.setattr(system, "_pilot_probe_inflight", False)
+
+    t0 = time.monotonic()
+    items = system.live_services_snapshot({"log_root": ""}, hotkey_ok=True)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5, f"live_services_snapshot blocked for {elapsed:.2f}s"
+    assert probe_started.wait(timeout=1.0), "background pilot probe thread did not start"
+    pilot_item = next(i for i in items if i["key"] == "hearthpilot")
+    assert "正在检测" in pilot_item["detail"]
+
+    release_probe.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and state.LIVE_SERVICES_CACHE.get("pilot_detail") != "HearthPilot 异步探测就绪":
+        time.sleep(0.02)
+    assert state.LIVE_SERVICES_CACHE.get("pilot_detail") == "HearthPilot 异步探测就绪"

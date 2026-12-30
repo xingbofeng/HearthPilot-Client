@@ -1243,8 +1243,10 @@ def test_auto_mcp_runner_spec_builds_strict_claude_and_slim_codex(tmp_path: Path
     monkeypatch.delenv("CODEX_HOME", raising=False)
     x_spec = desktop_agent._build_auto_mcp_runner_spec("codex", runtime_root=rt, home_dir=fake_home)
     assert x_spec is not None
-    x_argv, _x_cwd, x_env = x_spec
+    x_argv, x_cwd, x_env = x_spec
     assert "exec" in x_argv
+    # Isolated workdir avoids Codex discovering user's `~/.codex/config.toml` as project-local config
+    assert Path(x_cwd).resolve() != fake_home.resolve()
     iso_codex = Path(x_env["CODEX_HOME"])
     iso_toml = tomllib.loads((iso_codex / "config.toml").read_text(encoding="utf-8"))
     assert iso_toml["model"] == "my-fast-model"
@@ -1483,4 +1485,323 @@ def test_sdk_readonly_advisor_confirms_manual_play_and_advances_multi_step_turn(
         assert tok3 not in (tok1, tok2)
     finally:
         advisor.close()
+
+
+def test_mcp_command_spec_honors_dev_root_and_windows_cli_skips_ps1(tmp_path: Path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "desktop"))
+    from engine import agent as desktop_agent
+
+    dev_repo = tmp_path / "dev_repo"
+    (dev_repo / "packages" / "hpc-operator" / "src").mkdir(parents=True)
+    monkeypatch.setenv("HEARTHPILOT_DEV_ROOT", str(dev_repo))
+    _cmd, _args, env_map = desktop_agent._mcp_command_spec()
+    py_parts = env_map.get("PYTHONPATH", "").split(os.pathsep)
+    assert str(dev_repo / "packages" / "hpc-operator" / "src") in py_parts[0:5]
+
+    if os.name == "nt":
+        # Verify Windows `_find_mcp_cli_binary` never returns a `.ps1` shim
+        fake_home = tmp_path / "win_home"
+        npm_dir = fake_home / "AppData" / "Roaming" / "npm"
+        npm_dir.mkdir(parents=True)
+        (npm_dir / "codex.cmd").write_text("@echo off\n", encoding="utf-8")
+        native_bin = fake_home / "AppData" / "Local" / "OpenAI" / "Codex" / "bin" / "rev1" / "codex.exe"
+        native_bin.parent.mkdir(parents=True)
+        native_bin.write_bytes(b"MZ")
+        found = desktop_agent._find_mcp_cli_binary("codex", home_dir=fake_home)
+        assert found is not None and found.lower().endswith("codex.exe")
+
+
+def test_antigravity_2x_config_path_and_vscode_claude_discovery_and_custom_llm_prompt(tmp_path: Path, monkeypatch):
+    """Regression for 3 live Windows bugs:
+    1) Antigravity 2.x reads ~/.gemini/config/mcp_config.json (not legacy ~/.gemini/antigravity/mcp_config.json).
+    2) Claude Code installed via VS Code extension ships native claude.exe under ~/.vscode/extensions.
+    3) CustomOpenAiCompatibleStrategy must call GameObservation.to_compact_prompt_view (not to_agent_prompt_dict).
+    """
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "desktop"))
+    from engine import agent as desktop_agent
+
+    # 1) Antigravity 2.x migrated ~/.gemini/config/ directory
+    agy_home = tmp_path / "agy_home"
+    (agy_home / ".gemini" / "config").mkdir(parents=True)
+    (agy_home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+    res, code = desktop_agent.api_agent_install_mcp({"client_id": "antigravity", "action": "install"}, home_dir=agy_home)
+    assert code == 200 and res["ok"] is True
+    agy_written = json.loads((agy_home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+    assert "hearthpilot-client" in agy_written["mcpServers"]
+    assert agy_written["mcpServers"]["hearthpilot-client"]["env"]["HPC_MCP_CLIENT_ID"] == "antigravity"
+
+    # 2) VS Code extension native claude binary discovery
+    ext_bin_name = "claude.exe" if os.name == "nt" else "claude"
+    vscode_claude = (
+        agy_home / ".vscode" / "extensions" / "anthropic.claude-code-2.1.353-win32-x64"
+        / "resources" / "native-binary" / ext_bin_name
+    )
+    vscode_claude.parent.mkdir(parents=True)
+    vscode_claude.write_bytes(b"MZ")
+    found_claude = desktop_agent._find_mcp_cli_binary("claude_code", home_dir=agy_home)
+    assert found_claude is not None and Path(found_claude) == vscode_claude
+
+    # 3) CustomOpenAiCompatibleStrategy template uses to_compact_prompt_view + deterministic tactical_hints
+    assert "to_compact_prompt_view(" in desktop_agent._CUSTOM_LLM_STRATEGY_PY
+    assert "to_agent_prompt_dict" not in desktop_agent._CUSTOM_LLM_STRATEGY_PY
+    assert "严禁空打幸运币" in desktop_agent._CUSTOM_LLM_STRATEGY_PY
+    assert "严禁空打幸运币" in desktop_agent.MCP_PLAY_PROMPT_ZH
+    ns: dict[str, object] = {"__file__": str(tmp_path / "strategy.py")}
+    exec(compile(desktop_agent._CUSTOM_LLM_STRATEGY_PY, "<custom_llm>", "exec"), ns)
+    strat_cls = ns["CustomOpenAiCompatibleStrategy"]
+    build_hints = ns["_build_tactical_hints"]
+    strat = strat_cls()
+    captured: list[tuple[dict, str]] = []
+
+    def fake_call_llm(prompt_obs: dict, *, correction: str = "") -> dict:
+        captured.append((prompt_obs, correction))
+        # First call simulates an empty-Coin blunder -> guardrail must reject and trigger 1-shot correction!
+        if len(captured) == 1:
+            return {"plan": "空打幸运币试试", "action_index": 2, "winrate": 0.5, "reason": "空打幸运币"}
+        return {"plan": "先打寒冰箭解怪并保留幸运币", "action_index": 1, "winrate": 0.68, "reason": "寒冰箭直伤"}
+
+    strat._call_llm = fake_call_llm
+    obs = GameObservation(
+        match_id="m_test_1",
+        phase="MAIN_ACTION",
+        turn=3,
+        is_my_turn=True,
+        me=PlayerSideView(
+            player_id=1,
+            hero_class="MAGE",
+            mana=3,
+            max_mana=3,
+            hand=(
+                CardEntityView(slot=0, card_id="CS2_024", name_zh="寒冰箭", card_type="SPELL", cost=2),
+                CardEntityView(slot=1, card_id="GAME_005", name_zh="幸运币", card_type="SPELL", cost=0, is_coin=True),
+            ),
+            hand_count=2,
+        ),
+        opponent=PlayerSideView(
+            player_id=2,
+            hero_class="WARRIOR",
+            board=(
+                CardEntityView(slot=0, card_id="CS2_120", name_zh="高攻怪", card_type="MINION", cost=3, atk=6, health=3, max_health=3),
+            ),
+        ),
+        legal_actions=(
+            GameAction.end_turn(),
+            GameAction.play_card(0),
+            GameAction(
+                type="PLAY_CARD",
+                source=EntityRef(zone="HAND", slot=1, card_id="GAME_005", name="幸运币"),
+                label="打出 幸运币",
+            ),
+        ),
+    )
+    trace = strat.decide(obs)
+    # Must have performed 1-shot self-correction after empty-Coin attempt
+    assert len(captured) == 2
+    assert captured[0][1] == ""
+    assert "严禁空打幸运币" in captured[1][1]
+    assert "legal_actions_menu" in captured[0][0]
+    assert "tactical_hints" in captured[0][0]
+    # Mana=3, only non-coin card costs 2 -> Coin unlocks nothing, must warn!
+    assert captured[0][0]["tactical_hints"]["coin_unlocks_play"] is False
+    assert "严禁空打幸运币" in captured[0][0]["tactical_hints"]["coin_warning"]
+    assert captured[0][0]["tactical_hints"]["opp_top_threats"] == ["高攻怪(6/3)"]
+    assert trace.action.type == "PLAY_CARD"
+    assert trace.reason == "寒冰箭直伤"
+    assert trace.plan_preview == ("先打寒冰箭解怪并保留幸运币",)
+
+    # Second step in the same turn must receive turn_context (previous_plan + done_this_turn)
+    strat.decide(obs)
+    assert "turn_context" in captured[-1][0]
+    assert captured[-1][0]["turn_context"]["previous_plan"] == "先打寒冰箭解怪并保留幸运币"
+    assert len(captured[-1][0]["turn_context"]["done_this_turn"]) == 1
+
+    # Low HP vs high enemy board attack must trigger survival_warning
+    danger_obs = GameObservation(
+        phase="MAIN_ACTION",
+        turn=12,
+        is_my_turn=True,
+        me=PlayerSideView(
+            player_id=1,
+            hero_class="MAGE",
+            hero=CardEntityView(card_type="HERO", health=9, max_health=30),
+            mana=6,
+            max_mana=6,
+        ),
+        opponent=PlayerSideView(
+            player_id=2,
+            hero_class="WARRIOR",
+            board=(
+                CardEntityView(slot=0, card_id="A", name_zh="海盗A", card_type="MINION", cost=3, atk=5, health=3, max_health=3),
+                CardEntityView(slot=1, card_id="B", name_zh="海盗B", card_type="MINION", cost=3, atk=4, health=3, max_health=3),
+            ),
+        ),
+        legal_actions=(GameAction.end_turn(),),
+    )
+    dhints = build_hints(danger_obs)
+    assert dhints["opp_visible_board_attack"] == 9
+    assert dhints["survival_warning"] is True
+    assert "严禁盲目打脸" in dhints["survival_note"]
+
+
+def test_sdk_bridge_uses_hud_mulligan_first_with_ai_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """SDK/LLM/Agent strategies use the HUD mulligan data source first, falling back to provider AI only when unavailable."""
+    from hpc_protocol import DecisionTrace, StrategyProvider
+    from hpc_operator.runtime.bridge import ProtocolEngineBridge
+    from hpc_operator.telemetry.sample_library import SampleLibraryStore
+
+    isolated_store = SampleLibraryStore(root_dir=tmp_path / "hud_mull_samples")
+
+    provider_calls: list[str] = []
+
+    class _CountingProvider(StrategyProvider):
+        provider_id = "test.llm"
+
+        def decide(self, obs: GameObservation) -> DecisionTrace:
+            provider_calls.append(obs.phase)
+            return DecisionTrace(
+                action=GameAction.keep_mulligan((0,), replace_slots=(1,)),
+                winrate=0.55,
+                reason="AI兜底换牌",
+                provider_id=self.provider_id,
+            )
+
+    # Real card IDs: 1-cost Violet Spellwing (CORE_DRG_107) + 9-cost Kalecgos/high-cost Pyroblast (CS2_033 / EX1_279) + Coin
+    fake_obs = GameObservation(
+        match_id="m_hud_mull",
+        phase="MULLIGAN",
+        turn=0,
+        is_my_turn=True,
+        me=PlayerSideView(
+            player_id=1,
+            hero_class="MAGE",
+            hand=(
+                CardEntityView(slot=0, entity_id=1, card_id="CORE_DRG_107", name_zh="紫罗兰魔翼鸦", card_type="MINION", cost=1),
+                CardEntityView(slot=1, entity_id=2, card_id="EX1_279", name_zh="炎爆术", card_type="SPELL", cost=10),
+                CardEntityView(slot=2, entity_id=3, card_id="GAME_005", name_zh="幸运币", card_type="SPELL", cost=0, is_coin=True),
+            ),
+            hand_count=3,
+        ),
+        opponent=PlayerSideView(player_id=2, hero_class="DRUID"),
+    )
+    monkeypatch.setattr(
+        "hpc_operator.runtime.bridge.observation_from_strategy_state",
+        lambda *_a, **_kw: fake_obs,
+    )
+    logs: list[str] = []
+    bridge = ProtocolEngineBridge(
+        _CountingProvider(),
+        strategy_key="ext:custom.llm-api",
+        sample_store=isolated_store,
+        report=logs.append,
+    )
+    replaced = bridge.choose_mulligan(SimpleNamespace(game_type="GT_RANKED"))
+    # HUD Mulligan handled it directly -> ZERO calls to LLM provider, tossed 10-cost Pyroblast, kept 1-drop & Coin!
+    assert provider_calls == []
+    assert replaced == [1]
+    assert any("[HUD 换牌]" in ln for ln in logs)
+
+    # When HUD Mulligan cannot recognize cards (e.g. unknown synthetic card IDs), seamlessly fall back to AI provider!
+    unknown_obs = GameObservation(
+        match_id="m_hud_mull_fb",
+        phase="MULLIGAN",
+        turn=0,
+        is_my_turn=True,
+        me=PlayerSideView(
+            player_id=1,
+            hero_class="MAGE",
+            hand=(
+                CardEntityView(slot=0, entity_id=1, card_id="SYNTH_UNKNOWN_1", name_zh="未知牌A", card_type="MINION", cost=1),
+                CardEntityView(slot=1, entity_id=2, card_id="SYNTH_UNKNOWN_2", name_zh="未知牌B", card_type="SPELL", cost=8),
+            ),
+            hand_count=2,
+        ),
+        opponent=PlayerSideView(player_id=2, hero_class="DRUID"),
+    )
+    monkeypatch.setattr(
+        "hpc_operator.runtime.bridge.observation_from_strategy_state",
+        lambda *_a, **_kw: unknown_obs,
+    )
+    replaced_fb = bridge.choose_mulligan(SimpleNamespace(game_type="GT_RANKED"))
+    assert provider_calls == ["MULLIGAN"]
+    assert replaced_fb == [1]
+
+
+def test_custom_llm_strategy_blocks_friendly_damage_spell_blunder():
+    """Verify 1-shot self-correction catches casting a pure damage spell onto our own minion (e.g. 传承之火 -> 己方先知)."""
+    import desktop.engine.agent as agent_mod
+
+    ns: dict[str, Any] = {"__file__": str(REPO_ROOT / "test_custom_llm_ff.py")}
+    exec(compile(agent_mod._CUSTOM_LLM_STRATEGY_PY, "<custom_llm_ff>", "exec"), ns)
+    strat = ns["CustomOpenAiCompatibleStrategy"]()
+    strat.api_base = "https://example.invalid/v1"
+    strat.model = "deepseek-test"
+
+    calls: list[str] = []
+
+    def _fake_call_llm(payload: dict[str, Any], *, correction: str = "") -> dict[str, Any]:
+        calls.append(correction)
+        if not correction:
+            return {"plan": "给先知加伤", "action_index": 1, "winrate": 0.62, "reason": "误点己方先知"}
+        return {"plan": "敌方空场留解牌", "action_index": 0, "winrate": 0.65, "reason": "敌方空场直接结束回合"}
+
+    strat._call_llm = _fake_call_llm  # type: ignore[method-assign]
+    obs = GameObservation(
+        match_id="m_ff_guard",
+        turn=6,
+        phase="MAIN_ACTION",
+        is_my_turn=True,
+        me=PlayerSideView(
+            player_id=1,
+            hero_class="MAGE",
+            mana=1,
+            max_mana=3,
+            hero=CardEntityView(card_type="HERO", health=28, max_health=30),
+            hand=(
+                CardEntityView(
+                    slot=0,
+                    entity_id=104,
+                    card_id="SW_108t",
+                    name_zh="传承之火",
+                    card_type="SPELL",
+                    cost=1,
+                    can_use=True,
+                    card_text_zh="对一个随从造成2点伤害。",
+                ),
+            ),
+            board=(
+                CardEntityView(
+                    slot=0,
+                    entity_id=48,
+                    card_id="END_022",
+                    name_zh="时光扭曲先知",
+                    card_type="MINION",
+                    cost=1,
+                    atk=1,
+                    health=2,
+                    max_health=2,
+                ),
+            ),
+        ),
+        opponent=PlayerSideView(
+            player_id=2,
+            hero_class="DRUID",
+            hero=CardEntityView(card_type="HERO", health=25, max_health=30),
+            board=(),
+        ),
+        legal_actions=(
+            GameAction.end_turn(),
+            GameAction(
+                type="PLAY_CARD",
+                source=EntityRef(zone="HAND", slot=0, entity_id=104, card_id="SW_108t", name="传承之火"),
+                target=EntityRef(zone="MY_BOARD", slot=0, entity_id=48, card_id="END_022", name="时光扭曲先知"),
+                label="打出 传承之火 -> 时光扭曲先知",
+            ),
+        ),
+    )
+    trace = strat.decide(obs)
+    assert len(calls) == 2
+    assert "纯伤害解牌" in calls[1]
+    assert trace.action.type == "END_TURN"
 

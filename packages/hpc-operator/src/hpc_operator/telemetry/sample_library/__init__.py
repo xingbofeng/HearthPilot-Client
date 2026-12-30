@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .importer import find_create_game_offsets, import_power_log_file
+from .opponent_observer import OpponentActionObserver
 from .redaction import SampleRedactor, verify_text_redacted
 from .snapshot import (
     CLASS_LABELS_ZH,
@@ -262,6 +263,37 @@ def record_box_step(
         return None
 
 
+def record_opponent_step(
+    *,
+    event: dict[str, Any],
+    source_mode: str = "auto",
+    store: Optional[SampleLibraryStore] = None,
+) -> Optional[str]:
+    """Fail-safe passive capture hook appending an opponent-turn replay step into the active match."""
+    try:
+        lib = store or get_sample_library()
+        return lib.append_step(
+            session_key="",
+            channel="opponent",
+            source_mode=source_mode,
+            turn=int(event.get("turn") or 0),
+            phase="OPP_ACTION",
+            action_type=str(event.get("action_type") or "OPP_PLAY_CARD"),
+            action_text=str(event.get("action_text") or ""),
+            raw_instruction=str(event.get("action_text") or ""),
+            plan_line="对手回合动作（Power.log 自动记录）",
+            winrate=None,
+            board_snapshot=event.get("board_snap") or {},
+            own_seen_cards=event.get("own_seen") or (),
+            opp_seen_cards=event.get("opp_seen") or (),
+            played_card_id=str(event.get("played_cid") or ""),
+            extra=event.get("extra") if isinstance(event.get("extra"), dict) else {"actor": "opponent"},
+            require_active=True,
+        )
+    except Exception:
+        return None
+
+
 def record_live_anomaly(
     kind: str,
     detail: str,
@@ -353,6 +385,7 @@ __all__ = [
     "CLASS_LABELS_ZH",
     "MAX_STEPS_PER_MATCH",
     "MAX_STEP_BYTES",
+    "OpponentActionObserver",
     "SampleLibraryStore",
     "SampleRedactor",
     "build_snapshot_from_observation",
@@ -366,6 +399,7 @@ __all__ = [
     "note_live_concede",
     "record_box_step",
     "record_live_anomaly",
+    "record_opponent_step",
     "record_pilot_step",
     "record_sdk_step",
     "resolve_hero_class",

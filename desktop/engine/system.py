@@ -20,6 +20,8 @@ from . import arena, automation, resident, settings, state, training
 
 # ---------------------------------------------------------------- Selfcheck
 _selfcheck_state: dict[str, Any] = {"result": None, "lock": threading.Lock()}
+_pilot_probe_lock = threading.Lock()
+_pilot_probe_inflight = False
 _ENV_INSTALL_MGR: Any = None
 
 
@@ -48,10 +50,12 @@ def run_selfcheck(force: bool = False) -> dict[str, Any]:
     return result
 
 
-def start_selfcheck_async() -> threading.Thread:
+def start_selfcheck_async(delay_sec: float = 0.0) -> threading.Thread:
     def _run() -> None:
         try:
-            run_selfcheck(force=True)
+            if delay_sec > 0:
+                time.sleep(delay_sec)
+            run_selfcheck(force=delay_sec <= 0)
         except Exception:
             pass
 
@@ -114,34 +118,47 @@ def is_process_running_by_names(names: tuple[str, ...]) -> bool:
     return False
 
 
-def live_services_snapshot(cfg: dict[str, Any], hotkey_ok: bool) -> list[dict[str, Any]]:
-    now = time.monotonic()
-    box_mode = cfg_mod.uses_box_ai()
-    cache = state.LIVE_SERVICES_CACHE
-    if box_mode == cache.get("box_mode") and (now - float(cache["ts"])) < 1.2 and cache["items"]:
-        return list(cache["items"])
-
-    bnet_up = False
+def _win_find_hs_hwnd() -> int:
+    if sys.platform != "win32":
+        return 0
     try:
-        from hpc_operator.viewport import get_screen as _gs
+        import win32gui
 
-        bnet_up = bool(_gs.get_battlenet_hwnd())
+        for title in ("炉石传说", "《爐石戰記》", "Hearthstone"):
+            hwnd = win32gui.FindWindow(None, title)
+            if hwnd:
+                return int(hwnd)
     except Exception:
         pass
-    if not bnet_up:
-        bnet_up = is_process_running_by_names(("battle.net", "战网"))
+    return 0
 
-    hs_up = False
+
+def _win_find_bnet_hwnd() -> int:
+    if sys.platform != "win32":
+        return 0
     try:
-        from hpc_operator.viewport import get_screen as _gs
+        import win32gui
 
-        hs_up = bool(_gs.test_hs_available())
+        for title in ("战网", "Battle.net"):
+            hwnd = win32gui.FindWindow(None, title)
+            if hwnd:
+                return int(hwnd)
     except Exception:
         pass
-    if not hs_up:
-        hs_up = is_process_running_by_names(("hearthstone", "炉石传说"))
+    return 0
 
-    if not box_mode and (now - float(cache["pilot_ts"])) >= 3.5:
+
+def _trigger_pilot_probe_async() -> None:
+    """Probe HearthPilot readiness in a background thread so `/api/status` NEVER stalls on `import torch`."""
+    global _pilot_probe_inflight
+    with _pilot_probe_lock:
+        if _pilot_probe_inflight:
+            return
+        _pilot_probe_inflight = True
+
+    def _run() -> None:
+        global _pilot_probe_inflight
+        cache = state.LIVE_SERVICES_CACHE
         try:
             from hpc_sim_pilot.planner import probe_hearthpilot_environment
 
@@ -151,8 +168,61 @@ def live_services_snapshot(cfg: dict[str, Any], hotkey_ok: bool) -> list[dict[st
         except Exception as exc:
             cache["pilot_ready"] = False
             cache["pilot_detail"] = f"HearthPilot 探测异常：{exc}"
-        cache["pilot_ts"] = now
+        finally:
+            cache["pilot_ts"] = time.monotonic()
+            cache["ts"] = 0.0
+            with _pilot_probe_lock:
+                _pilot_probe_inflight = False
+
+    threading.Thread(target=_run, name="hs-pilot-probe", daemon=True).start()
+
+
+def live_services_snapshot(cfg: dict[str, Any], hotkey_ok: bool) -> list[dict[str, Any]]:
+    now = time.monotonic()
+    box_mode = cfg_mod.uses_box_ai()
+    cache = state.LIVE_SERVICES_CACHE
+    if box_mode == cache.get("box_mode") and (now - float(cache["ts"])) < 1.2 and cache["items"]:
+        return list(cache["items"])
+
+    bnet_up = False
+    if sys.platform == "win32":
+        bnet_up = bool(_win_find_bnet_hwnd())
+    else:
+        try:
+            from hpc_operator.viewport import get_screen as _gs
+
+            bnet_up = bool(_gs.get_battlenet_hwnd())
+        except Exception:
+            pass
+    if not bnet_up:
+        bnet_up = is_process_running_by_names(("battle.net", "战网"))
+
+    hs_up = False
+    if sys.platform == "win32":
+        hs_up = bool(_win_find_hs_hwnd())
+    else:
+        try:
+            from hpc_operator.viewport import get_screen as _gs
+
+            hs_up = bool(_gs.test_hs_available())
+        except Exception:
+            pass
+    if not hs_up:
+        hs_up = is_process_running_by_names(("hearthstone", "炉石传说"))
+
+    if not box_mode:
+        pilot_ts = float(cache.get("pilot_ts") or 0.0)
+        refresh_ttl = 15.0 if cache.get("pilot_ready") else 6.0
+        if pilot_ts <= 0.0 or (now - pilot_ts) >= refresh_ttl:
+            _trigger_pilot_probe_async()
     pilot_up = bool(cache["pilot_ready"])
+    pilot_detail = str(cache.get("pilot_detail") or "")
+    if not pilot_detail:
+        pilot_detail = (
+            "正在检测 HearthPilot 推理引擎…"
+            if float(cache.get("pilot_ts") or 0.0) <= 0.0
+            else "HearthPilot 推理引擎未启动"
+        )
 
     raw_log_root = str((cfg or {}).get("log_root") or "").strip()
     try:
@@ -177,7 +247,7 @@ def live_services_snapshot(cfg: dict[str, Any], hotkey_ok: bool) -> list[dict[st
             "key": "hearthpilot",
             "label": "HearthPilot 推理引擎",
             "running": pilot_up,
-            "detail": cache["pilot_detail"] or "HearthPilot 推理引擎未启动",
+            "detail": pilot_detail,
         },
         {
             "key": "hs_logs",
@@ -416,10 +486,10 @@ def game_window_bounds() -> Optional[dict[str, Any]]:
                 return dict(x=win.left, y=win.top + bar, width=win.width, height=win.height - bar)
         elif sys.platform == "win32":
             import win32gui
-            from hpc_operator.viewport import display_mapping, get_screen
+            from hpc_operator.viewport import display_mapping
 
             display_mapping.dpi_aware()
-            hwnd = get_screen.get_HS_hwnd()
+            hwnd = _win_find_hs_hwnd()
             if not hwnd or not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
                 return None
             fg = win32gui.GetForegroundWindow()

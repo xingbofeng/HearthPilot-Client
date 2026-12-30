@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -1056,6 +1057,43 @@ def api_launch_battlenet() -> dict[str, Any]:
     return {"ok": False, "error": err}
 
 
+_HS_LAUNCH_FOLLOWUP_LOCK = threading.Lock()
+_HS_LAUNCH_FOLLOWUP_ACTIVE = False
+
+
+def _spawn_hearthstone_launch_followup(log_root: str) -> None:
+    """Start a deduplicated background follow-up thread to re-send `--exec=launch WTCG` once Battle.net is ready."""
+    global _HS_LAUNCH_FOLLOWUP_ACTIVE
+    with _HS_LAUNCH_FOLLOWUP_LOCK:
+        if _HS_LAUNCH_FOLLOWUP_ACTIVE:
+            return
+        _HS_LAUNCH_FOLLOWUP_ACTIVE = True
+
+    def _worker() -> None:
+        global _HS_LAUNCH_FOLLOWUP_ACTIVE
+        try:
+            from hpc_operator.guardian import hs_restart
+            from . import automation
+
+            res = hs_restart.followup_launch_hearthstone_when_battlenet_ready(
+                log_root=log_root,
+                hs_window_ready=automation.hearthstone_window_ready,
+                bnet_window_ready=automation.battlenet_window_ready,
+                focus_hs=automation.focus_hearthstone_if_present,
+                logger=lambda text: state.log("SYS", text),
+            )
+            state.LIVE_SERVICES_CACHE["ts"] = 0.0
+            if res.get("ok") and int(res.get("retries") or 0) > 0:
+                state.log("SYS", "已自动补发战网指令并拉起《炉石传说》。")
+        except Exception:
+            pass
+        finally:
+            with _HS_LAUNCH_FOLLOWUP_LOCK:
+                _HS_LAUNCH_FOLLOWUP_ACTIVE = False
+
+    threading.Thread(target=_worker, name="hs-launch-followup", daemon=True).start()
+
+
 def api_launch_hearthstone() -> dict[str, Any]:
     from hpc_operator.guardian import hs_restart
     from . import automation
@@ -1065,10 +1103,19 @@ def api_launch_hearthstone() -> dict[str, Any]:
         return {"ok": True, "message": "《炉石传说》已在运行，已切回前台。"}
     cfg = state.load_config()
     log_root = str(cfg.get("log_root") or "").strip()
-    result = hs_restart.launch_hearthstone_direct(log_root=log_root)
+    bnet_already_up = bool(automation.battlenet_window_ready())
+    result = hs_restart.launch_hearthstone_direct(
+        log_root=log_root,
+        prefer_client_exe=bnet_already_up,
+    )
     state.LIVE_SERVICES_CACHE["ts"] = 0.0
     if result.get("ok"):
-        msg = str(result.get("message") or "已通过战网拉起《炉石传说》。")
+        _spawn_hearthstone_launch_followup(log_root)
+        msg = (
+            str(result.get("message") or "已通过战网拉起《炉石传说》。")
+            if bnet_already_up
+            else "已拉起战网，待战网就绪后将自动补发指令启动《炉石传说》（无需二次点击）。"
+        )
         state.log("SYS", msg)
         return {"ok": True, "message": msg, "exe_path": result.get("exe_path") or ""}
     err = str(result.get("error") or "拉起《炉石传说》失败")

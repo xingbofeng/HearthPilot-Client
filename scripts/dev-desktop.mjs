@@ -26,17 +26,40 @@ const RAW_ARGS = process.argv.slice(2);
 const WANT_ADMIN = RAW_ARGS.includes('--admin');
 const EXTRA_ARGS = RAW_ARGS.filter((a) => a !== '--admin');
 
-function isWindowsClientAlive() {
+function isWindowsClientAlive(exePath = '') {
   if (!IS_WIN) return false;
+  const imageName = path.basename(exePath || 'HearthPilot-Client.exe');
   try {
-    const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq HearthPilot-Client.exe', '/NH'], {
+    const out = execFileSync('tasklist', ['/FI', `IMAGENAME eq ${imageName}`, '/NH'], {
       encoding: 'utf8',
       windowsHide: true,
     });
-    return out.toLowerCase().includes('hearthpilot-client.exe');
+    return out.toLowerCase().includes(imageName.toLowerCase());
   } catch {
     return false;
   }
+}
+
+function resolveDevRuntimeWorkspace() {
+  if (process.env.HEARTHPILOT_CLIENT_ROOT || process.env.HS_PILOT_ROOT) return '';
+  if (EXTRA_ARGS.some((a) => String(a).startsWith('--project-root='))) return '';
+  // If the repo root itself already has local user config or a local venv, use repo root directly.
+  if (
+    fs.existsSync(path.join(REPO_ROOT, 'ui_config.json')) ||
+    fs.existsSync(path.join(REPO_ROOT, '.venv'))
+  ) {
+    return '';
+  }
+  const appData = process.env.APPDATA || '';
+  if (!IS_WIN || !appData) return '';
+  const rw = path.join(appData, 'hearthpilot-client-desktop', 'runtime-workspace');
+  if (
+    fs.existsSync(path.join(rw, 'ui_config.json')) &&
+    fs.existsSync(path.join(rw, 'desktop', 'engine', 'rpc_server.py'))
+  ) {
+    return rw;
+  }
+  return '';
 }
 
 function launchElevatedWindows(exe, args) {
@@ -84,9 +107,15 @@ function findElectronLaunchSpec() {
   }
   if (IS_WIN) {
     const localAppData = process.env.LOCALAPPDATA || '';
-    const installedExe = path.join(localAppData, 'Programs', 'HearthPilot-Client', 'HearthPilot-Client.exe');
-    if (fs.existsSync(installedExe)) {
-      return { exe: installedExe, baseArgs: [], mode: 'installed-shell' };
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const winCandidates = [
+      path.join(localAppData, 'Programs', 'HearthPilot-Client', 'HearthPilot-Client.exe'),
+      path.join(programFiles, 'HearthPilot-Client', 'HearthPilot-Client.exe'),
+    ];
+    for (const installedExe of winCandidates) {
+      if (installedExe && fs.existsSync(installedExe)) {
+        return { exe: installedExe, baseArgs: [], mode: 'installed-shell' };
+      }
     }
   } else if (process.platform === 'darwin') {
     const installedApp = '/Applications/HearthPilot-Client.app/Contents/MacOS/HearthPilot-Client';
@@ -128,11 +157,13 @@ async function main() {
     console.log(`[DEV] 复用已运行的 Vite HMR (${DEV_URL})`);
   }
 
+  const runtimeWorkspace = spec.mode === 'local-electron' ? resolveDevRuntimeWorkspace() : '';
   const devArgs = [
     ...spec.baseArgs,
     `--dev-url=${DEV_URL}`,
     `--dev-root=${REPO_ROOT}`,
     '--dev-watch-py=1',
+    ...(runtimeWorkspace ? [`--project-root=${runtimeWorkspace}`] : []),
     ...EXTRA_ARGS,
   ];
   const devEnv = {
@@ -140,9 +171,30 @@ async function main() {
     HEARTHPILOT_DEV_URL: DEV_URL,
     HEARTHPILOT_DEV_ROOT: REPO_ROOT,
     HEARTHPILOT_DEV_WATCH_PY: '1',
+    ...(runtimeWorkspace ? { HEARTHPILOT_CLIENT_ROOT: runtimeWorkspace } : {}),
   };
 
   console.log(`[DEV] 启动 Electron (${spec.mode}${WANT_ADMIN ? ' · 管理员提权' : ''}): ${spec.exe}`);
+  if (runtimeWorkspace) {
+    console.log(`[DEV] 复用本机数据目录: ${runtimeWorkspace}（Electron / Vite / Python 源码均实时加载仓库最新代码）`);
+  }
+  if (spec.mode === 'installed-shell') {
+    try {
+      const asarPath = path.join(path.dirname(spec.exe), 'resources', 'app.asar');
+      const devModePath = path.join(DESKTOP_DIR, 'dev-mode.cjs');
+      if (
+        fs.existsSync(asarPath) &&
+        fs.existsSync(devModePath) &&
+        fs.statSync(asarPath).mtimeMs < fs.statSync(devModePath).mtimeMs
+      ) {
+        console.warn(
+          '[DEV] 提示：当前回退到已安装的旧版 app.asar（不含最新 desktop/*.cjs 修复）；在 desktop 目录安装 electron 即可直跑最新主进程源码。'
+        );
+      }
+    } catch {
+      // ignore
+    }
+  }
   console.log('[DEV] 前端改 TSX/CSS 保存即热更（~0.1s）；后端改 .py 保存即热重载引擎（~1s，对局中暂缓重载）');
 
   const cleanup = () => {
@@ -167,7 +219,7 @@ async function main() {
     let sawAlive = false;
     const startedAt = Date.now();
     const poll = setInterval(() => {
-      const alive = isWindowsClientAlive();
+      const alive = isWindowsClientAlive(spec.exe);
       if (alive) {
         sawAlive = true;
         return;
@@ -175,7 +227,7 @@ async function main() {
       // Give the elevated process up to 20s to appear; once it has appeared and later exits, clean up Vite.
       if (sawAlive || Date.now() - startedAt > 20000) {
         clearInterval(poll);
-        console.log('[DEV] 检测到 HearthPilot-Client 已退出，正在关闭 Vite HMR…');
+        console.log('[DEV] 检测到客户端已退出，正在关闭 Vite HMR…');
         cleanup();
         process.exit(0);
       }
@@ -201,9 +253,9 @@ async function main() {
   appProc.on('exit', (code) => {
     // On Windows, either alwaysRunAsAdmin or clicking "管理员重启" inside the window exits the
     // non-elevated wrapper and spawns an elevated instance. Keep Vite alive until that client exits.
-    if (IS_WIN && spec.mode === 'installed-shell') {
+    if (IS_WIN) {
       setTimeout(() => {
-        if (isWindowsClientAlive()) {
+        if (isWindowsClientAlive(spec.exe)) {
           console.log('[DEV] 检测到管理员权限窗口正在运行，已保持 Vite HMR 常驻（关闭客户端后本终端随之退出）。');
           watchElevatedClientExit();
           return;

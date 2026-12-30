@@ -150,6 +150,7 @@ const DEV_SERVER_URL = resolveDevServerUrl(process.env, process.argv);
 const DEV_SOURCE_ROOT = resolveDevSourceRoot(process.env, process.argv);
 const DEV_WATCH_PY = Boolean(DEV_SOURCE_ROOT && isDevPythonWatchEnabled(process.env, process.argv));
 let pythonDevReloader = null;
+let devReloadInFlight = null;
 
 function readJsonSafe(filePath) {
   try {
@@ -677,12 +678,66 @@ function ensureSeededRuntimeWorkspace(seedDir) {
   }
 }
 
+function readCliProjectRootArg(argv = process.argv) {
+  if (!Array.isArray(argv)) return '';
+  for (const arg of argv) {
+    if (typeof arg === 'string' && arg.startsWith('--project-root=')) {
+      return arg.slice('--project-root='.length).trim();
+    }
+  }
+  return '';
+}
+
+function resolveInstalledBundledResourcesDir(projectRoot = '') {
+  if (app.isPackaged) return process.resourcesPath;
+  if (projectRoot) {
+    const localVenvPy = IS_WIN
+      ? [
+          path.join(projectRoot, '.venv', 'Scripts', 'python.exe'),
+          path.join(projectRoot, 'runtime', 'python', 'python.exe'),
+          path.join(projectRoot, 'python', 'python.exe'),
+        ]
+      : [
+          path.join(projectRoot, '.venv', 'bin', 'python3'),
+          path.join(projectRoot, '.venv', 'bin', 'python'),
+        ];
+    if (localVenvPy.some((p) => fs.existsSync(p))) {
+      return null;
+    }
+  }
+  const pyRel = IS_WIN
+    ? path.join('runtime', 'python', 'python.exe')
+    : path.join('runtime', 'python', 'bin', 'python3.12');
+  const candidates = [];
+  if (process.env.HEARTHPILOT_BUNDLED_RESOURCES) {
+    candidates.push(process.env.HEARTHPILOT_BUNDLED_RESOURCES);
+  }
+  if (IS_WIN) {
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'HearthPilot-Client', 'resources'));
+    }
+    candidates.push(
+      path.join(process.env.ProgramFiles || process.env.PROGRAMFILES || 'C:\\Program Files', 'HearthPilot-Client', 'resources')
+    );
+  } else if (IS_MAC) {
+    candidates.push('/Applications/HearthPilot-Client.app/Contents/Resources');
+  }
+  for (const dir of candidates) {
+    if (dir && fs.existsSync(path.join(dir, pyRel))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
 async function resolveProjectRoot(forcePrompt = false) {
   if (app.isPackaged) {
     return ensureSeededRuntimeWorkspace(path.join(process.resourcesPath, 'backend'));
   }
   if (!forcePrompt) {
     const candidates = [];
+    const cliProjectRoot = readCliProjectRootArg(process.argv);
+    if (cliProjectRoot) candidates.push(cliProjectRoot);
     if (process.env.HEARTHPILOT_CLIENT_ROOT) candidates.push(process.env.HEARTHPILOT_CLIENT_ROOT);
     if (process.env.HS_PILOT_ROOT) candidates.push(process.env.HS_PILOT_ROOT);
 
@@ -815,7 +870,10 @@ function buildBackendEnv(projectRoot = '') {
     PYTHONIOENCODING: 'utf-8',
     PYTHONUTF8: '1',
   };
-  const baseEnv = app.isPackaged ? bundledRuntime(process.resourcesPath, projectRoot, env).env : env;
+  const bundledResDir = app.isPackaged
+    ? process.resourcesPath
+    : resolveInstalledBundledResourcesDir(projectRoot);
+  const baseEnv = bundledResDir ? bundledRuntime(bundledResDir, projectRoot, env).env : env;
   return DEV_SOURCE_ROOT ? applyDevPythonEnv(baseEnv, DEV_SOURCE_ROOT) : baseEnv;
 }
 
@@ -823,8 +881,11 @@ function resolvePythonCommand(projectRoot) {
   const rpcRel = DEV_SOURCE_ROOT
     ? path.join(DEV_SOURCE_ROOT, 'desktop', 'engine', 'rpc_server.py')
     : resolveRpcScriptRel(projectRoot);
-  if (app.isPackaged) {
-    const { cmd } = bundledRuntime(process.resourcesPath, projectRoot, process.env);
+  const bundledResDir = app.isPackaged
+    ? process.resourcesPath
+    : resolveInstalledBundledResourcesDir(projectRoot);
+  if (bundledResDir) {
+    const { cmd } = bundledRuntime(bundledResDir, projectRoot, process.env);
     return { cmd, args: [rpcRel] };
   }
   if (IS_WIN) {
@@ -1094,12 +1155,13 @@ async function ensureBackendRunning(projectRoot) {
   });
 }
 
-async function stopManagedBackend(keepIntent = false) {
+async function stopManagedBackend(keepIntent = false, reason = '桌面引擎已停止') {
   await rpcBridge.stop({
     forceKillProcessTree,
     hardKillIfStillAlive,
     isPidAlive,
     keepIntent,
+    reason,
   });
 }
 
@@ -1119,11 +1181,36 @@ async function isManagedBackendBusy() {
   }
 }
 
+async function waitForDevReloadIfActive(maxWaitMs = 15000) {
+  const pending = devReloadInFlight;
+  if (!pending || isQuitting) return false;
+  try {
+    await Promise.race([
+      pending.catch(() => {}),
+      new Promise((r) => setTimeout(r, maxWaitMs)),
+    ]);
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
 async function reloadDevPythonBackend() {
+  if (devReloadInFlight) return devReloadInFlight;
   const root = activeProjectRoot || (await resolveProjectRoot(false));
   if (!root) return;
-  await stopManagedBackend(false);
-  await ensureBackendRunning(root);
+  const task = (async () => {
+    await stopManagedBackend(false, '桌面引擎正在热重载');
+    await ensureBackendRunning(root);
+  })();
+  devReloadInFlight = task;
+  try {
+    await task;
+  } finally {
+    if (devReloadInFlight === task) {
+      devReloadInFlight = null;
+    }
+  }
 }
 
 function startDevPythonWatcherIfEnabled() {
@@ -1613,21 +1700,42 @@ ipcMain.on('hs:match-update', (_event, data) => {
 });
 
 ipcMain.handle('hs:rpc', async (_event, req) => {
-  if (!rpcBridge.isRunning()) {
-    throw new Error('桌面引擎尚未启动，请重新连接');
-  }
-  const resp = await rpcBridge.request({
-    method: req?.method || 'GET',
+  const method = String(req?.method || 'GET').toUpperCase();
+  const reqOpts = {
+    method,
     path: req?.path || '/',
     query: req?.query || null,
     body: req?.body ?? null,
     timeoutMs: req?.timeoutMs || 12000,
-  });
+  };
   const reqPath = String(req?.path || '').split('?')[0];
-  if (reqPath === '/api/status' && resp && resp.data && typeof resp.data.running === 'boolean') {
-    macTrayCtrl?.ingestStatusSnapshot?.(resp.data);
+  const syncTray = (resp) => {
+    if (reqPath === '/api/status' && resp && resp.data && typeof resp.data.running === 'boolean') {
+      macTrayCtrl?.ingestStatusSnapshot?.(resp.data);
+    }
+    return resp?.data;
+  };
+  if (devReloadInFlight) {
+    await waitForDevReloadIfActive();
   }
-  return resp.data;
+  if (!rpcBridge.isRunning()) {
+    throw new Error('桌面引擎尚未启动，请重新连接');
+  }
+  try {
+    const resp = await rpcBridge.request(reqOpts);
+    return syncTray(resp);
+  } catch (err) {
+    // If a dev hot-reload interrupted an idempotent GET poll mid-flight, wait for the
+    // new Python engine to come up and transparently replay once without error spam.
+    if (devReloadInFlight && method === 'GET' && !isQuitting) {
+      await waitForDevReloadIfActive();
+      if (rpcBridge.isRunning()) {
+        const retryResp = await rpcBridge.request(reqOpts);
+        return syncTray(retryResp);
+      }
+    }
+    throw err;
+  }
 });
 
 ipcMain.handle('hs:pick-directory', async (_event, title, defaultPath) => {

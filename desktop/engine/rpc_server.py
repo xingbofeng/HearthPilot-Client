@@ -58,7 +58,8 @@ if os.name == "nt" and os.getenv("HPC_RUNTIME"):
     try:
         from cuda_runtime import activate
 
-        activate(_REPO_ROOT)
+        _cuda_root = Path(os.environ.get("HPC_HOME") or os.environ.get("HPC_PROJECT_ROOT") or _REPO_ROOT)
+        activate(_cuda_root)
     except Exception as _cuda_exc:
         sys.stderr.write(f"[WARN] CUDA overlay activation failed, falling back to CPU: {_cuda_exc}\n")
 
@@ -492,7 +493,7 @@ def _start_background_services() -> None:
     resident.bind_resident()
     automation.register_hotkey()
     threading.Thread(target=automation.hearthstone_foreground_guard, name="hs-fg-guard", daemon=True).start()
-    system.start_selfcheck_async()
+    system.start_selfcheck_async(delay_sec=1.5)
 
     def _deferred_startup() -> None:
         try:
@@ -510,6 +511,7 @@ def _start_background_services() -> None:
         except Exception as exc:
             state.log("WARN", f"自动配置炉石日志失败（不影响已配置环境）：{exc}")
         try:
+            time.sleep(2.5)
             state.run_log_cleanup(log_root=str(cfg.get("log_root") or ""), force=True)
         except Exception as exc:
             state.log("WARN", f"自动清理历史日志失败（不影响运行）：{exc}")

@@ -94,6 +94,9 @@ def is_admin() -> bool:
 IS_ADMIN = is_admin()
 
 
+_ELEVATED_CACHE: dict[str, tuple[float, Optional[bool]]] = {}
+
+
 def is_process_elevated(process_name: str = "Hearthstone.exe") -> Optional[bool]:
     """Check on Windows whether a running process (e.g. Hearthstone.exe) is elevated (UIPI check).
 
@@ -101,21 +104,47 @@ def is_process_elevated(process_name: str = "Hearthstone.exe") -> Optional[bool]
     """
     if sys.platform != "win32":
         return None
-    try:
-        import psutil
-    except ImportError:
-        return None
-    target_pid = None
     low = process_name.lower()
-    for proc in psutil.process_iter(["pid", "name"]):
+    now = time.monotonic()
+    cached = _ELEVATED_CACHE.get(low)
+    if cached is not None and (now - cached[0]) < 2.0:
+        return cached[1]
+
+    target_pid: Optional[int] = None
+    # Fast path for Hearthstone: FindWindow + GetWindowThreadProcessId (< 0.1ms vs ~380ms process_iter).
+    if low == "hearthstone.exe":
         try:
-            if str(proc.info.get("name") or "").lower() == low:
-                target_pid = int(proc.info["pid"])
-                break
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
+            import win32gui
+            import win32process
+
+            for title in ("炉石传说", "《爐石戰記》", "Hearthstone"):
+                hwnd = win32gui.FindWindow(None, title)
+                if hwnd:
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    if pid and pid > 0:
+                        target_pid = int(pid)
+                        break
+        except Exception:
+            pass
+
     if target_pid is None:
+        try:
+            import psutil
+        except ImportError:
+            return None
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                if str(proc.info.get("name") or "").lower() == low:
+                    target_pid = int(proc.info["pid"])
+                    break
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+
+    if target_pid is None:
+        _ELEVATED_CACHE[low] = (now, None)
         return None
+
+    result: Optional[bool] = None
     try:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         TOKEN_QUERY = 0x0008
@@ -126,30 +155,33 @@ def is_process_elevated(process_name: str = "Hearthstone.exe") -> Optional[bool]
         if not hproc:
             # Access denied opening a higher-integrity process from a non-admin token -> elevated
             err = ctypes.get_last_error()
-            return True if err == 5 else None
-        try:
-            htoken = ctypes.c_void_p()
-            if not advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htoken)):
-                return True if not IS_ADMIN else None
+            result = True if err == 5 else None
+        else:
             try:
-                elevation = ctypes.c_uint32(0)
-                ret_len = ctypes.c_uint32(0)
-                ok = advapi32.GetTokenInformation(
-                    htoken,
-                    TokenElevation,
-                    ctypes.byref(elevation),
-                    ctypes.sizeof(elevation),
-                    ctypes.byref(ret_len),
-                )
-                if ok:
-                    return bool(elevation.value)
+                htoken = ctypes.c_void_p()
+                if not advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htoken)):
+                    result = True if not IS_ADMIN else None
+                else:
+                    try:
+                        elevation = ctypes.c_uint32(0)
+                        ret_len = ctypes.c_uint32(0)
+                        ok = advapi32.GetTokenInformation(
+                            htoken,
+                            TokenElevation,
+                            ctypes.byref(elevation),
+                            ctypes.sizeof(elevation),
+                            ctypes.byref(ret_len),
+                        )
+                        if ok:
+                            result = bool(elevation.value)
+                    finally:
+                        kernel32.CloseHandle(htoken)
             finally:
-                kernel32.CloseHandle(htoken)
-        finally:
-            kernel32.CloseHandle(hproc)
+                kernel32.CloseHandle(hproc)
     except Exception:
-        return None
-    return None
+        result = None
+    _ELEVATED_CACHE[low] = (now, result)
+    return result
 
 
 # ---------------------------------------------------------------- Controller & Shared Locks

@@ -2287,3 +2287,64 @@ def test_bombs_and_plagues_injected_as_card_rows_in_both_player_and_opponent_dec
     assert oppo_bombs[0]["count"] == 2
     assert oppo_bombs[0]["is_hazard"] is True
 
+
+def test_non_dk_class_suppresses_corpse_counter_and_arena_high_wins_decodes_top_only(monkeypatch, tmp_path: Path) -> None:
+    """Verify non-DK classes (e.g. Mage) don't show spurious corpse counters and Arena high-wins sorts before decoding."""
+    import json
+    from hpc_operator.perception.tracker import archetype as arch_mod
+    from hpc_operator.perception.tracker.counters import MatchCountersTracker
+
+    db = _sample_cards_db()
+    ctr = MatchCountersTracker(db.get)
+    st = LogState()
+    for ln in [
+        "D 12:00:00.0000001 GameState.DebugPrintPower() - CREATE_GAME",
+        "D 12:00:00.0000002 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+        "D 12:00:00.0000003 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]",
+        "D 12:00:00.0000004 GameState.DebugPrintPower() -         tag=CURRENT_PLAYER value=1",
+        "D 12:00:00.0000005 GameState.DebugPrintPower() -         tag=CORPSES value=3",
+        "D 12:00:00.0000006 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2 GameAccountId=[hi=2 lo=2]",
+    ]:
+        evt = log_op.parse_line(ln)
+        if evt is not None:
+            update_state(st, evt)
+    mage_items = {c["key"]: c for c in ctr.counters_snapshot(st, my_hero_class="MAGE", deck_card_ids=["CS2_029"])}
+    assert "corpses" not in mage_items
+    dk_items = {c["key"]: c for c in ctr.counters_snapshot(st, my_hero_class="DEATHKNIGHT", deck_card_ids=[])}
+    assert "corpses" in dk_items
+
+    # Arena high-wins pre-sort: 200 raw rows with limit=3 must NOT decode all 200 deckstrings
+    decode_calls = 0
+    orig_decode = arch_mod.decode_hearthstone_deckstring
+
+    def counting_decode(code: str):
+        nonlocal decode_calls
+        if code == "AAECAf0EAA==":
+            decode_calls += 1
+        return orig_decode(code)
+
+    monkeypatch.setattr(arch_mod, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(arch_mod, "decode_hearthstone_deckstring", counting_decode)
+    sample_runs = [
+        {
+            "id": f"r-{i}",
+            "playerClass": "MAGE",
+            "wins": 12 if i < 5 else 8,
+            "losses": 0 if i < 5 else 3,
+            "deckScore": float(80 - (i % 10)),
+            "creationDate": f"2026-12-29T00:{i % 60:02d}:00Z",
+            "decklist": "AAECAf0EAA==",
+        }
+        for i in range(200)
+    ]
+    (tmp_path / "firestone_arena_high_wins.json").write_text(
+        json.dumps({"_fetched_at": 9999999999.0, "runs": sample_runs}),
+        encoding="utf-8",
+    )
+    res = arch_mod.fetch_arena_high_win_runs(hero_class="ALL", limit=3)
+    assert res["ok"] is True
+    assert res["total_available"] == 200
+    assert len(res["runs"]) == 3
+    assert all(r["wins"] == 12 for r in res["runs"])
+    assert decode_calls <= 6
+

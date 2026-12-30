@@ -1388,6 +1388,27 @@ def _zone_before_update(state, container):
         return None
 
 
+_opponent_action_observer = None
+
+
+def _observe_opponent_step(state, container) -> None:
+    """Fail-safe passive capture of opponent-turn actions into the active sample buffer."""
+    global _opponent_action_observer
+    try:
+        if _opponent_action_observer is None:
+            from hpc_operator.telemetry.sample_library import (
+                OpponentActionObserver,
+                record_opponent_step,
+            )
+
+            _opponent_action_observer = OpponentActionObserver(
+                on_action=lambda ev: record_opponent_step(event=ev, source_mode="auto")
+            )
+        _opponent_action_observer.observe_before_update(state, container)
+    except Exception:
+        pass
+
+
 def update_log_state():
     global active_game_generation
     global _last_snapshot_write, _log_revision_at
@@ -1397,9 +1418,10 @@ def update_log_state():
 
     previous_revision = log_state.revision
     for log_line_container in log_container.message_list:
-        # 卡组识别投降：先记住旧 ZONE（判断"打出"要用），再更新状态，
+        # 卡组识别投降：先记住旧 ZONE（判断"打出"要用），再记录对手回合复盘步骤、更新状态，
         # 最后把这行喂给规则引擎（内部 try/except，绝不影响主循环）。
         prev_zone = _zone_before_update(log_state, log_line_container)
+        _observe_opponent_step(log_state, log_line_container)
         ok = update_state(log_state, log_line_container)
         surrender_rules.engine.observe(log_state, log_line_container,
                                        prev_zone=prev_zone)

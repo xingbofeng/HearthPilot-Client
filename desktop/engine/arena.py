@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 from typing import Any, Optional
 
 from hpc_operator.actuator.arena_runner import (
@@ -53,6 +54,7 @@ _STATS_WARMING: bool = False
 _IDLE_LOG_LOCK = threading.Lock()
 _IDLE_LOG_TRACKER: Optional[ArenaLogTracker] = None
 _IDLE_DECKS_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "data": None}
+_IDLE_PASSIVE_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "data": None}
 
 
 def _lookup_idle_package_ids(key_card_id: str) -> tuple[str, ...]:
@@ -63,6 +65,31 @@ def _lookup_idle_package_ids(key_card_id: str) -> tuple[str, ...]:
         return tuple(snap.legendary_packages.get(key_card_id) or ())
     except Exception:
         return ()
+
+
+def _idle_log_fingerprint(log_root: str) -> tuple[Any, ...]:
+    """Cheap stat fingerprint of latest Arena.log & Decks.log so passive cache invalidates immediately on log updates."""
+    try:
+        root_p = Path(log_root)
+        sessions = sorted(
+            (p for p in root_p.iterdir() if p.is_dir() and p.name.startswith("Hearthstone_")),
+            key=lambda p: p.name,
+            reverse=True,
+        )[:4]
+    except OSError:
+        return ()
+    sig: list[tuple[str, int, int]] = []
+    for fname in ("Arena.log", "Decks.log"):
+        for sdir in sessions:
+            cand = sdir / fname
+            try:
+                st = cand.stat()
+                if st.st_size > 0:
+                    sig.append((str(cand), int(st.st_mtime_ns), int(st.st_size)))
+                    break
+            except OSError:
+                continue
+    return tuple(sig)
 
 
 def _passive_arena_log_snapshot(
@@ -77,6 +104,17 @@ def _passive_arena_log_snapshot(
     log_root = str(cfg.get("log_root") or "").strip()
     if not log_root or not os.path.isdir(log_root):
         return last_snap
+
+    now_mono = time.monotonic()
+    log_sig = _idle_log_fingerprint(log_root)
+    passive_key = (log_root, log_sig, a_cfg.get("arena_mode"), a_cfg.get("draft_source"), id(last_snap))
+    with _IDLE_LOG_LOCK:
+        if (
+            _IDLE_PASSIVE_CACHE["key"] == passive_key
+            and (now_mono - float(_IDLE_PASSIVE_CACHE["ts"])) < 1.5
+        ):
+            cached_passive = _IDLE_PASSIVE_CACHE["data"]
+            return dict(cached_passive) if isinstance(cached_passive, dict) else cached_passive
 
     with _IDLE_LOG_LOCK:
         if _IDLE_LOG_TRACKER is None or _IDLE_LOG_TRACKER.log_root != log_root:
@@ -122,9 +160,12 @@ def _passive_arena_log_snapshot(
     # If latest Arena.log explicitly closed the run, do not keep showing stale deck cards from last_snap.
     if arena_path is not None and draft_mode == "NO_ACTIVE_DRAFT" and not drafted_cards:
         if last_snap is None:
+            result_none = None
+            with _IDLE_LOG_LOCK:
+                _IDLE_PASSIVE_CACHE.update({"key": passive_key, "ts": time.monotonic(), "data": result_none})
             return None
         empty_curve = compute_mana_curve([], default_catalog())
-        return {
+        closed_snap = {
             **last_snap,
             "hero_class": "",
             "hero_class_zh": "",
@@ -136,15 +177,20 @@ def _passive_arena_log_snapshot(
             "arena_wins": 0,
             "arena_losses": 0,
         }
+        with _IDLE_LOG_LOCK:
+            _IDLE_PASSIVE_CACHE.update({"key": passive_key, "ts": time.monotonic(), "data": dict(closed_snap)})
+        return closed_snap
 
     if not has_live_log_data:
+        with _IDLE_LOG_LOCK:
+            _IDLE_PASSIVE_CACHE.update({"key": passive_key, "ts": time.monotonic(), "data": last_snap})
         return last_snap
 
     cat = default_catalog()
     curve = compute_mana_curve(drafted_cards, cat)
     deck_rows = summarize_drafted_deck(drafted_cards, cat)
     base = dict(last_snap) if isinstance(last_snap, dict) else {}
-    return {
+    live_snap = {
         "stage": base.get("stage") or "idle",
         "stage_label": base.get("stage_label") or "待机",
         "stage_note": base.get("stage_note") or "",
@@ -175,6 +221,9 @@ def _passive_arena_log_snapshot(
         "draft_visible": False,
         "draft_sidebar_phase": None,
     }
+    with _IDLE_LOG_LOCK:
+        _IDLE_PASSIVE_CACHE.update({"key": passive_key, "ts": time.monotonic(), "data": dict(live_snap)})
+    return live_snap
 
 
 class IdleDraftPreview:
@@ -189,16 +238,25 @@ class IdleDraftPreview:
         self._vision = ArenaVisionPerceiver()
 
     def poll(self, window: Optional[dict[str, Any]]) -> Optional[str]:
+        if not window:
+            with self._lock:
+                self._window = None
+                self._phase = None
+                self._observed_at = 0.0
+            return None
+
         if sys.platform == "win32":
             # Windows 待机保护：若共享 PaddleOCR 尚未热启加载（且非测试注入的 mock OCR / stub 方法），
-            # 绝不在待机状态每 2 秒触发 500MB+ / 40s 冷启 OCR 扫描整屏，避免拖垮天梯实测与内存。
+            # 绝不在待机状态触发冷启 OCR 或导入 paddle_adapter（会占用 import 锁 ~4s），避免拖垮状态轮询与内存。
             vision_dict = vars(self._vision) if hasattr(self._vision, "__dict__") else {}
             if "_recognize_roi" not in vision_dict and "draft_sidebar_phase" not in vision_dict:
                 backend = getattr(self._vision, "_ocr_backend", None)
                 if backend is None:
+                    paddle_mod = sys.modules.get("hpc_strategies.hsbox.ocr.paddle_adapter")
+                    if paddle_mod is None:
+                        return None
                     try:
-                        from hpc_strategies.hsbox.ocr.paddle_adapter import get_shared_ocr_adapter
-                        shared = get_shared_ocr_adapter()
+                        shared = paddle_mod.get_shared_ocr_adapter()
                         if not shared.is_ready():
                             return None
                     except Exception:
@@ -565,14 +623,33 @@ def arena_brief_snapshot() -> dict[str, Any]:
     }
 
 
+def is_arena_automation_active() -> bool:
+    """Zero-I/O check whether Arena automation (non-advising) is actively running or starting."""
+    with _ARENA_LOCK:
+        runner = _ARENA_RUNNER
+        running = bool(_ARENA_THREAD is not None and _ARENA_THREAD.is_alive())
+        starting = _ARENA_STARTING
+    if not (running or starting):
+        return False
+    if runner is not None:
+        try:
+            snap = runner.snapshot()
+            if isinstance(snap, dict) and snap.get("advising_only"):
+                return False
+        except Exception:
+            pass
+    return True
+
+
 def _arena_ocr_status() -> dict[str, bool]:
-    """Non-blocking snapshot of shared OCR engine readiness (never triggers cold load)."""
+    """Non-blocking snapshot of shared OCR engine readiness (never triggers cold load or heavy import)."""
     if sys.platform == "darwin":
         return {"ready": True, "warming": False}
+    paddle_mod = sys.modules.get("hpc_strategies.hsbox.ocr.paddle_adapter")
+    if paddle_mod is None:
+        return {"ready": False, "warming": False}
     try:
-        from hpc_strategies.hsbox.ocr.paddle_adapter import get_shared_ocr_adapter
-
-        shared = get_shared_ocr_adapter()
+        shared = paddle_mod.get_shared_ocr_adapter()
         ready = bool(shared.is_ready())
         warming = bool(shared.is_warming_up()) if not ready else False
         return {"ready": ready, "warming": warming}

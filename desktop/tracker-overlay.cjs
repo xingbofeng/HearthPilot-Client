@@ -27,30 +27,51 @@ function computeTrackerOverlayLayout(client, frame, displays, options = {}) {
 
   let canDockLeft = false;
   let canDockRight = false;
+  let outerLeftW = desiredPanelW;
+  let outerRightW = desiredPanelW;
+  const MIN_OUTER_PANEL_W = 174;
   if (win32 && Array.isArray(displays) && displays.length > 0) {
-    canDockLeft = displays.some(({ workArea }) => {
-      const x = fRect.x - desiredPanelW - PANEL_GAP;
-      return x >= workArea.x + 4 && x + desiredPanelW <= workArea.x + workArea.width - 4;
-    });
-    canDockRight = displays.some(({ workArea }) => {
-      const x = fRect.x + fRect.width + PANEL_GAP;
-      return x >= workArea.x + 4 && x + desiredPanelW <= workArea.x + workArea.width - 4;
-    });
+    for (const { workArea } of displays) {
+      if (fRect.y >= workArea.y + workArea.height || fRect.y + fRect.height <= workArea.y) continue;
+      const availLeft = Math.floor((fRect.x - PANEL_GAP) - (workArea.x + 4));
+      if (availLeft >= MIN_OUTER_PANEL_W) {
+        canDockLeft = true;
+        outerLeftW = Math.min(desiredPanelW, availLeft);
+      }
+      const availRight = Math.floor((workArea.x + workArea.width - 4) - (fRect.x + fRect.width + PANEL_GAP));
+      if (availRight >= MIN_OUTER_PANEL_W) {
+        canDockRight = true;
+        outerRightW = Math.min(desiredPanelW, availRight);
+      }
+    }
   }
 
   // Clamp inside-client panel width to the outer 16:9 side wood gutter whenever wide enough
   // so panels NEVER intrude into the 4:3 playable board or End Turn button ROI!
   const insideSafeW = sideGutterW >= 178 ? Math.min(desiredPanelW, sideGutterW) : desiredPanelW;
-  const leftW = canDockLeft ? desiredPanelW : insideSafeW;
-  const rightW = canDockRight ? desiredPanelW : insideSafeW;
+  const leftW = canDockLeft ? outerLeftW : insideSafeW;
+  const rightW = canDockRight ? outerRightW : insideSafeW;
 
+  const leftOff = options.leftOffset || { x: 0, y: 0 };
+  const rightOff = options.rightOffset || { x: 0, y: 0 };
+
+  const aiBounds =
+    options.aiOverlayBounds &&
+    Number(options.aiOverlayBounds.width) > 0 &&
+    Number(options.aiOverlayBounds.height) > 0
+      ? options.aiOverlayBounds
+      : null;
+
+  const overlapsHorizontally = (ax, aw, bx, bw) =>
+    Math.min(ax + aw, bx + bw) - Math.max(ax, bx) > 20;
+
+  // Match macOS layout on Windows too: Opponent Tracker stacks vertically under the AI Match Overlay
+  // on the LEFT outer edge, while Player Deck Tracker keeps a single clean full-height column on the
+  // RIGHT outer edge (never creating a two-column horizontal stack on the right).
   const leftPanelAbsX = canDockLeft ? fRect.x - leftW - PANEL_GAP : client.x + PANEL_GAP;
   const rightPanelAbsX = canDockRight
     ? fRect.x + fRect.width + PANEL_GAP
     : client.x + client.width - rightW - PANEL_GAP;
-
-  const leftOff = options.leftOffset || { x: 0, y: 0 };
-  const rightOff = options.rightOffset || { x: 0, y: 0 };
 
   const absLeftX = Math.round(leftPanelAbsX + (Number(leftOff.x) || 0));
   const absRightX = Math.round(rightPanelAbsX + (Number(rightOff.x) || 0));
@@ -78,25 +99,14 @@ function computeTrackerOverlayLayout(client, frame, displays, options = {}) {
     width: Math.round(stageW * 0.36),
   };
 
-  // Avoid overlap with AI match overlay on whichever side shares the same horizontal column
-  // (prefers live measured `aiOverlayBounds` from `bindMatchOverlay`, covering macOS left gutter,
-  // Windows fullscreen inside-gutter, AND Windows windowed outer-dock!).
-  const aiBounds =
-    options.aiOverlayBounds &&
-    Number(options.aiOverlayBounds.width) > 0 &&
-    Number(options.aiOverlayBounds.height) > 0
-      ? options.aiOverlayBounds
-      : null;
-
-  const overlapsHorizontally = (ax, aw, bx, bw) =>
-    Math.min(ax + aw, bx + bw) - Math.max(ax, bx) > 20;
-
+  // Stack vertically 8px below the AI Match Overlay whenever both occupy the same column
+  // (AI top + Opponent Tracker/Graveyard below on LEFT; Player Deck Tracker stays untouched on RIGHT).
   let aiShiftLeft = 0;
   let aiLeftMeasured = false;
   if (aiBounds && overlapsHorizontally(aiBounds.x, aiBounds.width, absLeftX, leftW)) {
     aiShiftLeft = Math.max(0, Math.round(aiBounds.y + aiBounds.height - winY));
     aiLeftMeasured = true;
-  } else if (options.aiOverlayOnLeft && !canDockLeft && !aiBounds) {
+  } else if (options.aiOverlayOnLeft && !aiBounds) {
     aiShiftLeft = Math.round(contentH * 0.58);
   }
 
@@ -105,7 +115,7 @@ function computeTrackerOverlayLayout(client, frame, displays, options = {}) {
   if (aiBounds && overlapsHorizontally(aiBounds.x, aiBounds.width, absRightX, rightW)) {
     aiShiftRight = Math.max(0, Math.round(aiBounds.y + aiBounds.height - winY));
     aiRightMeasured = true;
-  } else if (options.aiOverlayOnRight && !canDockRight && !aiBounds) {
+  } else if (options.aiOverlayOnRight && !aiBounds) {
     aiShiftRight = Math.round(contentH * 0.58);
   }
 

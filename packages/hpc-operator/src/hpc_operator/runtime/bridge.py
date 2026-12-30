@@ -22,6 +22,23 @@ from hpc_operator.perception.observation_adapter import (
 )
 from hpc_operator.runtime.agent_broker import AgentDecisionPending, InteractiveAgentStrategyProvider
 
+_SHARED_HUD_PREDICTOR: Any = None
+
+
+def _get_shared_hud_predictor() -> Any:
+    """Lazy singleton `OpponentArchetypePredictor` sharing the HUD's Constructed card stats."""
+    global _SHARED_HUD_PREDICTOR
+    if _SHARED_HUD_PREDICTOR is None:
+        from hpc_operator.perception.card_catalog import default_catalog
+        from hpc_operator.perception.tracker.archetype import OpponentArchetypePredictor
+
+        cat = default_catalog()
+        cards_by_id = cat.raw_cards_dict() if cat is not None else {}
+        _SHARED_HUD_PREDICTOR = OpponentArchetypePredictor(
+            lambda cid: cards_by_id.get(str(cid)) if cid else None
+        )
+    return _SHARED_HUD_PREDICTOR
+
 
 class ProtocolEngineBridge:
     """Adapter implementing `StrategyPlannerPort` for any SDK `StrategyProvider`.
@@ -46,6 +63,7 @@ class ProtocolEngineBridge:
         record_dir: Optional[Path] = None,
         turn_duration_sec: float = 75.0,
         clock: Callable[[], float] = time.monotonic,
+        use_hud_mulligan: bool = True,
     ) -> None:
         self.provider = provider
         self.strategy_key = strategy_key
@@ -57,6 +75,7 @@ class ProtocolEngineBridge:
         self._record_dir = Path(record_dir) if record_dir else None
         self._turn_duration_sec = float(turn_duration_sec)
         self._clock = clock
+        self._use_hud_mulligan = bool(use_hud_mulligan)
 
         self._last_turn: Optional[int] = None
         self._turn_started_at: Optional[float] = None
@@ -215,6 +234,167 @@ class ProtocolEngineBridge:
                     provider_id=self.strategy_key,
                 )
 
+    def _resolve_deck_card_ids_for_mulligan(self, state: Any, obs: Any) -> list[str]:
+        """Resolve known 30-card deck list for HUD deck-aware Mulligan (deckstring -> Decks.log -> LogState)."""
+        code = str(self.deck_code or getattr(obs, "deck_code", "") or "").strip()
+        if code:
+            try:
+                from hpc_operator.perception.arena_log import decode_hearthstone_deckstring_full
+
+                dec = decode_hearthstone_deckstring_full(code)
+                if isinstance(dec, dict) and dec.get("cards"):
+                    return [str(c) for c in dec["cards"] if c]
+            except Exception:
+                pass
+        hero_class = str(getattr(getattr(obs, "me", None), "hero_class", "") or "").strip().upper()
+        try:
+            from hpc_operator.perception import config as cfg_mod
+            from hpc_operator.perception.tracker.engine import _read_latest_constructed_deck_from_decks_log
+
+            log_root = str(getattr(cfg_mod, "HEARTHSTONE_LOG_ROOT", "") or "").strip()
+            if not log_root:
+                log_root = str((cfg_mod.load_config() or {}).get("log_root") or "").strip()
+            if log_root:
+                info = _read_latest_constructed_deck_from_decks_log(
+                    log_root,
+                    preferred_hero_class=hero_class,
+                )
+                if isinstance(info, dict) and info.get("cards"):
+                    return [str(c) for c in info["cards"] if c]
+        except Exception:
+            pass
+        # Fallback: extract already-revealed friendly deck entities from LogState if available
+        ls = getattr(state, "log_state", None)
+        if ls is not None:
+            my_pid = str(getattr(ls, "my_player_id", "0") or "0")
+            if my_pid != "0":
+                out: list[str] = []
+                for ent in (getattr(ls, "entity_dict", None) or {}).values():
+                    if str(ent.query_tag("CONTROLLER") or "") != my_pid:
+                        continue
+                    cid = str(getattr(ent, "card_id", "") or "").strip()
+                    if not cid or cid in ("GAME_005", "COIN"):
+                        continue
+                    ctype = str(getattr(ent, "cardtype", "") or ent.query_tag("CARDTYPE") or "").upper()
+                    if ctype in ("HERO", "HERO_POWER", "ENCHANTMENT", "GAME", "PLAYER"):
+                        continue
+                    out.append(cid)
+                if out:
+                    return out
+        return []
+
+    def _try_hud_mulligan(self, state: Any, obs: Any) -> Optional[DecisionTrace]:
+        """Use the Deck Tracker HUD mulligan data source first; return None to fall back to AI."""
+        me = getattr(obs, "me", None)
+        hand = tuple(getattr(me, "hand", None) or ()) if me is not None else ()
+        if not hand:
+            return None
+
+        t0 = time.perf_counter()
+        offered: list[tuple[int, str, str]] = []
+        has_coin = False
+        for c in hand:
+            cid = str(getattr(c, "card_id", "") or "").strip()
+            name_zh = str(getattr(c, "name_zh", "") or cid)
+            is_coin = bool(getattr(c, "is_coin", False)) or cid in ("GAME_005", "COIN") or name_zh in ("幸运币", "The Coin")
+            if is_coin:
+                has_coin = True
+                continue
+            if not cid:
+                return None
+            offered.append((int(c.slot), cid, name_zh))
+        if not offered:
+            return None
+
+        try:
+            from hpc_operator.perception.card_catalog import default_catalog
+            from hpc_strategies.arena.mulligan_advisor import advise_deck_mulligan
+
+            cat = default_catalog()
+            cards_by_id = cat.raw_cards_dict() if cat is not None else {}
+            offered_cids = [cid for _, cid, _ in offered]
+            # Require at least one recognized card in the HUD card catalog so synthetic/offline tests fall back cleanly
+            if not cards_by_id or not any(cid in cards_by_id for cid in offered_cids):
+                return None
+
+            hero_class = str(getattr(me, "hero_class", "") or "").strip().upper()
+            if (not hero_class or hero_class == "UNKNOWN") and getattr(me, "hero", None) is not None and cat is not None:
+                hero_class = str(cat.resolve_hero_class(getattr(me.hero, "card_id", "") or "") or "").upper()
+
+            opp = getattr(obs, "opponent", None)
+            oppo_hp_cid = str(getattr(getattr(opp, "hero_power", None), "card_id", "") or "").strip()
+
+            ls = getattr(state, "log_state", None)
+            game_type = str(
+                getattr(state, "game_type", "")
+                or getattr(ls, "game_type", "")
+                or ""
+            ).strip().upper()
+            obs_fmt = str(getattr(obs, "format", "") or "").strip().upper()
+            is_arena = obs_fmt == "ARENA" or game_type in ("GT_ARENA", "GT_UNDERGROUND_ARENA")
+
+            constructed_stats = None
+            if not is_arena:
+                try:
+                    predictor = _get_shared_hud_predictor()
+                    constructed_stats = predictor.constructed_card_stats(
+                        hero_class or "ALL",
+                        allow_remote_warm=True,
+                    )
+                except Exception:
+                    constructed_stats = None
+
+            deck_cids = self._resolve_deck_card_ids_for_mulligan(state, obs)
+            going_first = (not has_coin) and (len(offered) <= 3)
+
+            res = advise_deck_mulligan(
+                opening_card_ids=offered_cids,
+                going_first=going_first,
+                deck_card_ids=deck_cids,
+                hero_class=hero_class,
+                oppo_hero_power_card_id=oppo_hp_cid,
+                is_arena=is_arena,
+                game_type=game_type,
+                constructed_card_stats=constructed_stats,
+                cards_by_id=cards_by_id,
+            )
+            cards_advice = res.get("cards") if isinstance(res, dict) else None
+            if not isinstance(cards_advice, list) or len(cards_advice) != len(offered):
+                return None
+
+            replace_slots: list[int] = []
+            keep_slots: list[int] = []
+            notes: list[str] = []
+            for (orig_slot, _cid, orig_name), item in zip(offered, cards_advice):
+                verdict = str(item.get("verdict") or "LEAN_KEEP").upper()
+                verdict_zh = str(item.get("verdict_zh") or verdict)
+                reason_txt = str(item.get("reason") or "")
+                cname = str(item.get("name_zh") or orig_name)
+                if verdict in ("TOSS", "LEAN_TOSS"):
+                    replace_slots.append(orig_slot)
+                else:
+                    keep_slots.append(orig_slot)
+                notes.append(f"{cname}[{verdict_zh}:{reason_txt}]" if reason_txt else f"{cname}[{verdict_zh}]")
+
+            for c in hand:
+                if int(c.slot) not in replace_slots and int(c.slot) not in keep_slots:
+                    keep_slots.append(int(c.slot))
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            src_tag = "竞技场数据" if is_arena else "HUD构筑数据"
+            return DecisionTrace(
+                action=GameAction.keep_mulligan(
+                    tuple(sorted(keep_slots)),
+                    replace_slots=tuple(sorted(replace_slots)),
+                ),
+                winrate=0.52,
+                reason=f"{src_tag}换牌：" + "；".join(notes),
+                latency_ms=elapsed_ms,
+                provider_id="hud:mulligan",
+            )
+        except Exception:
+            return None
+
     def choose_mulligan(self, state: Any) -> Optional[list[int]]:
         self._ensure_loaded()
         self.last_pending_agent = False
@@ -225,20 +405,28 @@ class ProtocolEngineBridge:
             rope_remaining_sec=self._turn_duration_sec,
         )
         self._ensure_match(obs.match_id)
-        try:
-            trace = self.provider.decide(obs)
-        except AgentDecisionPending:
-            self.last_pending_agent = True
-            return None
-        except ProtocolActionError as exc:
-            if exc.error_code == "LIVE_AGENT_DISABLED":
+
+        used_hud = False
+        trace: Optional[DecisionTrace] = None
+        if self._use_hud_mulligan:
+            trace = self._try_hud_mulligan(state, obs)
+            used_hud = trace is not None
+
+        if trace is None:
+            try:
+                trace = self.provider.decide(obs)
+            except AgentDecisionPending:
                 self.last_pending_agent = True
-                fp = obs.effective_fingerprint()
-                if self._last_gate_warn_fp != fp:
-                    self._last_gate_warn_fp = fp
-                    self._report(f"[Agent 门禁] {exc.message}")
                 return None
-            raise
+            except ProtocolActionError as exc:
+                if exc.error_code == "LIVE_AGENT_DISABLED":
+                    self.last_pending_agent = True
+                    fp = obs.effective_fingerprint()
+                    if self._last_gate_warn_fp != fp:
+                        self._last_gate_warn_fp = fp
+                        self._report(f"[Agent 门禁] {exc.message}")
+                    return None
+                raise
         if self._recorder is not None:
             self._recorder.record_step(obs, trace)
         try:
@@ -273,7 +461,9 @@ class ProtocolEngineBridge:
             if rep_names
             else f"全部保留 [{', '.join(keep_names) or '全部'}]"
         )
-        self._report(f"[策略换牌] {summary}")
+        prefix = "[HUD 换牌]" if used_hud else "[策略换牌·AI兜底]"
+        detail_suffix = f" · {trace.reason}" if (used_hud and trace.reason) else ""
+        self._report(f"{prefix} {summary}{detail_suffix}")
         return replace_slots
 
     def plan(

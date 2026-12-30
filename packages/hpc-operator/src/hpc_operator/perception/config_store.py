@@ -11,6 +11,7 @@ Why SQLite instead of raw read-modify-write on ui_config.json?
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sqlite3
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 _STORE_LOCK = threading.RLock()
+_READ_CACHE: dict[str, tuple[tuple[tuple[int, int], ...], dict[str, Any]]] = {}
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS kv_config (
@@ -145,14 +147,51 @@ def _sync_from_external_json_if_needed(conn: sqlite3.Connection, json_path: Path
     return False
 
 
+def _stat_pair(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _files_sig(db_file: Path, json_path: Path) -> tuple[tuple[int, int], ...]:
+    wal_stat = _stat_pair(Path(str(db_file) + "-wal"))
+    # A 0-byte -wal (and -shm) is created/deleted whenever any SQLite connection merely opens/closes
+    # in WAL mode without writing; only a non-empty WAL contains uncheckpointed mutations.
+    effective_wal = wal_stat if wal_stat[1] > 0 else (0, 0)
+    return (
+        _stat_pair(db_file),
+        effective_wal,
+        _stat_pair(json_path),
+    )
+
+
+def _cache_key(db_file: Path, json_path: Path) -> str:
+    return f"{os.path.normcase(str(db_file.resolve()))}|{os.path.normcase(str(json_path.resolve()))}"
+
+
 def read_all(config_path: Path) -> tuple[dict[str, Any], bool]:
     """Read the full configuration dictionary from SQLite (migrating legacy JSON if needed).
+
+    Uses a stat-validated in-memory cache and lock-free read-only SQLite queries on the common
+    path so high-frequency `/api/status` polls NEVER acquire `BEGIN IMMEDIATE` write locks or
+    contend on WAL fsyncs. Falls back to `BEGIN IMMEDIATE` only when creating the DB or
+    ingesting an externally edited `ui_config.json`.
 
     Returns `(config_dict, legacy_parse_failed)`.
     """
     json_path = Path(config_path)
     db_file = db_path_for(json_path)
+    ckey = _cache_key(db_file, json_path)
+
     with _STORE_LOCK:
+        sig = _files_sig(db_file, json_path)
+        if sig[0] != (0, 0):
+            cached = _READ_CACHE.get(ckey)
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1]), False
+
         # If DB does not exist yet and JSON is broken, preserve broken JSON without creating DB.
         if not db_file.is_file() and json_path.is_file():
             data, parse_failed = _read_legacy_json(json_path)
@@ -160,6 +199,28 @@ def read_all(config_path: Path) -> tuple[dict[str, Any], bool]:
                 return {}, True
             if not data:
                 return {}, False
+
+        # Fast read-only path when DB already exists and external ui_config.json has not changed.
+        if db_file.is_file():
+            need_write_sync = False
+            try:
+                ro_conn = sqlite3.connect(str(db_file), timeout=15.0, isolation_level=None)
+                try:
+                    ro_conn.execute("PRAGMA busy_timeout=15000;")
+                    if json_path.is_file():
+                        json_sig_str = f"{sig[2][0]}:{sig[2][1]}"
+                        last_sig = _get_meta(ro_conn, "mirror_sig")
+                        if last_sig != json_sig_str:
+                            need_write_sync = True
+                    if not need_write_sync:
+                        result = _fetch_all_rows(ro_conn)
+                        _READ_CACHE[ckey] = (_files_sig(db_file, json_path), copy.deepcopy(result))
+                        return result, False
+                finally:
+                    ro_conn.close()
+            except sqlite3.OperationalError:
+                need_write_sync = True
+
         conn = _connect(db_file)
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -167,18 +228,21 @@ def read_all(config_path: Path) -> tuple[dict[str, Any], bool]:
                 parse_failed = _sync_from_external_json_if_needed(conn, json_path)
                 result = _fetch_all_rows(conn)
                 conn.execute("COMMIT")
-                return result, parse_failed
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
         finally:
             conn.close()
+        if not parse_failed:
+            _READ_CACHE[ckey] = (_files_sig(db_file, json_path), copy.deepcopy(result))
+        return result, parse_failed
 
 
 def update_keys(config_path: Path, patch: dict[str, Any], *, mirror_json: bool = True) -> dict[str, Any]:
     """Atomically upsert only the specified keys in SQLite (`BEGIN IMMEDIATE`) and return full config."""
     json_path = Path(config_path)
     db_file = db_path_for(json_path)
+    ckey = _cache_key(db_file, json_path)
     with _STORE_LOCK:
         conn = _connect(db_file)
         try:
@@ -198,12 +262,13 @@ def update_keys(config_path: Path, patch: dict[str, Any], *, mirror_json: bool =
                     if mirror_stat is not None:
                         _set_meta(conn, "mirror_sig", f"{mirror_stat[0]}:{mirror_stat[1]}")
                 conn.execute("COMMIT")
-                return full
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
         finally:
             conn.close()
+        _READ_CACHE[ckey] = (_files_sig(db_file, json_path), copy.deepcopy(full))
+        return full
 
 
 def replace_all(config_path: Path, data: dict[str, Any], *, mirror_json: bool = True) -> dict[str, Any]:
