@@ -1730,7 +1730,10 @@ def test_sdk_bridge_uses_hud_mulligan_first_with_ai_fallback(
 
 def test_custom_llm_strategy_blocks_friendly_damage_spell_blunder():
     """Verify 1-shot self-correction catches casting a pure damage spell onto our own minion (e.g. 传承之火 -> 己方先知)."""
-    import desktop.engine.agent as agent_mod
+    desktop_dir = str(REPO_ROOT / "desktop")
+    if desktop_dir not in sys.path:
+        sys.path.insert(0, desktop_dir)
+    from engine import agent as agent_mod
 
     ns: dict[str, Any] = {"__file__": str(REPO_ROOT / "test_custom_llm_ff.py")}
     exec(compile(agent_mod._CUSTOM_LLM_STRATEGY_PY, "<custom_llm_ff>", "exec"), ns)
