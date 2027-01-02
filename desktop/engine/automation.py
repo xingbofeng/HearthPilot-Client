@@ -147,8 +147,29 @@ def api_control_status() -> dict[str, Any]:
     }
 
 
+def _refocus_hearthstone_async(ctrl) -> None:
+    """Bring Hearthstone back to front right after a pill/HUD click or hotkey handoff.
+
+    On macOS, clicking a button inside Electron's floating control pill can cause
+    WindowServer to activate the Electron host app (sliding out of Hearthstone's
+    Fullscreen Space back to HearthPilot-Client's main window). Re-focusing
+    Hearthstone immediately keeps the player right inside the match!
+    """
+    def _worker() -> None:
+        try:
+            from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
+
+            ctrl.mark_hearthstone_focused()
+            focus_hearthstone_if_present()
+            ctrl.mark_hearthstone_focused()
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="hs-handoff-focus", daemon=True).start()
+
+
 def api_control_handoff(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Handle explicit user handoff actions: return_to_ai | lock_turn | toggle | ignore_rope."""
+    """Handle explicit user handoff actions: return_to_ai | yield | toggle | ignore_rope."""
     body = body or {}
     action = str(body.get("action") or "return_to_ai").strip().lower()
     source = str(body.get("source") or "ui").strip() or "ui"
@@ -156,15 +177,24 @@ def api_control_handoff(body: Optional[dict[str, Any]] = None) -> dict[str, Any]
 
     ctrl = get_user_priority_controller()
     if action == "return_to_ai":
-        return ctrl.request_return_to_ai(source=source)
-    if action == "lock_turn":
-        reason = str(body.get("reason") or "用户主动锁定本回合").strip()
-        return ctrl.request_lock_turn(reason=reason)
-    if action == "ignore_rope":
-        return ctrl.request_ignore_rope()
-    if action == "toggle":
-        return ctrl.request_toggle(source=source)
-    return {"ok": False, "error": f"不支持的控制权指令：{action}"}
+        res = ctrl.request_return_to_ai(source=source)
+    elif action in ("yield", "lock_turn"):
+        reason = str(body.get("reason") or "").strip()
+        res = ctrl.request_manual_yield(reason=reason)
+    elif action == "ignore_rope":
+        res = ctrl.request_ignore_rope()
+    elif action == "toggle":
+        res = ctrl.request_toggle(source=source)
+    else:
+        return {"ok": False, "error": f"不支持的控制权指令：{action}"}
+
+    resolved = str(res.get("resolved_action") or action)
+    if res.get("ok") and (
+        resolved == "return_to_ai"
+        or (sys.platform == "darwin" and source in ("pill", "match_hud"))
+    ):
+        _refocus_hearthstone_async(ctrl)
+    return res
 
 
 # ---------------------------------------------------------------- FSM Automation Thread

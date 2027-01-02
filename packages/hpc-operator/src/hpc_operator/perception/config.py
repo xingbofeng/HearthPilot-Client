@@ -289,18 +289,16 @@ DEFAULT_HUMAN_LIKE_EXTRAS = {
 # ---------------------------------------------------------------- 用户优先与防抢鼠礼让
 # 解决 Windows / macOS 单桌面下 AI 评测操作与用户日常操作争抢鼠标/焦点的问题：
 #   enabled                  : 总开关（默认开启）
-#   idle_return_seconds      : 用户停手空闲多久后平滑交回 AI（1.0~10.0 秒）
+#   idle_return_seconds      : 用户停手空闲多久后平滑继续 AI 评测（1.0~10.0 秒）
 #   restore_window_and_cursor: 本回合操作完毕或切到对手回合时，自动还原原前台窗口与光标
-#   lock_on_manual_play      : 检测到用户在炉石内手动出牌/攻击时，自动锁定本回合不打断
 #   rope_policy              : 临近烧绳策略：warn_only（仅提醒不强抢）| force_takeover（兜底接管）
 #   rope_threshold_seconds   : 预计回合剩余 <= 该秒数时触发烧绳提醒（默认 15s）
-#   hotkey                   : 全局主动交回 / 锁定本回合快捷键（默认 Alt+R）
+#   hotkey                   : 全局继续评测 / 手动接管快捷键（默认 Alt+R）
 #   pill_enabled             : 是否显示屏幕顶部全局悬浮控制胶囊
 DEFAULT_USER_PRIORITY = {
     "enabled": True,
     "idle_return_seconds": 3.0,
     "restore_window_and_cursor": True,
-    "lock_on_manual_play": True,
     "rope_policy": "warn_only",
     "rope_threshold_seconds": 15.0,
     "hotkey": "Alt+R",
@@ -1348,7 +1346,6 @@ def normalize_user_priority_settings(raw: object = None) -> dict:
     try:
         cfg["enabled"] = bool(cfg["enabled"])
         cfg["restore_window_and_cursor"] = bool(cfg["restore_window_and_cursor"])
-        cfg["lock_on_manual_play"] = bool(cfg["lock_on_manual_play"])
         cfg["pill_enabled"] = bool(cfg["pill_enabled"])
         idle_s = float(cfg["idle_return_seconds"])
         cfg["idle_return_seconds"] = round(max(1.0, min(10.0, idle_s)), 1)

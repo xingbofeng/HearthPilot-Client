@@ -58,11 +58,14 @@ test('ControlPillOverlay and MatchOverlay wire handoff controls and accessibilit
     'utf8',
   );
 
-  // Pill renders all 4 primary control states plus opponent-idle & dedicated drag handle
+  // Pill renders simplified states (AI 评测中 / 手动接管中 / 烧绳提醒 / 对方回合) without turn-lock complexity
   assert.match(pillSrc, /st === 'ai_executing'/);
   assert.match(pillSrc, /st === 'user_yield'/);
-  assert.match(pillSrc, /st === 'turn_locked'/);
   assert.match(pillSrc, /st === 'rope_alert'/);
+  assert.match(pillSrc, /AI 评测中/);
+  assert.match(pillSrc, /手动接管中/);
+  assert.match(pillSrc, /继续评测/);
+  assert.doesNotMatch(pillSrc, /turn_locked/);
   assert.match(pillSrc, /cp-drag-handle/);
   assert.match(pillSrc, /setPointerCapture/);
   assert.match(pillCss, /prefers-reduced-motion: no-preference/);
@@ -70,13 +73,18 @@ test('ControlPillOverlay and MatchOverlay wire handoff controls and accessibilit
 
   // MatchOverlay exposes control bar and measures all interactive buttons for click-through hit-testing
   assert.match(matchSrc, /HudControlBar/);
+  assert.match(matchSrc, /AI 评测中/);
+  assert.match(matchSrc, /手动接管中/);
+  assert.match(matchSrc, /继续评测/);
+  assert.doesNotMatch(matchSrc, /turn_locked/);
   assert.match(matchSrc, /querySelectorAll\('button'\)/);
   assert.match(matchSrc, /controlHandoff/);
 
-  // Settings UI includes user-priority section (enabled by default, no Beta tag) and avoids non-compliant wording
+  // Settings UI includes user-priority section (enabled by default, no Beta tag, no lock toggle) and avoids non-compliant wording
   assert.match(humanSrc, /用户优先与防抢鼠礼让/);
   assert.match(humanSrc, /enabled:\s*true/);
   assert.doesNotMatch(humanSrc, />\s*Beta\s*</);
+  assert.doesNotMatch(humanSrc, /lock_on_manual_play/);
   assert.match(humanSrc, /saveUserPriority/);
   assert.match(humanSrc, /ParaDesk/);
   assert.doesNotMatch(humanSrc, /挂机/);

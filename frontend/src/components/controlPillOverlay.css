@@ -52,11 +52,6 @@
   box-shadow: 0 6px 26px rgba(245, 158, 11, 0.52), inset 0 1px 0 rgba(254, 240, 138, 0.26);
 }
 
-.cp-pill[data-state='turn_locked'] {
-  border-color: rgba(129, 140, 248, 0.82);
-  box-shadow: 0 6px 22px rgba(79, 70, 229, 0.32), inset 0 1px 0 rgba(199, 210, 254, 0.18);
-}
-
 .cp-pill[data-state='rope_alert'] {
   border-color: rgba(239, 68, 68, 0.92);
   box-shadow: 0 6px 24px rgba(220, 38, 38, 0.42), inset 0 1px 0 rgba(254, 202, 202, 0.2);
@@ -146,7 +141,6 @@
   flex-shrink: 0;
 }
 
-.cp-icon--indigo { color: #a5b4fc; }
 .cp-icon--red { color: #f87171; }
 
 .cp-text {

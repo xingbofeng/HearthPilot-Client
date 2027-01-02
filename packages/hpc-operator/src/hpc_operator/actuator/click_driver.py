@@ -66,7 +66,7 @@ def _default_mouse_controller():
     else:
         base = Controller()
     up = get_user_priority_controller()
-    if up.is_enabled():
+    if up.is_active_and_enabled():
         return _UserPriorityMouseProxy(base, up)
     return base
 
@@ -362,7 +362,7 @@ def _build_humanized_mouse(
         rt.configure(cfg)
     backend = mouse if mouse is not None else _default_mouse_controller()
     up = get_user_priority_controller()
-    if up.is_enabled() and not isinstance(backend, _UserPriorityMouseProxy):
+    if up.is_active_and_enabled() and not isinstance(backend, _UserPriorityMouseProxy):
         backend = _UserPriorityMouseProxy(backend, up)
     transform = None
     inverse_transform = None
@@ -397,7 +397,7 @@ def center_mouse(mouse=None):
     MOUSE_RESET_POS 是客户区相对坐标（基准 1920×1080），这里换算成屏幕坐标；
     炉石没开、拿不到客户区映射时原样使用（与改造前一致）。
     """
-    if get_user_priority_controller().is_enabled():
+    if get_user_priority_controller().is_active_and_enabled():
         return
     if mouse is None:
         mouse = _default_mouse_controller()
@@ -409,7 +409,7 @@ def center_mouse(mouse=None):
 
 def smooth_center_mouse(mouse=None):
     """Smoothly move pointer to the neutral reset point when humanization is enabled."""
-    if get_user_priority_controller().is_enabled():
+    if get_user_priority_controller().is_active_and_enabled():
         return
     cfg = _humanization_cfg()
     if cfg is not None and cfg.enabled:
@@ -447,7 +447,7 @@ def human_like_pause(
     tick：可选的“扫描心跳”回调，每段悬停结束后调一次（R18H：我方回合里不能
     长时间不读屏，否则浮窗 OCR 框会空掉）。回调异常一律吞掉，绝不影响延时。
     """
-    if get_user_priority_controller().is_enabled():
+    if get_user_priority_controller().is_active_and_enabled():
         # 用户优先模式下不做无意义的悬停挪鼠，仅保留极短的动画缓冲。
         if stop_event is not None:
             stop_event.wait(0.18)
@@ -572,7 +572,7 @@ def hover_opponent_minion(oppo_index, oppo_num, mouse=None, settings=None,
     <1s 的行留在正文日志里（见 log_overlay._update_delay_from_line）。
     返回本次悬停时长（秒）。
     """
-    if get_user_priority_controller().is_enabled():
+    if get_user_priority_controller().is_active_and_enabled():
         return 0.0
     if settings is None:
         h_cfg = _humanization_cfg()
@@ -683,7 +683,7 @@ def hearthstone_action_session(skip_park: bool = False):
         if depth == 0:
             up.end_action_session(interrupted=cancelled)
         if depth == 0 and not cancelled and not skip_park:
-            if up.is_enabled():
+            if up.is_active_and_enabled():
                 return
             if _IN_BATTLE:
                 try:

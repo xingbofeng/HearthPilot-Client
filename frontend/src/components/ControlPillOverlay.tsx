@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { DotsSixVertical, LockKey, Warning } from '@phosphor-icons/react';
+import { DotsSixVertical, Warning } from '@phosphor-icons/react';
 import type { ControlPillPayload } from '../types';
 import './controlPillOverlay.css';
 
@@ -70,7 +70,7 @@ export function ControlPillOverlay() {
   }, [payload]);
 
   const sendHandoff = useCallback(
-    async (action: 'return_to_ai' | 'lock_turn' | 'ignore_rope') => {
+    async (action: 'return_to_ai' | 'yield' | 'ignore_rope') => {
       if (busyAction) return;
       setBusyAction(action);
       try {
@@ -173,18 +173,18 @@ export function ControlPillOverlay() {
           <>
             <span className="cp-dot cp-dot--blue" aria-hidden="true" />
             <span className="cp-text">
-              <strong>AI 执行中</strong>
+              <strong>AI 评测中</strong>
               <span className="cp-sep">·</span>
               <span>预计 {h.estimated_return_seconds.toFixed(1)}s 归还</span>
             </span>
-            <span className="cp-hint">动鼠标即抢回</span>
+            <span className="cp-hint">动鼠标即接管</span>
             <button
               type="button"
               className="cp-btn cp-btn--ghost"
               disabled={Boolean(busyAction)}
-              onClick={() => void sendHandoff('lock_turn')}
+              onClick={() => void sendHandoff('yield')}
             >
-              接管 {hk}
+              手动接管 {hk}
             </button>
             <span className="cp-progress-bar" aria-hidden="true" />
           </>
@@ -194,12 +194,12 @@ export function ControlPillOverlay() {
           <>
             <span className="cp-dot cp-dot--amber" aria-hidden="true" />
             <span className="cp-text">
-              <strong>{h.imminent_return ? '即将切回炉石' : '已让出鼠标'}</strong>
+              <strong>{h.imminent_return ? '即将继续评测' : '手动接管中'}</strong>
               <span className="cp-sep">·</span>
               <span>
                 {h.imminent_return
                   ? '动鼠标取消'
-                  : `空闲 ${h.idle_remaining_seconds.toFixed(1)}s 后交回`}
+                  : `空闲 ${h.idle_remaining_seconds.toFixed(1)}s 后继续`}
               </span>
             </span>
             <CountdownRing
@@ -212,36 +212,7 @@ export function ControlPillOverlay() {
               disabled={Boolean(busyAction)}
               onClick={() => void sendHandoff('return_to_ai')}
             >
-              立即交回 {hk}
-            </button>
-            <button
-              type="button"
-              className="cp-btn cp-btn--ghost"
-              disabled={Boolean(busyAction)}
-              onClick={() => void sendHandoff('lock_turn')}
-            >
-              锁本回合
-            </button>
-          </>
-        )}
-
-        {st === 'turn_locked' && (
-          <>
-            <span className="cp-icon cp-icon--indigo" aria-hidden="true">
-              <LockKey size={13} weight="fill" />
-            </span>
-            <span className="cp-text">
-              <strong>本回合手动锁定</strong>
-              <span className="cp-sep">·</span>
-              <span>盘面变更将重规划</span>
-            </span>
-            <button
-              type="button"
-              className="cp-btn cp-btn--primary"
-              disabled={Boolean(busyAction)}
-              onClick={() => void sendHandoff('return_to_ai')}
-            >
-              交回 AI ({hk})
+              继续评测 {hk}
             </button>
           </>
         )}
@@ -254,7 +225,7 @@ export function ControlPillOverlay() {
             <span className="cp-text">
               <strong>炉石即将烧绳 ({ropeSec}s)</strong>
               <span className="cp-sep">·</span>
-              <span>未强抢鼠标</span>
+              <span>手动接管中</span>
             </span>
             <button
               type="button"
@@ -262,7 +233,7 @@ export function ControlPillOverlay() {
               disabled={Boolean(busyAction)}
               onClick={() => void sendHandoff('return_to_ai')}
             >
-              立即切回
+              继续评测
             </button>
             <button
               type="button"
@@ -279,9 +250,9 @@ export function ControlPillOverlay() {
           <>
             <span className="cp-dot cp-dot--emerald" aria-hidden="true" />
             <span className="cp-text cp-text--muted">
-              <strong>对方回合</strong>
+              <strong>{payload.turn != null && payload.turn > 0 ? '对方回合' : '备战待命'}</strong>
               <span className="cp-sep">·</span>
-              <span>鼠标已归还</span>
+              <span>光标已归还</span>
             </span>
           </>
         )}

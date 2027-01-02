@@ -90,7 +90,6 @@ export interface UserPriorityConfig {
   enabled: boolean;
   idle_return_seconds: number;
   restore_window_and_cursor: boolean;
-  lock_on_manual_play: boolean;
   rope_policy: UserPriorityRopePolicy;
   rope_threshold_seconds: number;
   hotkey: string;
@@ -102,7 +101,6 @@ export type ControlHandoffStateName =
   | 'opponent_idle'
   | 'ai_executing'
   | 'user_yield'
-  | 'turn_locked'
   | 'rope_alert';
 
 export interface ControlHandoffSnapshot {

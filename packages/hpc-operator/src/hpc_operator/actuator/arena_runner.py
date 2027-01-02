@@ -847,6 +847,12 @@ class ArenaAutomationRunner:
             # init() closes its previous iterator. Leave the ladder reader untouched.
             fsm.log_iter = None
             fsm.init()
+            try:
+                from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+                get_user_priority_controller().on_automation_started()
+            except Exception:
+                pass
             if getattr(fsm, "log_state", None) is not None:
                 if self.config.player_name:
                     fsm.log_state.MY_NAME = self.config.player_name
@@ -879,12 +885,16 @@ class ArenaAutomationRunner:
                     break
                 if self.stop_requested or fsm.shutdown_event.is_set():
                     break
-                if ls.game_num_turns_in_play <= 0:
-                    fsm.FSM_state = fsm.FSM_CHOOSING_CARD
-                    nxt = fsm.ChoosingCardAction()
-                else:
-                    fsm.FSM_state = fsm.FSM_BATTLING
-                    nxt = fsm.Battling()
+                try:
+                    if ls.game_num_turns_in_play <= 0:
+                        fsm.FSM_state = fsm.FSM_CHOOSING_CARD
+                        nxt = fsm.ChoosingCardAction()
+                    else:
+                        fsm.FSM_state = fsm.FSM_BATTLING
+                        nxt = fsm.Battling()
+                except fsm.UserYieldInterrupt:
+                    time.sleep(0.2)
+                    continue
                 if not fsm.log_state.game_entity_id:
                     break
                 if fsm.log_state.is_end:
@@ -905,6 +915,12 @@ class ArenaAutomationRunner:
                 if self._stage == "battling":
                     self._stage = "post_game"
             click_driver.set_in_battle(False)
+            try:
+                from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+                get_user_priority_controller().on_automation_stopped()
+            except Exception:
+                pass
             fsm.set_runtime_strategy_override(prev_override)
             fsm.box_stop_reason = prev_box_stop_reason
             cc.HEARTHSTONE_LOG_ROOT = prev_cc_root

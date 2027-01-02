@@ -78,7 +78,7 @@ declare global {
       }>;
       onControlHandoffTriggered?: (callback: () => void) => () => void;
       controlHandoff?: (payload: {
-        action: 'return_to_ai' | 'lock_turn' | 'toggle' | 'ignore_rope';
+        action: 'return_to_ai' | 'yield' | 'toggle' | 'ignore_rope';
         source?: string;
         reason?: string;
       }) => Promise<ApiResult & { control_handoff?: ControlHandoffSnapshot }>;
@@ -529,7 +529,7 @@ export const api = {
     >('/api/control/status'),
 
   controlHandoff: (
-    action: 'return_to_ai' | 'lock_turn' | 'toggle' | 'ignore_rope',
+    action: 'return_to_ai' | 'yield' | 'toggle' | 'ignore_rope',
     source = 'ui',
     reason?: string
   ) =>

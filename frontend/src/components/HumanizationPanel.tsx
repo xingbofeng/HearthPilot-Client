@@ -75,7 +75,6 @@ const DEFAULT_USER_PRIORITY_UI: UserPriorityConfig = {
   enabled: true,
   idle_return_seconds: 3.0,
   restore_window_and_cursor: true,
-  lock_on_manual_play: true,
   rope_policy: 'warn_only',
   rope_threshold_seconds: 15.0,
   hotkey: 'Alt+R',
@@ -289,11 +288,11 @@ export const HumanizationPanel: React.FC<HumanizationPanelProps> = ({
               }}
             >
               <div>
-                <div className="hs-eyebrow">
+                <div className="hs-eyebrow" style={{ display: 'flex' }}>
                   <ShieldCheck size={14} weight="bold" />
                   <span>防抢鼠 · 协同控制权礼让</span>
                 </div>
-                <Space align="center" size={8} style={{ marginTop: 4 }}>
+                <Space align="center" size={8} style={{ display: 'flex', marginTop: 4 }}>
                   <Title level={5} style={{ margin: 0 }}>
                     用户优先与防抢鼠礼让
                   </Title>
@@ -383,20 +382,6 @@ export const HumanizationPanel: React.FC<HumanizationPanelProps> = ({
                 />
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
-                <div>
-                  <Text strong>检测到炉石内手动出牌时锁定本回合</Text>
-                  <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
-                    避免打断你的手动变招与思考；结束回合或手动点「交回 AI」后解除并按新盘面重规划
-                  </div>
-                </div>
-                <Switch
-                  checked={userPriority.lock_on_manual_play}
-                  disabled={savingUserPriority}
-                  onChange={(checked) => void commitUserPriority({ lock_on_manual_play: checked })}
-                />
-              </div>
-
               <div
                 style={{
                   display: 'flex',
@@ -436,9 +421,9 @@ export const HumanizationPanel: React.FC<HumanizationPanelProps> = ({
                 }}
               >
                 <div>
-                  <Text strong>全局主动交回 / 锁定快捷键</Text>
+                  <Text strong>全局继续评测 / 手动接管快捷键</Text>
                   <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
-                    礼让或锁定时按下立刻交回 AI 执行；AI 执行中按下立刻接管并锁定本回合
+                    手动接管中按下立刻切回炉石继续 AI 评测；AI 评测中按下立刻切换为手动接管并开始空闲计时
                   </div>
                   {hotkeyWarn && (
                     <div style={{ fontSize: 12, color: 'var(--hs-danger, #dc2626)', marginTop: 2 }}>

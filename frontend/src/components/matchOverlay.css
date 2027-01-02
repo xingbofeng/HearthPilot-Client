@@ -74,10 +74,6 @@ html[data-overlay], html[data-overlay] body, html[data-overlay] #root {
   border-color: rgba(245, 158, 11, 0.55);
   background: rgba(245, 158, 11, 0.13);
 }
-.hud-control-bar[data-state="turn_locked"] {
-  border-color: rgba(129, 140, 248, 0.55);
-  background: rgba(99, 102, 241, 0.14);
-}
 .hud-control-bar[data-state="rope_alert"] {
   border-color: rgba(239, 68, 68, 0.65);
   background: rgba(239, 68, 68, 0.14);
@@ -97,7 +93,6 @@ html[data-overlay], html[data-overlay] body, html[data-overlay] #root {
 .hud-control-bar[data-state="user_yield"] .hud-control-badge { color: var(--warn); }
 .hud-control-bar[data-state="ai_executing"] .hud-control-badge { color: var(--blue); }
 .hud-control-bar[data-state="rope_alert"] .hud-control-badge { color: #f87171; }
-.hud-control-bar[data-state="turn_locked"] .hud-control-badge { color: #818cf8; }
 .hud-control-bar[data-state="opponent_idle"] .hud-control-badge { color: var(--success); }
 .hud-control-dot {
   width: 6px;

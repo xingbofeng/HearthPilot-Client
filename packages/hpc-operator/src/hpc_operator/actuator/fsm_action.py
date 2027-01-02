@@ -782,6 +782,8 @@ def _maybe_send_lethal_emote(snapshot=None, *, force_on_win: bool = False) -> bo
     if quitting_flag or shutdown_event.is_set():
         return False
     try:
+        if get_user_priority_controller().is_active_and_enabled():
+            return False
         rt = _get_humanization_runtime()
         if not rt.config.enabled or not _is_lethal_emote_enabled():
             return False
@@ -846,6 +848,8 @@ def _on_player_turn_became_ready(snapshot, probe_key) -> None:
         if not rt.config.enabled or _turn_start_delay_key == probe_key:
             return
         _turn_start_delay_key = probe_key
+        if get_user_priority_controller().is_active_and_enabled():
+            return
 
         # AutoHS 经典开局礼貌互动：每局我方首个回合（先手 T1 / 后手 T2）发送一次「你好」表情
         gen = getattr(log_state, "game_generation", None)
@@ -918,7 +922,7 @@ def _log_opponent_idle_action(kind: str) -> None:
 def _run_opponent_turn_idle_step(snapshot) -> None:
     global _LAST_IDLE_ERROR_AT
     try:
-        if get_user_priority_controller().is_enabled():
+        if get_user_priority_controller().is_active_and_enabled():
             return
         rt = _get_humanization_runtime()
         if not rt.config.enabled or not rt.config.idle.opponent_turn_enabled:
@@ -2100,7 +2104,7 @@ def ChoosingCardAction():
                         "确认按钮未检测到（面板尚未就绪或已提交），等待重试……")
                 _sleep_with_delay(retry_delay, "换牌重试")
                 continue
-            if get_user_priority_controller().is_enabled():
+            if get_user_priority_controller().is_active_and_enabled():
                 up_mull = get_user_priority_controller().evaluate_my_turn(
                     snapshot,
                     phase_label="mulligan",
@@ -2108,7 +2112,7 @@ def ChoosingCardAction():
                 if not up_mull.allow_execute:
                     _report_mulligan_diagnostic(
                         f"user_priority:{up_mull.state}",
-                        up_mull.reason or "用户优先礼让模式：等待归还控制权……",
+                        up_mull.reason or "手动接管中，等待继续评测……",
                     )
                     time.sleep(0.18)
                     continue
@@ -2186,7 +2190,7 @@ def ChoosingCardAction():
                 if _abort_if_box_crashed(before_queue=False):
                     sys.exit(0)
             if "hearthstone_not_foreground" in str(result.diagnostics or ""):
-                if not get_user_priority_controller().is_enabled():
+                if not get_user_priority_controller().is_active_and_enabled():
                     try:
                         from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
                         if focus_hearthstone_if_present():
@@ -3336,7 +3340,7 @@ def _handle_automation_flow_result(result, choice_panel_open=False) -> None:
             if "required_process_missing" in str(result.diagnostics or ""):
                 _abort_if_box_crashed(before_queue=False)
             if "hearthstone_not_foreground" in str(result.diagnostics or ""):
-                if not get_user_priority_controller().is_enabled():
+                if not get_user_priority_controller().is_active_and_enabled():
                     try:
                         from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
                         if focus_hearthstone_if_present():
@@ -3439,7 +3443,7 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
         _last_scan_tick_at = 0.0
         # 活人感：对手回合里出现新随从就移上去悬停（只移动不点击）；
         # 用户优先模式下严禁对手回合触碰系统鼠标。
-        if not up_ctrl.is_enabled():
+        if not up_ctrl.is_active_and_enabled():
             hovered = _human_like_opponent_minions(snapshot)
             if not hovered:
                 _run_opponent_turn_idle_step(snapshot)
@@ -3453,7 +3457,7 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
         return None
     _my_turn_active = True
     up_ctrl = get_user_priority_controller()
-    if up_ctrl.is_enabled():
+    if up_ctrl.is_active_and_enabled():
         up_decision = up_ctrl.evaluate_my_turn(
             snapshot,
             pending_action=getattr(recommendation_flow, "pending_action", None),
@@ -3465,7 +3469,7 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
         if not up_decision.allow_execute:
             _report_automation_diagnostic(
                 f"user_priority:{up_decision.state}",
-                up_decision.reason or "用户优先模式：已让出鼠标，等待归还控制权。",
+                up_decision.reason or "手动接管中，等待继续评测。",
             )
             return None
     is_box_mode = bool(getattr(recommendation_flow, "box_ai", True))
@@ -4126,6 +4130,9 @@ def AutoHS_automata():
             sys.exit(0)
         try:
             FSM_state = FSM_dispatch(FSM_state)
+        except UserYieldInterrupt:
+            _sleep_interruptible(0.25)
+            continue
         except ActionCancelled:
             sys.exit(0)
 
