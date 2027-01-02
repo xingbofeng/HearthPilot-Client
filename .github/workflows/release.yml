@@ -287,6 +287,11 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      - name: Checkout repository (for categorized changelog generation)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download macOS release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -298,6 +303,22 @@ jobs:
         with:
           name: windows-x64-release
           path: release-assets/win
+
+      - name: Generate categorized changelog for this release
+        shell: bash
+        env:
+          TAG: ${{ needs.build-macos.outputs.release_tag }}
+          TARGET_SHA: ${{ needs.build-macos.outputs.target_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 scripts/generate_changelog.py \
+            --tag "$TAG" \
+            --to-ref "$TARGET_SHA" \
+            --repo "$REPO" \
+            --no-heading \
+            --heading-level 3 \
+            --output release_changelog.md
+          cat release_changelog.md
 
       - name: Prepare Release Notes & Unified Checksums
         id: notes
@@ -314,15 +335,10 @@ jobs:
 
           > **项目定位与合规声明**：**HearthPilot-Client**（简称 `HPC`）是围绕上游开源项目 [`HearthPilot`](https://github.com/AmazingAmbudance/HearthPilot) 构建的**第三方非官方 AI 模型训练、评测与对局复盘客户端**，由作者纯粹出于学习 **AI、机器学习（PyTorch 强化学习与神经搜索）、Python 与 Electron 跨平台桌面技术** 的目的构建。客户端首次启动要求签署科研学习与非商业用途用户承诺协议；端到端实盘评测通道（交互适配代码搬运整合自前人开源项目 `hslegend-arriver` / `HSArriver-Moyu` / `AutoHS`，作者未原创游戏操作层）**仅用于评测各版本模型策略表现、旁路沉淀对局复盘样本与定向加练**；可选的外部盒子 DOM 适配器**仅用于采集参考决策训练数据及作为模型评测对照组**。**本项目永久免费开源，绝不接受任何金钱、付费或赞赏。**
 
-          面向 **macOS Apple Silicon（`arm64`）** 与 **Windows 10 / 11（`x64`）** 双端的开源 **HearthPilot 模型训练、全通道对局复盘、同种子配对评测与决策可视化客户端**（无端口原生 IPC 架构，100% 本地离线存储零遥测）。
+          面向 **macOS Apple Silicon（`arm64`）** 与 **Windows 10 / 11（`x64`）** 双端的开源 **HearthPilot 模型训练、全通道对局复盘、纯日志记牌器 HUD 与决策可视化客户端**（详见 [README.md](https://github.com/xingbofeng/HearthPilot-Client#readme) 与 [CHANGELOG.md](https://github.com/xingbofeng/HearthPilot-Client/blob/main/CHANGELOG.md)）。
 
-          ### 核心评测与研发能力
-          - **独立纯日志双侧记牌器 HUD 与战绩环境看板（零内存注入）**：基于 `Power.log` / `Decks.log` / `Arena.log` 跨平台全屏无遮挡常驻运行，完整集成己方剩牌概率与探底/置顶牌序、对手手牌追踪与 20 事件贝叶斯智能猜奥秘、两层精确场攻与斩杀速算、双方坟场复活池与爆牌/弃牌/法术派系池、局内发现与套牌感知换牌推荐；配套 11×11 职业对阵胜率矩阵、Firestone 天梯标准热门卡组 11 职业视觉卡片流（30 卡弹窗详情 + 一键带入训练台微调）与竞技场 12 胜高胜构筑参考库；
-          - **全通道零内存驻留「样本与复盘库」与 16:9 锁定俯视炉石牌桌实战回放**：对 HearthPilot（实测与只读浮窗）、MCP / Coding Agent、大模型 API / SDK、外部盒子参考通道、纯记牌手打对局及离线 `Power.log` 统一流式旁路录制（`.jsonl.zst` + SQLite WAL 索引），支持 60fps 打击特效俯视牌桌实战回放与三栏盘面快照切换、近期对局自动关联秒开回放、脱敏 `.zip` 批量导出、零 API 本地 AI 复盘 Prompt 生成，以及一键带入 FasterStone 定向自博弈加练；
-          - **Coding Agent (MCP) 单选独占接管 & 零代码大模型 API（Protocol v1.1）**：内置零端口监听 stdio MCP 服务（11 个工具），主面板自动检测 Codex / Claude Code / Cursor / Antigravity 并以单选独占方式一键写入跨平台本机运行时配置，支持复制对应开打口令实时接管对局或离线检索错题与配对评测；同时支持零代码填写 OpenAI 兼容大模型 API 快速接入；
-          - **模型训练与同种子镜像评测（HearthPilot V7 冠军集成）**：内置 `.NET 10` FasterStone 离线模拟器与官方 8 模型异构集成权重，支持 Apple Silicon（`MPS`）与 Windows（`CUDA` / `CPU`）本地自博弈训练、同种子先后手镜像配对评测（含胜率变化与 McNemar 显著性检验）、零源码 `.pt2` 便携模型导出及隔离式实验分支切换；
-          - **竞技场多数据源加权评测工作台（Arena Experiment）**：支持 **多数据源加权（默认，仅融合 Firestone + HSReplay，严格不含网易盒子）**、**Firestone**、**HSReplay** 与 **网易炉石盒子（Windows）** 四源切换，内置双层防重复购票硬锁（严禁触碰符文石）与三方分歧审计日志；
-          - **首次启动科研合规协议与纯本地隐私脱敏**：首次启动客户端须逐项勾选科研学习、严禁商用与风险自担 3 项承诺方可进入工作台；批量导出复盘样本 `.zip`、AI 复盘 Prompt、MCP 出站观测及诊断日志均强制剥离战网号、昵称与本机路径。
+          ### 本版本变更清单（What's Changed）
+          __CHANGELOG_BLOCK__
 
           ### 安装说明 · Windows 10 / 11（x64）
           1. 下载 **`HearthPilot-Client-Setup-__VER__-win-x64.exe`**（标准安装包）或 **`HearthPilot-Client-Portable-__VER__-win-x64.exe`**（绿色便携版）；
@@ -356,10 +372,12 @@ jobs:
           python3 -c '
           import os, pathlib
           tpl = pathlib.Path("release_notes.template.md").read_text(encoding="utf-8")
+          changelog = pathlib.Path("release_changelog.md").read_text(encoding="utf-8").strip()
           sha = pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").strip()
           out = (
               tpl.replace("__TAG__", os.environ["TAG"])
               .replace("__VER__", os.environ["VER"])
+              .replace("__CHANGELOG_BLOCK__", changelog)
               .replace("__SHA_BLOCK__", sha)
           )
           pathlib.Path("release_notes.md").write_text(out, encoding="utf-8")
@@ -375,7 +393,7 @@ jobs:
           body_path: release_notes.md
           prerelease: ${{ needs.build-macos.outputs.is_prerelease == 'true' }}
           make_latest: ${{ needs.build-macos.outputs.is_prerelease == 'true' && 'false' || 'true' }}
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             release-assets/mac/HearthPilot-Client-*-arm64.dmg
             release-assets/mac/HearthPilot-Client-*-arm64-mac.zip
