@@ -16,8 +16,57 @@ and leaving CUDA / CPU code paths completely unchanged.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+
+
+def resolve_cpu_num_threads() -> int:
+    """Choose a balanced PyTorch CPU thread count for single-process desktop inference.
+
+    Upstream `autostone_advisor_bridge.py` hard-codes `torch.set_num_threads(1)` on CPU
+    (designed for multi-worker self-play), which forces the 8-checkpoint official ensemble's
+    5x `build_card_cache()` and inference onto a single core (~5+ minutes cold startup on
+    Windows CPU-only / AMD GPU hosts). Using up to half the logical cores (capped at 8)
+    avoids OpenMP oversubscription while cutting cold load time dramatically.
+    """
+    raw = str(os.environ.get("HPC_PILOT_CPU_THREADS") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    cpus = os.cpu_count() or 2
+    return max(1, min(8, cpus // 2))
+
+
+def install_cpu_thread_policy_patch() -> int:
+    """Lift upstream's single-thread CPU cap for desktop inference unless overridden."""
+    target = resolve_cpu_num_threads()
+    if target <= 1:
+        return 1
+
+    import torch
+
+    orig_set = torch.set_num_threads
+    if getattr(orig_set, "_hpc_cpu_threads_patched", False):
+        return target
+
+    def _desktop_set_num_threads(threads: int):
+        effective = target if int(threads) == 1 else int(threads)
+        if effective != int(threads):
+            print(
+                f"[advisor_bridge] CPU thread policy: using {effective} threads (upstream default was 1)",
+                file=sys.stderr,
+                flush=True,
+            )
+        return orig_set(effective)
+
+    _desktop_set_num_threads._hpc_cpu_threads_patched = True  # type: ignore[attr-defined]
+    torch.set_num_threads = _desktop_set_num_threads  # type: ignore[method-assign]
+    return target
 
 
 def install_mps_safe_to_patch() -> bool:
@@ -67,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(exp_dir))
 
     install_mps_safe_to_patch()
+    install_cpu_thread_policy_patch()
     import inspect
     import autostone_advisor_bridge  # type: ignore[import-not-found]
 

@@ -236,8 +236,17 @@ def _automation_running() -> bool:
     return bool(_RESIDENT_ARM_RUNNING)
 
 
+def _decision_engine_warming() -> bool:
+    try:
+        fsm = state.CTRL.fsm
+        engine = getattr(fsm, "_decision_engine", None) if fsm is not None else None
+        return bool(engine is not None and getattr(engine, "is_warming_up", False))
+    except Exception:
+        return False
+
+
 def _log_age():
-    if _RESIDENT_ARM_RUNNING:
+    if _RESIDENT_ARM_RUNNING or _decision_engine_warming():
         return None
     return _monitor().log_age()
 

@@ -793,6 +793,13 @@ class HearthPilotPlanner:
         self._sample_store = sample_store
 
         self._lock = threading.RLock()
+        self._client_init_lock = threading.Lock()
+        self._client_init_done = threading.Event()
+        self._client_init_done.set()
+        self._abort_startup = threading.Event()
+        self._starting_client: Any = None
+        self._client_warming: bool = False
+        self._client_last_error: Optional[str] = None
         self._paths = resolve_hearthpilot_paths(
             pilot_root=self._pilot_root_override,
             checkpoint=self._checkpoint_override,
@@ -1013,15 +1020,77 @@ class HearthPilotPlanner:
                 pass
 
     # --------------------------------------------------------- Lifecycle & Hot Reload
+    def _ensure_lifecycle_state(self) -> None:
+        if not hasattr(self, "_client_init_lock"):
+            self._client_init_lock = threading.Lock()
+        if not hasattr(self, "_client_init_done"):
+            ev = threading.Event()
+            ev.set()
+            self._client_init_done = ev
+        if not hasattr(self, "_abort_startup"):
+            self._abort_startup = threading.Event()
+        if not hasattr(self, "_starting_client"):
+            self._starting_client = None
+        if not hasattr(self, "_client_warming"):
+            self._client_warming = False
+        if not hasattr(self, "_client_last_error"):
+            self._client_last_error = None
+
+    @property
+    def is_warming_up(self) -> bool:
+        """True while the HearthPilot bridge subprocess is actively cold-loading."""
+        return bool(getattr(self, "_client_warming", False))
+
+    def cancel_startup(self) -> None:
+        """Abort any in-flight cold startup without blocking on `self._lock`."""
+        self._ensure_lifecycle_state()
+        self._abort_startup.set()
+        starting = self._starting_client
+        if starting is not None:
+            self._stop_client(starting)
+
+    def _call_ensure_client(self, *, stopped: Optional[Callable[[], bool]] = None):
+        if stopped is None:
+            return self._ensure_client()
+        try:
+            return self._ensure_client(stopped=stopped)
+        except TypeError:
+            return self._ensure_client()
+
+    def _model_display_label(self, paths: dict[str, Any]) -> str:
+        if paths.get("model_mode") == "ensemble":
+            return f"{OFFICIAL_BUNDLE_DISPLAY_NAME}（8 份权重）"
+        ckpt = paths.get("checkpoint")
+        return Path(str(ckpt)).name if ckpt else "HearthPilot 模型"
+
+    def _resolve_expected_device(self, paths: dict[str, Any]) -> str:
+        requested = str(self._device_override or paths.get("device") or "auto").strip().lower()
+        if requested != "auto":
+            return requested
+        try:
+            from .hardware import probe_torch_runtime_subprocess  # noqa: PLC0415
+
+            tinfo = probe_torch_runtime_subprocess()
+            if tinfo.get("cuda_ok"):
+                return "cuda"
+            if tinfo.get("mps_ok"):
+                return "mps"
+            if tinfo.get("torch_ok"):
+                return "cpu"
+        except Exception:
+            pass
+        return "auto"
+
     def warmup_async(self) -> bool:
         """Pre-start the `.NET 10 + PyTorch` advisor bridge in a background thread.
 
-        Kicks off during menu navigation / matchmaking / mulligan intro so the ~15-25s
-        cold startup on Windows overlaps with game animations instead of eating into the
-        Mulligan rope timer.
+        Kicks off during menu navigation / matchmaking / mulligan intro so cold startup
+        overlaps with game animations instead of blocking `reset_game()` or eating into
+        the Mulligan rope timer.
         """
         if self._injected_client is not None or self._fixed_log_path is not None:
             return False
+        self._ensure_lifecycle_state()
         with self._lock:
             if self._client is not None or self._warmup_started:
                 return False
@@ -1029,7 +1098,11 @@ class HearthPilotPlanner:
             worker = self._paths.get("worker_dll")
             if not ckpt or not Path(ckpt).is_file() or not worker or not Path(worker).is_file():
                 return False
+            self._abort_startup.clear()
+            self._client_last_error = None
             self._warmup_started = True
+            self._client_warming = True
+            self._client_init_done.clear()
 
         def _worker() -> None:
             try:
@@ -1038,23 +1111,131 @@ class HearthPilotPlanner:
                 with self._lock:
                     if self._client is None:
                         self._warmup_started = False
+            finally:
+                with self._lock:
+                    if not self._client_init_lock.locked():
+                        self._client_warming = False
+                        self._client_init_done.set()
 
         threading.Thread(target=_worker, name="hearthpilot-warmup", daemon=True).start()
         return True
 
-    def _ensure_client(self):
-        with self._lock:
+    def _ensure_client(self, *, stopped: Optional[Callable[[], bool]] = None):
+        self._ensure_lifecycle_state()
+        # Fast path: client already ready.
+        existing = self._client
+        if existing is not None:
+            return existing
+
+        # Acquire init lock non-blockingly so callers waiting on an in-flight background
+        # warmup can wake up promptly when `stopped()` or `cancel_startup()` triggers.
+        acquired = self._client_init_lock.acquire(blocking=False)
+        if not acquired:
+            warned_wait = False
+            while not self._client_init_done.wait(timeout=0.2):
+                if self._abort_startup.is_set() or (callable(stopped) and stopped()):
+                    raise RuntimeError("HearthPilot 推理引擎初始化已取消")
+                if not warned_wait:
+                    warned_wait = True
+                    self._report("[HearthPilot] 推理引擎仍在后台加载中，等待就绪后继续……")
             if self._client is not None:
                 return self._client
-            self._paths = resolve_hearthpilot_paths(
+            if self._abort_startup.is_set() or (callable(stopped) and stopped()):
+                raise RuntimeError("HearthPilot 推理引擎初始化已取消")
+            if self._client_last_error:
+                raise RuntimeError(self._client_last_error)
+            self._client_init_lock.acquire()
+            acquired = True
+
+        try:
+            if self._client is not None:
+                return self._client
+            if self._abort_startup.is_set() or (callable(stopped) and stopped()):
+                raise RuntimeError("HearthPilot 推理引擎初始化已取消")
+
+            self._client_warming = True
+            self._client_init_done.clear()
+            self._client_last_error = None
+
+            paths = resolve_hearthpilot_paths(
                 pilot_root=self._pilot_root_override,
                 checkpoint=self._checkpoint_override,
             )
-            self._client = self.start_client(self._paths, self._device_override)
-            return self._client
+            label = self._model_display_label(paths)
+            expected_dev = self._resolve_expected_device(paths)
+            self._report(
+                f"[HearthPilot] 正在加载推理引擎：{label}（设备：{expected_dev}，首次冷启动可能需要数秒至数十秒）……"
+            )
+            if paths.get("model_mode") == "ensemble" and expected_dev == "cpu":
+                self._report(
+                    "[HearthPilot] 提示：当前未检测到 CUDA/MPS 加速，正在使用 CPU 加载官方冠军集成（8 份权重）；"
+                    "冷启动与单步推理会慢于单权重模型，如等待偏久可在「模型管理」切换单权重模型。"
+                )
+
+            t0 = time.perf_counter()
+
+            def _track_starting(c: Any) -> None:
+                self._starting_client = c
+                if self._abort_startup.is_set() or (callable(stopped) and stopped()):
+                    self._stop_client(c)
+
+            client = self._invoke_start_client(
+                paths,
+                self._device_override,
+                on_client_created=_track_starting,
+            )
+            elapsed = time.perf_counter() - t0
+            if self._abort_startup.is_set() or (callable(stopped) and stopped()):
+                self._stop_client(client)
+                raise RuntimeError("HearthPilot 推理引擎初始化已取消")
+
+            with self._lock:
+                self._paths = paths
+                self._client = client
+            ready_info = getattr(client, "ready_info", {}) or {}
+            actual_dev = str(ready_info.get("device") or expected_dev)
+            self._report(f"[HearthPilot] 推理引擎已就绪：{label}（设备：{actual_dev}，耗时 {elapsed:.1f}s）")
+            return client
+        except Exception as exc:
+            self._client_last_error = str(exc)
+            if not self._abort_startup.is_set():
+                self._report(f"[HearthPilot] 推理引擎加载失败：{exc}")
+            raise
+        finally:
+            self._starting_client = None
+            self._client_warming = False
+            self._client_init_done.set()
+            self._client_init_lock.release()
+
+    def _invoke_start_client(
+        self,
+        paths: dict[str, Any],
+        device_override: str | None = None,
+        *,
+        on_client_created: Optional[Callable[[Any], None]] = None,
+    ):
+        """Invoke `self.start_client` while remaining compatible with 2-arg test stubs."""
+        fn = self.start_client
+        if on_client_created is not None:
+            try:
+                import inspect as _inspect
+
+                sig = _inspect.signature(fn)
+                if "on_client_created" in sig.parameters or any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return fn(paths, device_override, on_client_created=on_client_created)
+            except (TypeError, ValueError):
+                pass
+        return fn(paths, device_override)
 
     @staticmethod
-    def start_client(paths: dict[str, Any], device_override: str | None = None):
+    def start_client(
+        paths: dict[str, Any],
+        device_override: str | None = None,
+        *,
+        on_client_created: Optional[Callable[[Any], None]] = None,
+    ):
         _ensure_pilot_client_on_path(paths["pilot_root"])
         from decision_client import DecisionClient
 
@@ -1159,6 +1340,8 @@ class HearthPilotPlanner:
             "backend_command": backend_command,
         }
         client = DecisionClient(cfg, paths["client_dir"])
+        if on_client_created is not None:
+            on_client_created(client)
         client.start()
         return client
 
@@ -1174,6 +1357,7 @@ class HearthPilotPlanner:
                 pass
 
     def close(self) -> None:
+        self.cancel_startup()
         with self._lock:
             self._warmup_started = False
             if self._client is not self._injected_client:
@@ -1187,14 +1371,27 @@ class HearthPilotPlanner:
         on_ready: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Prepare the replacement before changing the live client's checkpoint."""
-        with self._lock:
+        self._ensure_lifecycle_state()
+        with self._client_init_lock:
+            self._abort_startup.clear()
             paths = resolve_hearthpilot_paths(
                 pilot_root=self._pilot_root_override, checkpoint=checkpoint_path,
             )
-            candidate = (
-                self.start_client(paths, self._device_override)
-                if self._injected_client is None else self._injected_client
-            )
+            if self._injected_client is None:
+                self._client_warming = True
+                self._client_init_done.clear()
+                try:
+                    candidate = self._invoke_start_client(
+                        paths,
+                        self._device_override,
+                        on_client_created=lambda c: setattr(self, "_starting_client", c),
+                    )
+                finally:
+                    self._starting_client = None
+                    self._client_warming = False
+                    self._client_init_done.set()
+            else:
+                candidate = self._injected_client
             if on_ready is not None:
                 try:
                     on_ready()
@@ -1202,13 +1399,16 @@ class HearthPilotPlanner:
                     if candidate is not self._injected_client:
                         self._stop_client(candidate)
                     raise
-            previous = self._client
-            self._client = candidate
-            self._paths = paths
-            self._checkpoint_override = checkpoint_path
+            with self._lock:
+                previous = self._client
+                self._client = candidate
+                self._paths = paths
+                self._checkpoint_override = checkpoint_path
+                self._warmup_started = True
+                info = self.engine_info()
             if previous is not self._injected_client:
                 self._stop_client(previous)
-            return self.engine_info()
+            return info
 
     def reset_game(self) -> None:
         with self._lock:
@@ -1497,7 +1697,12 @@ class HearthPilotPlanner:
             return path
 
     # --------------------------------------------------------- Mulligan
-    def choose_mulligan(self, state: Any) -> list[int]:
+    def choose_mulligan(
+        self,
+        state: Any,
+        *,
+        stopped: Optional[Callable[[], bool]] = None,
+    ) -> list[int]:
         """Return 0-based replaceable starting hand indices (never Coin)."""
         with self._lock:
             if self._fixed_log_path is None and self._injected_client is None:
@@ -1508,14 +1713,18 @@ class HearthPilotPlanner:
                 payload = self._synthesize_mulligan_payload(state)
             if payload is None:
                 return self._fallback_mulligan(state)
-            t0 = time.perf_counter()
-            try:
-                client = self._ensure_client()
-                resp = client.mulligan(payload)
-            except Exception as exc:
-                print(f"[HearthPilot] 换牌推理异常，回退按费用留牌：{type(exc).__name__}: {exc}")
-                return self._fallback_mulligan(state)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            client = self._client
+
+        t0 = time.perf_counter()
+        try:
+            if client is None:
+                client = self._call_ensure_client(stopped=stopped)
+            resp = client.mulligan(payload)
+        except Exception as exc:
+            print(f"[HearthPilot] 换牌推理异常，回退按费用留牌：{type(exc).__name__}: {exc}")
+            return self._fallback_mulligan(state)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
             if not isinstance(resp, dict) or not resp.get("ok"):
                 err = resp.get("error") if isinstance(resp, dict) else "invalid_response"
                 print(f"[HearthPilot] 换牌返回未支持（{err}，可能含狂野卡），回退按费用留牌")
@@ -1911,8 +2120,19 @@ class HearthPilotPlanner:
             self.is_waiting_animation = False
             self._no_request_since = None
             req_type = payload.get("type")
-            client = self._ensure_client()
+            client = self._client
 
+        if client is None:
+            if stopped is not None and stopped():
+                return [], self._last_win_prob
+            try:
+                client = self._call_ensure_client(stopped=stopped)
+            except RuntimeError:
+                if stopped is not None and stopped():
+                    return [], self._last_win_prob
+                raise
+
+        with self._lock:
             if req_type == "choose":
                 return self._plan_choose(client, payload, state, revision)
             if req_type == "advise":
