@@ -39,11 +39,86 @@ _ISSUE_REF_RE = re.compile(r"(?<![A-Za-z0-9_\[/#])#(?P<num>\d+)\b(?!\])")
 _BREAKING_BODY_RE = re.compile(r"(?im)^BREAKING[ -]CHANGE:\s*(?P<note>.+)$")
 
 _CATEGORY_ORDER = (
-    ("breaking", "⚠️ 破坏性变更（Breaking Changes）"),
-    ("added", "✨ 新增功能（Added）"),
-    ("fixed", "🐛 问题修复（Fixed）"),
-    ("changed", "🔧 变更与维护（Changed）"),
+    ("breaking", "⚠️ 破坏性变更"),
+    ("added", "✨ 新增功能"),
+    ("fixed", "🐛 问题修复"),
+    ("changed", "🔧 变更与维护"),
 )
+
+_SCOPE_ZH_MAP = {
+    "input": "交互控制",
+    "hud": "浮窗",
+    "pilot": "推理引擎",
+    "resident": "常驻守护",
+    "ui": "界面",
+    "hsbox": "炉石盒子",
+    "release": "发布流程",
+    "tests": "测试",
+    "test": "测试",
+    "windows": "Windows",
+    "win": "Windows",
+    "macos": "macOS",
+    "mac": "macOS",
+    "replay": "牌桌回放",
+    "llm": "大模型",
+    "llm-config": "大模型配置",
+    "tracker": "记牌器",
+    "desktop": "桌面端",
+    "sdk": "SDK",
+    "mcp": "MCP",
+    "decks": "套牌",
+    "training": "模型训练",
+    "arena": "竞技场",
+    "operator": "操作层",
+    "samples": "复盘库",
+    "copy": "文案",
+    "ci": "CI",
+    "dev": "开发模式",
+    "docs": "文档",
+    "changelog": "更新日志",
+    "config": "配置",
+    "rpc": "RPC",
+    "readme": "文档",
+    "v1.1.0": "核心功能",
+}
+
+# Historical English commit summaries mapped to Chinese for pure-Chinese CHANGELOG & Release Notes
+# without rewriting git commit history.
+_COMMIT_DESC_ZH_MAP = {
+    "4769849": "更新 v1.3.1 版本的更新日志",
+    "b6c73e1": "校准 PyTorch 线程恢复单测，改用生效前实际线程数断言",
+    "b472672": "新增 V622 卡牌特征表二级共享缓存，加固 PyTorch 探测、Decks.log 预检与炉石盒子强制重启",
+    "dc13f5c": "在顶部悬浮控制胶囊与对局 HUD 新增常驻一键「锁定 / 解锁」持久手动模式",
+    "34be3e9": "新增自动分类更新日志生成器并接入发版工作流 (#50)",
+    "f0e7603": "将用户优先模式启停生命周期收口至自动化工作线程 try/finally，修复单测状态泄漏",
+    "c38c458": "在天梯与竞技场面板恢复 Windows「强制重启盒子」入口",
+    "00604e6": "解除官方冠军集成模型 CPU 单核硬限并拆分冷启动锁，修复进局无反应与守护误杀 (#51)",
+    "3ab1180": "精简用户优先礼让为纯空闲倒计时自动恢复，修复胶囊点击弹回主界面并统一文案",
+    "cd617b5": "新增用户优先防抢鼠礼让模式、全局悬浮控制胶囊与快捷交回控制权",
+    "f01ddec": "修复 CI 环境下通过 desktop sys.path 导入 engine.agent 的路径问题",
+    "742bd96": "统一 Windows 与 macOS 浮窗布局，新增对手回合牌桌回放动画、HUD 换牌提示与一键冷启战网",
+    "5b17cc6": "重构大模型 API 配置为单列形态，支持自动拉取模型列表与连通性探测",
+    "276fb64": "macOS 改为通过战网 --exec=launch WTCG 直接启动炉石传说客户端",
+    "464365f": "支持洗入双方牌库的炸弹/疫病实时追踪，修复竞技场卡组绑定，新增 macOS 菜单栏状态栏与 SDK 宿主更新",
+    "40bfb00": "新增纯日志双侧记牌器 HUD、俯视牌桌实战回放与 MCP 单选独占接管，并更新双语说明文档",
+    "c8658f6": "新增实盘套牌预检、卡组代码模型绑定、训练完成自动绑定与工作台套牌预览",
+    "eb400c4": "修复竞技场 AI 选入宇宙牌后仍会拿重复单卡的问题",
+    "bb29b91": "优化回溯选项优先级并限制动作重试次数",
+    "b937bde": "修复断线重拉起、炉石盒子自愈与准备阶段选项覆盖问题，复盘库新增一键清理全部功能",
+    "d3cf80b": "将按 Issue 编号命名的测试文件与用例重命名为语义化名称",
+    "e7ecc89": "修复 #41-#45 问题及 Windows CI 下 Path(None) 异常",
+    "f3ef31f": "统一竞技场与操作层界面文案为评测术语",
+    "3011228": "修复 smoke_runtime 模拟器键名与 macOS 盒子假死单测",
+    "f99c65c": "统一启动预检弹窗，新增炉石盒子假死自愈、本地开发模式与 CI/桥接修复",
+    "f5a99f5": "升级 HearthPilot 推理引擎为官方冠军集成模型，并加入 MPS 安全传输桥接",
+    "b64325d": "固定 HearthPilot V6 权重下载链接，避免受上游 V7 发布影响",
+    "3c51fce": "新增全通道样本与复盘库、首次启动合规承诺弹窗及竞技场选牌稳定性修复",
+    "e57ae6b": "优化 Windows 准备阶段单次拖拽与退回卡组，补充 zone_pos 执行日志与竞技场延迟预热 OCR",
+    "ca2a243": "放宽竞技场浮窗停留断言容差以适配 CI CPU 抖动",
+    "240dad4": "macOS CI 切换至 macos-latest arm64 运行器以规避 macos-15 队列积压",
+    "c040ad2": "新增 Firestone + HSReplay 多源加权竞技场融合评分、低延迟浮窗、审计日志与容错修复",
+    "6c338e8": "修复盒子 DOM 模式下连续发现死锁问题并对齐评测客户端定位说明",
+}
 
 _TYPE_TO_CATEGORY = {
     "feat": "added",
@@ -59,13 +134,13 @@ _TYPE_TO_CATEGORY = {
     "revert": "changed",
 }
 
-CHANGELOG_HEADER = """# Changelog
+CHANGELOG_HEADER = """# 更新日志
 
-本文件记录 **HearthPilot-Client** 各版本的功能新增、问题修复、工程变更与破坏性变更。
+本文件记录 **HearthPilot-Client** 各版本的功能新增、问题修复、变更维护与破坏性变更。
 
 > **生成方式与维护规范**
-> - 提交信息遵循 Conventional Commits（`feat:` / `fix:` / `perf:` / `refactor:` / `docs:` / `test:` / `ci:` / `chore:`；破坏性变更使用 `!:` 或在提交正文中注明 `BREAKING CHANGE:`）。
-> - 每次推送 `v*` 标签触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 时，CI 会自动运行 `python3 scripts/generate_changelog.py` 从上一个基准标签到当前版本生成分类 Release Notes，并附带 commit / Issue 链接与完整对比链接。
+> - 提交信息遵循约定式提交规范（`feat:` / `fix:` / `perf:` / `refactor:` / `docs:` / `test:` / `ci:` / `chore:`；破坏性变更使用 `!:` 或在提交正文中注明 `BREAKING CHANGE:`），描述建议直接使用中文。
+> - 每次推送 `v*` 标签触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 时，CI 会自动运行 `python3 scripts/generate_changelog.py` 从上一个基准标签到当前版本生成纯中文分类发布说明，并附带提交 / Issue 链接与完整对比链接。
 > - 本地预览或更新本文件可执行：
 >   ```bash
 >   # 预览即将发布的版本变更
@@ -167,6 +242,32 @@ def classify_commit(entry: CommitEntry) -> tuple[str, str, str, Optional[str]]:
     return ("changed", "", subj, None)
 
 
+def format_scope_zh(scope: str) -> str:
+    """Translate comma-separated Conventional Commit scope tokens into concise Chinese labels."""
+    raw = (scope or "").strip()
+    if not raw:
+        return ""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for token in raw.split(","):
+        t = token.strip()
+        if not t:
+            continue
+        mapped = _SCOPE_ZH_MAP.get(t.lower(), t)
+        if mapped not in seen:
+            seen.add(mapped)
+            parts.append(mapped)
+    return "、".join(parts)
+
+
+def localize_commit_desc(entry: CommitEntry, desc: str) -> str:
+    """Return Chinese display summary for historical English commits, otherwise keep `desc`."""
+    short = (entry.short_sha or entry.sha[:7]).strip().lower()
+    if short in _COMMIT_DESC_ZH_MAP:
+        return _COMMIT_DESC_ZH_MAP[short]
+    return desc
+
+
 def render_changelog_section(
     commits: list[CommitEntry],
     *,
@@ -177,19 +278,21 @@ def render_changelog_section(
     include_heading: bool = True,
     heading_level: int = 2,
 ) -> str:
-    """Render categorized markdown changelog for a list of commits."""
+    """Render categorized pure-Chinese markdown changelog for a list of commits."""
     buckets: dict[str, list[str]] = {key: [] for key, _ in _CATEGORY_ORDER}
     seen_lines: set[tuple[str, str]] = set()
 
     for entry in commits:
         category, scope, desc, breaking_note = classify_commit(entry)
-        linked_desc = linkify_issues(desc, repo)
-        scope_prefix = f"**{scope}**: " if scope else ""
+        zh_desc = localize_commit_desc(entry, desc)
+        zh_scope = format_scope_zh(scope)
+        linked_desc = linkify_issues(zh_desc, repo)
+        scope_prefix = f"**{zh_scope}**：" if zh_scope else ""
         commit_link = f"[`{entry.short_sha}`](https://github.com/{repo}/commit/{entry.sha})"
-        line = f"- {scope_prefix}{linked_desc} ({commit_link})"
+        line = f"- {scope_prefix}{linked_desc}（{commit_link}）"
         if breaking_note and breaking_note.lower() != desc.lower():
             line += f" — {linkify_issues(breaking_note, repo)}"
-        dedupe_key = (category, f"{scope}:{desc}".lower())
+        dedupe_key = (category, f"{zh_scope}:{zh_desc}".lower())
         if dedupe_key in seen_lines:
             continue
         seen_lines.add(dedupe_key)
@@ -198,8 +301,9 @@ def render_changelog_section(
     lines: list[str] = []
     if include_heading:
         hashes = "#" * max(1, heading_level)
-        date_suffix = f" ({release_date})" if release_date else ""
-        lines.append(f"{hashes} {tag}{date_suffix}")
+        heading_label = "待发布" if tag in ("Unreleased", "待发布") else tag
+        date_suffix = f"（{release_date}）" if release_date and heading_label != "待发布" else ""
+        lines.append(f"{hashes} {heading_label}{date_suffix}")
         lines.append("")
 
     has_any = any(buckets.values())
@@ -216,13 +320,13 @@ def render_changelog_section(
             lines.extend(items)
             lines.append("")
 
-    if prev_tag and tag and tag != "Unreleased":
+    if prev_tag and tag and tag not in ("Unreleased", "待发布"):
         compare_url = f"https://github.com/{repo}/compare/{prev_tag}...{tag}"
-        lines.append(f"**Full Changelog**: [`{prev_tag}...{tag}`]({compare_url})")
+        lines.append(f"**完整对比**：[`{prev_tag}...{tag}`]({compare_url})")
         lines.append("")
-    elif prev_tag and tag == "Unreleased":
+    elif prev_tag and tag in ("Unreleased", "待发布"):
         compare_url = f"https://github.com/{repo}/compare/{prev_tag}...HEAD"
-        lines.append(f"**Full Changelog**: [`{prev_tag}...HEAD`]({compare_url})")
+        lines.append(f"**完整对比**：[`{prev_tag}...HEAD`]({compare_url})")
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
@@ -349,7 +453,8 @@ def upsert_changelog_file(changelog_path: Path, *, tag: str, section_md: str) ->
         return content
 
     existing = changelog_path.read_text(encoding="utf-8")
-    heading_pat = re.compile(rf"(?m)^## {re.escape(tag)}(?:\s+\([^)]*\))?\s*$")
+    heading_label = "待发布" if tag in ("Unreleased", "待发布") else tag
+    heading_pat = re.compile(rf"(?m)^## {re.escape(heading_label)}(?:[\s（(][^)\n）]*[)）])?\s*$")
     m = heading_pat.search(existing)
     if m:
         next_h2 = re.search(r"(?m)^## ", existing[m.end():])

@@ -68,19 +68,27 @@ def test_linkify_issues_and_render_categories():
         include_heading=True,
         heading_level=2,
     )
-    assert "## v1.3.1 (2027-01-02)" in md
-    assert "### ⚠️ 破坏性变更（Breaking Changes）" in md
-    assert "### ✨ 新增功能（Added）" in md
-    assert "### 🐛 问题修复（Fixed）" in md
-    assert "### 🔧 变更与维护（Changed）" in md
+    assert "## v1.3.1（2027-01-02）" in md
+    assert "### ⚠️ 破坏性变更" in md
+    assert "### ✨ 新增功能" in md
+    assert "### 🐛 问题修复" in md
+    assert "### 🔧 变更与维护" in md
+    assert "**推理引擎**：" in md
+    assert "**更新日志**：" in md
     assert "[#50](https://github.com/xingbofeng/HearthPilot-Client/issues/50)" in md
     assert "[#51](https://github.com/xingbofeng/HearthPilot-Client/issues/51)" in md
     assert "[`3333333`](https://github.com/xingbofeng/HearthPilot-Client/commit/" + "3" * 40 + ")" in md
-    assert "**Full Changelog**: [`v1.3.0...v1.3.1`](https://github.com/xingbofeng/HearthPilot-Client/compare/v1.3.0...v1.3.1)" in md
+    assert "**完整对比**：[`v1.3.0...v1.3.1`](https://github.com/xingbofeng/HearthPilot-Client/compare/v1.3.0...v1.3.1)" in md
 
     # Does not double-link already linked references
     already = "See [#50](https://github.com/xingbofeng/HearthPilot-Client/issues/50) and color #ffffff"
     assert gc.linkify_issues(already, "xingbofeng/HearthPilot-Client") == already
+
+    # Historical English commit summaries map to Chinese cleanly
+    hist = gc.CommitEntry("00604e6" + "0" * 33, "00604e6", "fix(pilot,resident): unblock champion ensemble (#51)", "", "2027-01-02")
+    hist_md = gc.render_changelog_section([hist], tag="v1.3.1", prev_tag="v1.3.0", include_heading=False)
+    assert "**推理引擎、常驻守护**：解除官方冠军集成模型" in hist_md
+    assert "[#51](https://github.com/xingbofeng/HearthPilot-Client/issues/51)" in hist_md
 
 
 def test_lineage_tag_resolution_handles_rebrand_and_prereleases(tmp_path):

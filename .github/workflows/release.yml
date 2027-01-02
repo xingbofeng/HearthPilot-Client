@@ -337,7 +337,7 @@ jobs:
 
           面向 **macOS Apple Silicon（`arm64`）** 与 **Windows 10 / 11（`x64`）** 双端的开源 **HearthPilot 模型训练、全通道对局复盘、纯日志记牌器 HUD 与决策可视化客户端**（详见 [README.md](https://github.com/xingbofeng/HearthPilot-Client#readme) 与 [CHANGELOG.md](https://github.com/xingbofeng/HearthPilot-Client/blob/main/CHANGELOG.md)）。
 
-          ### 本版本变更清单（What's Changed）
+          ### 本版本变更清单
           __CHANGELOG_BLOCK__
 
           ### 安装说明 · Windows 10 / 11（x64）
@@ -363,7 +363,7 @@ jobs:
 
           cat <<'EOF' >> release_notes.template.md
 
-          ### SHA-256 Checksums
+          ### SHA-256 校验值
           ```text
           __SHA_BLOCK__
           ```
