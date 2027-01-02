@@ -47,6 +47,13 @@ def sandbox(monkeypatch, tmp_path):
     monkeypatch.setattr(fsm, "info_print", lambda *args: None)
     monkeypatch.setenv("HPC_HOME", str(tmp_path))
     config.update_ui_config_keys({"name": "Test#1234", "log_root": str(tmp_path), "strategy": "rule:aggro"})
+    yield
+    try:
+        from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+        get_user_priority_controller().on_automation_stopped()
+    except Exception:
+        pass
 
 
 @pytest.fixture

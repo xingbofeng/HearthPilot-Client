@@ -299,12 +299,6 @@ def _start_reserved_automation(reset_stats: bool) -> tuple[bool, str]:
     if name and "#" not in name:
         state.log("WARN", "用户 ID 未包含 #编号，可能无法识别己方玩家，建议填写完整战网昵称。")
     state.stdout_capture_start()
-    try:
-        from hpc_operator.actuator.user_priority import get_user_priority_controller
-
-        get_user_priority_controller().on_automation_started()
-    except Exception:
-        pass
     register_hotkey()
     t = threading.Thread(target=_automation_worker, args=(fsm,), name="hs-automation", daemon=True)
     state.CTRL.run_id += 1
@@ -332,6 +326,12 @@ def _automation_worker(fsm) -> None:
             state.log("WARN", "COM 初始化失败（若崩溃请检查 pywin32）。")
     action_cancelled = getattr(fsm, "ActionCancelled", SystemExit)
     try:
+        try:
+            from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+            get_user_priority_controller().on_automation_started()
+        except Exception:
+            pass
         fsm.AutoHS_automata()
     except (SystemExit, action_cancelled):
         pass

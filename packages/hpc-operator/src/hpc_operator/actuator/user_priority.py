@@ -502,8 +502,9 @@ class UserPriorityController:
 
     def on_opponent_turn(self, snapshot: Any = None) -> None:
         with self._lock:
+            if not self._active_automation:
+                return
             cfg = self.get_config()
-            self._active_automation = True
             if not cfg["enabled"]:
                 self._state = STATE_DISABLED
                 return
@@ -618,8 +619,9 @@ class UserPriorityController:
     ) -> UserPriorityDecision:
         """Called on each FSM loop tick during our turn (or mulligan) before any mouse action."""
         with self._lock:
+            if not self._active_automation:
+                return UserPriorityDecision(allow_execute=True, state=STATE_DISABLED)
             cfg = self.get_config()
-            self._active_automation = True
             if not cfg["enabled"]:
                 self._state = STATE_DISABLED
                 return UserPriorityDecision(allow_execute=True, state=STATE_DISABLED)

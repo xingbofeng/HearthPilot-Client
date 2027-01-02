@@ -388,3 +388,26 @@ def test_normalize_user_priority_settings_bounds():
     assert out["rope_threshold_seconds"] == 5.0
     assert out["rope_policy"] == "warn_only"
     assert out["hotkey"] == "Alt+Q"
+
+
+def test_inactive_controller_stays_inactive_across_turn_hooks():
+    clock = _FakeClock(100.0)
+    hooks = _FakeHooks()
+    hooks.os_idle = 0.0
+    cfg = {**cfg_mod.DEFAULT_USER_PRIORITY, "enabled": True}
+    ctrl = UserPriorityController(
+        clock=clock,
+        platform_hooks=hooks,
+        config_supplier=lambda: dict(cfg),
+    )
+    ctrl.configure(cfg)
+    assert ctrl.is_active_and_enabled() is False
+
+    snap = _FakeSnapshot()
+    ctrl.on_opponent_turn(snap)
+    assert ctrl.is_active_and_enabled() is False
+
+    decision = ctrl.evaluate_my_turn(snap)
+    assert decision.allow_execute is True
+    assert ctrl.is_active_and_enabled() is False
+
