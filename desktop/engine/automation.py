@@ -132,6 +132,41 @@ def api_advisor(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     return {"ok": True, "message": "已打开只读推荐，请在炉石中自行对战。"}
 
 
+def api_control_status() -> dict[str, Any]:
+    """Lightweight poll endpoint for the desktop floating control pill & HUD bar."""
+    try:
+        from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+        snap = get_user_priority_controller().snapshot()
+    except Exception:
+        snap = {"enabled": False, "active": False, "state": "disabled"}
+    return {
+        "ok": True,
+        "user_priority": settings.current_user_priority(),
+        "control_handoff": snap,
+    }
+
+
+def api_control_handoff(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Handle explicit user handoff actions: return_to_ai | lock_turn | toggle | ignore_rope."""
+    body = body or {}
+    action = str(body.get("action") or "return_to_ai").strip().lower()
+    source = str(body.get("source") or "ui").strip() or "ui"
+    from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+    ctrl = get_user_priority_controller()
+    if action == "return_to_ai":
+        return ctrl.request_return_to_ai(source=source)
+    if action == "lock_turn":
+        reason = str(body.get("reason") or "用户主动锁定本回合").strip()
+        return ctrl.request_lock_turn(reason=reason)
+    if action == "ignore_rope":
+        return ctrl.request_ignore_rope()
+    if action == "toggle":
+        return ctrl.request_toggle(source=source)
+    return {"ok": False, "error": f"不支持的控制权指令：{action}"}
+
+
 # ---------------------------------------------------------------- FSM Automation Thread
 def _reset_score(fsm) -> None:
     fsm.game_count = 0
@@ -234,6 +269,12 @@ def _start_reserved_automation(reset_stats: bool) -> tuple[bool, str]:
     if name and "#" not in name:
         state.log("WARN", "用户 ID 未包含 #编号，可能无法识别己方玩家，建议填写完整战网昵称。")
     state.stdout_capture_start()
+    try:
+        from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+        get_user_priority_controller().on_automation_started()
+    except Exception:
+        pass
     register_hotkey()
     t = threading.Thread(target=_automation_worker, args=(fsm,), name="hs-automation", daemon=True)
     state.CTRL.run_id += 1
@@ -273,6 +314,12 @@ def _automation_worker(fsm) -> None:
         with state.CTRL.lock:
             state.CTRL.last_error = "AI 实测运行异常：请查看页面「实时日志」中的 ERROR 详情。"
     finally:
+        try:
+            from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+            get_user_priority_controller().on_automation_stopped()
+        except Exception:
+            pass
         try:
             from . import agent as agent_mod
 

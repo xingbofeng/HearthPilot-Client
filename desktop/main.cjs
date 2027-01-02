@@ -2,6 +2,7 @@ const {
   app,
   BrowserWindow,
   desktopCapturer,
+  globalShortcut,
   Menu,
   Tray,
   dialog,
@@ -34,6 +35,10 @@ const {
 } = require('./render-guard.cjs');
 const { bindMatchOverlay } = require('./match-overlay.cjs');
 const { bindTrackerOverlay } = require('./tracker-overlay.cjs');
+const {
+  bindControlPillOverlay,
+  normalizeElectronAccelerator,
+} = require('./control-pill-overlay.cjs');
 const { createMacTrayController } = require('./mac-tray.cjs');
 const {
   isWindowsStorePythonAlias,
@@ -137,6 +142,8 @@ let mainWindow = null;
 let pendingSplashWindow = null;
 let appTray = null;
 let macTrayCtrl = null;
+let controlPillCtrl = null;
+let activeControlShortcut = '';
 let activeProjectRoot = null;
 let isQuitting = false;
 let shutdownInProgress = false;
@@ -1510,6 +1517,21 @@ async function createMainWindow() {
       getMatchOverlayBounds: () => matchOverlayCtrl?.getActiveSidebarBounds?.() || null,
     },
   );
+  controlPillCtrl = bindControlPillOverlay(
+    mainWindow,
+    () => DEV_SERVER_URL || resolveBundledReactIndex(activeProjectRoot),
+    {
+      readSavedPos: () => {
+        const prefs = readJsonSafe(getUiPreferencesPath());
+        return prefs && prefs.controlPillPos && typeof prefs.controlPillPos === 'object'
+          ? prefs.controlPillPos
+          : null;
+      },
+      onSavePos: (pos) => {
+        writeUiPreferencesPatch({ controlPillPos: pos || null });
+      },
+    },
+  );
 
   const win = mainWindow;
   const contents = win.webContents;
@@ -2161,6 +2183,70 @@ ipcMain.on('hs:theme-changed', (_event, isDark) => {
   }
 });
 
+function syncControlHandoffShortcut(enabled, rawHotkey) {
+  if (activeControlShortcut) {
+    try {
+      globalShortcut.unregister(activeControlShortcut);
+    } catch {
+      // ignore
+    }
+    activeControlShortcut = '';
+  }
+  if (!enabled) {
+    return { ok: true, registered: false, accelerator: '' };
+  }
+  const acc = normalizeElectronAccelerator(rawHotkey || 'Alt+R');
+  if (!acc) {
+    return { ok: false, registered: false, accelerator: '' };
+  }
+  try {
+    const ok = globalShortcut.register(acc, () => {
+      if (!rpcBridge.isRunning()) return;
+      rpcBridge
+        .request({
+          method: 'POST',
+          path: '/api/control/handoff',
+          body: { action: 'toggle', source: 'global_hotkey' },
+          timeoutMs: 1500,
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('hs:control-handoff-triggered');
+          }
+        });
+    });
+    if (ok) {
+      activeControlShortcut = acc;
+      return { ok: true, registered: true, accelerator: acc };
+    }
+    return { ok: false, registered: false, accelerator: acc };
+  } catch {
+    return { ok: false, registered: false, accelerator: acc };
+  }
+}
+
+ipcMain.handle('hs:control-hotkey-sync', (_event, payload) => {
+  const enabled = Boolean(payload?.enabled);
+  const hotkey = String(payload?.hotkey || 'Alt+R');
+  return syncControlHandoffShortcut(enabled, hotkey);
+});
+
+ipcMain.handle('hs:control-pill-reset-pos', () => {
+  if (controlPillCtrl && typeof controlPillCtrl.resetPosition === 'function') {
+    return controlPillCtrl.resetPosition();
+  }
+  writeUiPreferencesPatch({ controlPillPos: null });
+  return { ok: true };
+});
+
+ipcMain.handle('hs:open-external-url', async (_event, url) => {
+  const text = String(url || '').trim();
+  if (!/^https?:\/\//i.test(text)) return { ok: false };
+  await shell.openExternal(text);
+  return { ok: true };
+});
+
 function showAndFocusMainWindow() {
   if (mainWindow && mainWindow === pendingSplashWindow) return;
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -2376,6 +2462,14 @@ if (startupDecision.action === 'quit-elevating') {
 
   app.on('before-quit', (e) => {
     isQuitting = true;
+    if (activeControlShortcut) {
+      try {
+        globalShortcut.unregister(activeControlShortcut);
+      } catch {
+        // ignore
+      }
+      activeControlShortcut = '';
+    }
     if (pythonDevReloader) {
       pythonDevReloader.close();
       pythonDevReloader = null;

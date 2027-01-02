@@ -11,10 +11,48 @@ import contextvars
 from pynput.mouse import Button, Controller
 import random
 from contextlib import contextmanager
-from hpc_operator.core.adapters.legacy.actions import ActionCancelled
+from hpc_operator.core.adapters.legacy.actions import ActionCancelled, UserYieldInterrupt
+from hpc_operator.actuator.user_priority import get_user_priority_controller
 
 _IS_MACOS = sys.platform == "darwin"
 _MAC_MOUSE_BACKEND = None
+
+
+class _UserPriorityMouseProxy:
+    """Thin proxy ensuring every synthetic move/click checks for user takeover and stamps cursor."""
+
+    def __init__(self, inner, controller):
+        self._inner = inner
+        self._ctrl = controller
+
+    @property
+    def position(self):
+        return self._inner.position
+
+    @position.setter
+    def position(self, value):
+        self._ctrl.check_mid_action_takeover()
+        self._inner.position = value
+        try:
+            self._ctrl.mark_synthetic_cursor(float(value[0]), float(value[1]))
+        except Exception:
+            pass
+
+    def press(self, button):
+        self._ctrl.check_mid_action_takeover()
+        self._inner.press(button)
+
+    def release(self, button):
+        self._inner.release(button)
+
+    def release_all(self):
+        if hasattr(self._inner, "release_all"):
+            self._inner.release_all()
+        else:
+            try:
+                self._inner.release(Button.left)
+            except Exception:
+                pass
 
 
 def _default_mouse_controller():
@@ -24,8 +62,13 @@ def _default_mouse_controller():
         if _MAC_MOUSE_BACKEND is None:
             from hpc_operator.core.adapters.platform.macos import QuartzMouseBackend
             _MAC_MOUSE_BACKEND = QuartzMouseBackend()
-        return _MAC_MOUSE_BACKEND
-    return Controller()
+        base = _MAC_MOUSE_BACKEND
+    else:
+        base = Controller()
+    up = get_user_priority_controller()
+    if up.is_enabled():
+        return _UserPriorityMouseProxy(base, up)
+    return base
 
 
 def _release_mouse_safely(mouse):
@@ -133,6 +176,7 @@ def _raise_if_cancelled():
     event = _CANCEL_EVENT.get()
     if event is not None and event.is_set():
         raise ActionCancelled("stopped")
+    get_user_priority_controller().check_mid_action_takeover()
 
 
 def _wait_delay(seconds):
@@ -317,6 +361,9 @@ def _build_humanized_mouse(
     if cfg is not None:
         rt.configure(cfg)
     backend = mouse if mouse is not None else _default_mouse_controller()
+    up = get_user_priority_controller()
+    if up.is_enabled() and not isinstance(backend, _UserPriorityMouseProxy):
+        backend = _UserPriorityMouseProxy(backend, up)
     transform = None
     inverse_transform = None
     if client_space:
@@ -350,6 +397,8 @@ def center_mouse(mouse=None):
     MOUSE_RESET_POS 是客户区相对坐标（基准 1920×1080），这里换算成屏幕坐标；
     炉石没开、拿不到客户区映射时原样使用（与改造前一致）。
     """
+    if get_user_priority_controller().is_enabled():
+        return
     if mouse is None:
         mouse = _default_mouse_controller()
     active_map = _display_mapping()
@@ -360,6 +409,8 @@ def center_mouse(mouse=None):
 
 def smooth_center_mouse(mouse=None):
     """Smoothly move pointer to the neutral reset point when humanization is enabled."""
+    if get_user_priority_controller().is_enabled():
+        return
     cfg = _humanization_cfg()
     if cfg is not None and cfg.enabled:
         hm = _build_humanized_mouse(mouse=mouse, cfg=cfg, client_space=True)
@@ -396,6 +447,13 @@ def human_like_pause(
     tick：可选的“扫描心跳”回调，每段悬停结束后调一次（R18H：我方回合里不能
     长时间不读屏，否则浮窗 OCR 框会空掉）。回调异常一律吞掉，绝不影响延时。
     """
+    if get_user_priority_controller().is_enabled():
+        # 用户优先模式下不做无意义的悬停挪鼠，仅保留极短的动画缓冲。
+        if stop_event is not None:
+            stop_event.wait(0.18)
+        else:
+            time.sleep(0.18)
+        return 0.18
     if settings is None:
         h_cfg = _humanization_cfg()
         if h_cfg is not None and h_cfg.enabled:
@@ -514,6 +572,8 @@ def hover_opponent_minion(oppo_index, oppo_num, mouse=None, settings=None,
     <1s 的行留在正文日志里（见 log_overlay._update_delay_from_line）。
     返回本次悬停时长（秒）。
     """
+    if get_user_priority_controller().is_enabled():
+        return 0.0
     if settings is None:
         h_cfg = _humanization_cfg()
         if h_cfg is not None and h_cfg.enabled:
@@ -597,24 +657,34 @@ def hearthstone_action_session(skip_park: bool = False):
     depth = _ACTION_SESSION_DEPTH.get()
     token = _ACTION_SESSION_DEPTH.set(depth + 1)
     cancelled = False
+    up = get_user_priority_controller()
     try:
         if depth == 0:
+            up.begin_action_session()
             if _IS_MACOS:
                 _ensure_macos_canvas_focused()
+                up.mark_hearthstone_focused()
             elif not _is_hearthstone_foreground():
                 try:
                     from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
                     if focus_hearthstone_if_present():
+                        up.mark_hearthstone_focused()
                         time.sleep(0.15)
                 except Exception:
                     pass
+            else:
+                up.mark_hearthstone_focused()
         yield
     except ActionCancelled:
         cancelled = True
         raise
     finally:
         _ACTION_SESSION_DEPTH.reset(token)
+        if depth == 0:
+            up.end_action_session(interrupted=cancelled)
         if depth == 0 and not cancelled and not skip_park:
+            if up.is_enabled():
+                return
             if _IN_BATTLE:
                 try:
                     rt, cfg = _get_humanization_runtime()

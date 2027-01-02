@@ -4,6 +4,8 @@ import type {
   ArenaStatusResponse,
   AutoSurrenderConfig,
   ConcedeConfig,
+  ControlHandoffSnapshot,
+  ControlPillPayload,
   DecodedDeckDetail,
   DeckValidationResponse,
   DelaysConfig,
@@ -13,6 +15,7 @@ import type {
   ExternalPluginItem,
   HearthPilotEndpointInfo,
   HumanLikeConfig,
+  UserPriorityConfig,
   LiveDeckPreflightResult,
   LogEntry,
   LogPage,
@@ -56,7 +59,30 @@ declare global {
       isElectron: boolean;
       updateOverlay?: (data: OverlayData | null) => void;
       onOverlay?: (receive: (data: OverlayData) => void) => () => void;
-      overlayLayout?: (height: number, stopRect: DOMRectInit | null, viewportWidth: number) => void;
+      overlayLayout?: (
+        height: number,
+        interactiveRects: DOMRectInit | DOMRectInit[] | null,
+        viewportWidth: number
+      ) => void;
+      updateControlPill?: (data: ControlPillPayload | null) => void;
+      onControlPill?: (receive: (data: ControlPillPayload | null) => void) => () => void;
+      controlPillLayout?: (width: number, height: number) => void;
+      controlPillMove?: (dx: number, dy: number) => void;
+      controlPillCommit?: () => void;
+      controlPillResetPos?: () => Promise<{ ok: boolean }>;
+      resetControlPillPos?: () => Promise<{ ok: boolean }>;
+      syncControlHotkey?: (payload: { enabled: boolean; hotkey: string }) => Promise<{
+        ok: boolean;
+        registered?: boolean;
+        accelerator?: string;
+      }>;
+      onControlHandoffTriggered?: (callback: () => void) => () => void;
+      controlHandoff?: (payload: {
+        action: 'return_to_ai' | 'lock_turn' | 'toggle' | 'ignore_rope';
+        source?: string;
+        reason?: string;
+      }) => Promise<ApiResult & { control_handoff?: ControlHandoffSnapshot }>;
+      openExternalUrl?: (url: string) => Promise<{ ok: boolean }>;
       updateTrackerOverlay?: (data: TrackerOverlayPayload | null) => void;
       onTrackerOverlay?: (receive: (data: TrackerOverlayPayload | null) => void) => () => void;
       onTrackerCursor?: (receive: (pt: { x: number; y: number } | null) => void) => () => void;
@@ -485,6 +511,32 @@ export const api = {
 
   saveHumanLike: (cfg: Partial<HumanLikeConfig>) =>
     requestJson<ApiResult>('/api/human_like', { method: 'POST', body: JSON.stringify({ ...cfg, hot: true }) }),
+
+  saveUserPriority: (cfg: Partial<UserPriorityConfig>) =>
+    requestJson<
+      ApiResult & {
+        user_priority?: UserPriorityConfig;
+        control_handoff?: ControlHandoffSnapshot;
+      }
+    >('/api/user_priority', { method: 'POST', body: JSON.stringify({ ...cfg, hot: true }) }),
+
+  getControlStatus: () =>
+    requestJson<
+      ApiResult & {
+        user_priority?: UserPriorityConfig;
+        control_handoff?: ControlHandoffSnapshot;
+      }
+    >('/api/control/status'),
+
+  controlHandoff: (
+    action: 'return_to_ai' | 'lock_turn' | 'toggle' | 'ignore_rope',
+    source = 'ui',
+    reason?: string
+  ) =>
+    requestJson<ApiResult & { control_handoff?: ControlHandoffSnapshot }>('/api/control/handoff', {
+      method: 'POST',
+      body: JSON.stringify({ action, source, reason }),
+    }),
 
   saveDelays: (cfg: Partial<DelaysConfig>) =>
     requestJson<ApiResult>('/api/delays', { method: 'POST', body: JSON.stringify({ ...cfg, hot: true }) }),

@@ -40,6 +40,7 @@
       "render-guard.cjs",
       "match-overlay.cjs",
       "tracker-overlay.cjs",
+      "control-pill-overlay.cjs",
       "mac-tray.cjs",
       "windows-bootstrap.cjs",
       "preload.cjs",

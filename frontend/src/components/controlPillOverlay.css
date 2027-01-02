@@ -1,0 +1,297 @@
+.cp-stage {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px;
+  background: transparent;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.cp-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 10px 0 6px;
+  border-radius: 999px;
+  background: rgba(16, 22, 35, 0.92);
+  color: #f8fafc;
+  border: 1.5px solid rgba(148, 163, 184, 0.32);
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  white-space: nowrap;
+  overflow: hidden;
+  transition: border-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease;
+}
+
+.cp-pill[data-state='ai_executing'] {
+  border-color: rgba(59, 130, 246, 0.85);
+  box-shadow: 0 6px 22px rgba(37, 99, 235, 0.36), inset 0 1px 0 rgba(147, 197, 253, 0.2);
+}
+
+.cp-pill[data-state='user_yield'] {
+  border-color: rgba(245, 158, 11, 0.82);
+  box-shadow: 0 6px 22px rgba(217, 119, 6, 0.32), inset 0 1px 0 rgba(253, 230, 138, 0.16);
+}
+
+.cp-pill[data-state='user_yield'][data-imminent='true'] {
+  border-color: rgba(251, 191, 36, 0.98);
+  box-shadow: 0 6px 26px rgba(245, 158, 11, 0.52), inset 0 1px 0 rgba(254, 240, 138, 0.26);
+}
+
+.cp-pill[data-state='turn_locked'] {
+  border-color: rgba(129, 140, 248, 0.82);
+  box-shadow: 0 6px 22px rgba(79, 70, 229, 0.32), inset 0 1px 0 rgba(199, 210, 254, 0.18);
+}
+
+.cp-pill[data-state='rope_alert'] {
+  border-color: rgba(239, 68, 68, 0.92);
+  box-shadow: 0 6px 24px rgba(220, 38, 38, 0.42), inset 0 1px 0 rgba(254, 202, 202, 0.2);
+}
+
+.cp-pill[data-state='opponent_idle'] {
+  height: 30px;
+  padding: 0 11px 0 5px;
+  background: rgba(16, 22, 35, 0.78);
+  border-color: rgba(148, 163, 184, 0.25);
+  box-shadow: 0 4px 14px rgba(2, 6, 23, 0.28);
+}
+
+.cp-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  min-height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(148, 163, 184, 0.72);
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.cp-drag-handle:hover {
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.cp-drag-handle.dragging {
+  cursor: grabbing;
+  color: #ffffff;
+}
+
+.cp-drag-handle:focus-visible,
+.cp-btn:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 2px;
+}
+
+.cp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cp-dot--blue {
+  background: #60a5fa;
+  box-shadow: 0 0 8px rgba(96, 165, 250, 0.9);
+}
+
+.cp-dot--amber {
+  background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.85);
+}
+
+.cp-dot--emerald {
+  background: #34d399;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cp-dot--blue {
+    animation: cp-pulse 1.6s ease-in-out infinite;
+  }
+  .cp-pill[data-state='rope_alert'] .cp-icon--red {
+    animation: cp-pulse 1.2s ease-in-out infinite;
+  }
+}
+
+@keyframes cp-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.88); }
+}
+
+.cp-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cp-icon--indigo { color: #a5b4fc; }
+.cp-icon--red { color: #f87171; }
+
+.cp-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1;
+  color: #e2e8f0;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.cp-text strong {
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.cp-text--muted {
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+
+.cp-text--muted strong {
+  color: #e2e8f0;
+  font-weight: 550;
+}
+
+.cp-sep {
+  opacity: 0.45;
+}
+
+.cp-hint {
+  font-size: 11px;
+  color: #93c5fd;
+  padding-left: 2px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.cp-ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+}
+
+.cp-ring svg {
+  transform: rotate(-90deg);
+}
+
+.cp-ring-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.14);
+  stroke-width: 2.2;
+}
+
+.cp-ring-fill {
+  fill: none;
+  stroke: #fbbf24;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 180ms linear;
+}
+
+.cp-ring-num {
+  position: absolute;
+  font-size: 9px;
+  font-weight: 700;
+  color: #fef3c7;
+  line-height: 1;
+}
+
+.cp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.cp-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.cp-btn--primary {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: rgba(147, 197, 253, 0.35);
+}
+
+.cp-btn--primary:hover:not(:disabled) {
+  background: #3b82f6;
+}
+
+.cp-btn--danger {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: rgba(252, 165, 165, 0.35);
+}
+
+.cp-btn--danger:hover:not(:disabled) {
+  background: #ef4444;
+}
+
+.cp-btn--ghost {
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+.cp-btn--ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.cp-progress-bar {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(59, 130, 246, 0.25), #60a5fa, rgba(59, 130, 246, 0.25));
+  background-size: 200% 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cp-progress-bar {
+    animation: cp-shimmer 1.8s linear infinite;
+  }
+}
+
+@keyframes cp-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}

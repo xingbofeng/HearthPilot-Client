@@ -456,6 +456,44 @@ def api_save_human_like(body: Optional[dict[str, Any]] = None) -> dict[str, Any]
     return {"ok": True, "message": "交互节拍配置已保存", "human_like": hl}
 
 
+def current_user_priority() -> dict[str, Any]:
+    return cfg_mod.normalize_user_priority_settings(state.load_config().get("user_priority"))
+
+
+def api_save_user_priority(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    body = body or {}
+    with state.CTRL.lock:
+        with cfg_mod._UI_CONFIG_LOCK:
+            cfg = state.load_config()
+            merged = current_user_priority()
+            for key in cfg_mod.DEFAULT_USER_PRIORITY:
+                if key in body and body[key] is not None:
+                    merged[key] = body[key]
+            normalized = cfg_mod.normalize_user_priority_settings(merged)
+            cfg["user_priority"] = normalized
+            state.save_config(cfg)
+    control_snap: dict[str, Any] = {}
+    try:
+        from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+        ctrl = get_user_priority_controller()
+        ctrl.configure(normalized)
+        control_snap = ctrl.snapshot()
+    except Exception:
+        pass
+    state.log(
+        "SYS",
+        f"用户优先礼让配置已保存：{'开启' if normalized['enabled'] else '关闭'}"
+        f"（空闲等待 {normalized['idle_return_seconds']:.1f}s，快捷键 {normalized['hotkey']}）。",
+    )
+    return {
+        "ok": True,
+        "message": "用户优先礼让配置已保存",
+        "user_priority": normalized,
+        "control_handoff": control_snap,
+    }
+
+
 # ---------------------------------------------------------------- Strategy, Theme, Stats, HearthPilot
 def api_save_strategy(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     body = body or {}

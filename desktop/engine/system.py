@@ -433,6 +433,33 @@ def _concede_detect_state(arena_battling: bool = False) -> dict[str, Any]:
     }
 
 
+def _control_handoff_state() -> dict[str, Any]:
+    try:
+        from hpc_operator.actuator.user_priority import get_user_priority_controller
+
+        return get_user_priority_controller().snapshot()
+    except Exception:
+        return {
+            "enabled": False,
+            "active": False,
+            "state": "disabled",
+            "our_turn": False,
+            "reason": "",
+            "idle_return_seconds": 3.0,
+            "idle_remaining_seconds": 0.0,
+            "imminent_return": False,
+            "rope_remaining_seconds": None,
+            "estimated_return_seconds": 0.8,
+            "turn_locked": False,
+            "hotkey": "Alt+R",
+            "pill_enabled": True,
+            "rope_policy": "warn_only",
+            "restore_window_and_cursor": True,
+            "manual_interventions": 0,
+            "last_event": "",
+        }
+
+
 def _liveness_state() -> dict[str, Any]:
     with state.CTRL.lock:
         fsm = state.CTRL.fsm
@@ -499,7 +526,7 @@ def game_window_bounds() -> Optional[dict[str, Any]]:
                     fg_title = str(win32gui.GetWindowText(fg) or "")
                 except Exception:
                     fg_title = ""
-                if fg_title in ("HPC · 对局", "HearthPilot-Client · 对局", "HPC · 记牌器"):
+                if fg_title in ("HPC · 对局", "HearthPilot-Client · 对局", "HPC · 记牌器", "HPC · 控制胶囊"):
                     allow = True
                 elif _win_window_process_name(fg) in ("hsang.exe", "hearthstone.exe"):
                     allow = True
@@ -683,6 +710,8 @@ def status_snapshot() -> dict[str, Any]:
         "surrenders": settings.surrender_state(),
         "rank_stop": settings.rank_stop_state(),
         "human_like": settings.current_human_like(),
+        "user_priority": settings.current_user_priority(),
+        "control_handoff": _control_handoff_state(),
         "liveness": _liveness_state(),
         "resident": resident.resident_state(),
         "name_match": _name_match_state(),

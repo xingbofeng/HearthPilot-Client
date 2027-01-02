@@ -9,7 +9,8 @@ const initialAlwaysRunAsAdmin = (process.argv || []).includes('--hs-always-admin
 
 const isOverlay = process.argv.includes('--hs-match-overlay');
 const isTrackerOverlay = process.argv.includes('--hs-tracker-overlay');
-if (process.platform === 'win32' && !isOverlay && !isTrackerOverlay && location.pathname.endsWith('/splash.html')) {
+const isControlPillOverlay = process.argv.includes('--hs-control-pill-overlay');
+if (process.platform === 'win32' && !isOverlay && !isTrackerOverlay && !isControlPillOverlay && location.pathname.endsWith('/splash.html')) {
   const observer = new PerformanceObserver((list) => {
     if (!list.getEntriesByName('first-contentful-paint').length) return;
     observer.disconnect();
@@ -28,9 +29,38 @@ contextBridge.exposeInMainWorld('hsDesktop', isOverlay ? {
     ipcRenderer.send('hs:match-ready');
     return () => ipcRenderer.removeListener('hs:match-data', handler);
   },
-  overlayLayout: (height, stopRect, viewportWidth) =>
-    ipcRenderer.send('hs:match-layout', height, stopRect, viewportWidth),
+  overlayLayout: (height, interactiveRects, viewportWidth) =>
+    ipcRenderer.send('hs:match-layout', height, interactiveRects, viewportWidth),
   forceStopBackend: () => ipcRenderer.invoke('hs:force-stop-backend'),
+  controlHandoff: (payload) =>
+    ipcRenderer.invoke('hs:rpc', {
+      method: 'POST',
+      path: '/api/control/handoff',
+      body: payload || {},
+    }),
+} : isControlPillOverlay ? {
+  isElectron: true,
+  platform: process.platform,
+  softwareRenderActive,
+  onControlPill: (receive) => {
+    const handler = (_event, data) => receive(data);
+    ipcRenderer.on('hs:control-pill-data', handler);
+    ipcRenderer.send('hs:control-pill-ready');
+    return () => ipcRenderer.removeListener('hs:control-pill-data', handler);
+  },
+  controlPillLayout: (width, height) =>
+    ipcRenderer.send('hs:control-pill-layout', width, height),
+  controlPillMove: (dx, dy) =>
+    ipcRenderer.send('hs:control-pill-move', dx, dy),
+  controlPillCommit: () =>
+    ipcRenderer.send('hs:control-pill-commit'),
+  controlPillResetPos: () => ipcRenderer.invoke('hs:control-pill-reset-pos'),
+  controlHandoff: (payload) =>
+    ipcRenderer.invoke('hs:rpc', {
+      method: 'POST',
+      path: '/api/control/handoff',
+      body: payload || {},
+    }),
 } : isTrackerOverlay ? {
   isElectron: true,
   platform: process.platform,
@@ -58,6 +88,15 @@ contextBridge.exposeInMainWorld('hsDesktop', isOverlay ? {
   isElectron: true,
   updateOverlay: (data) => ipcRenderer.send('hs:match-update', data),
   updateTrackerOverlay: (data) => ipcRenderer.send('hs:tracker-update', data),
+  updateControlPill: (data) => ipcRenderer.send('hs:control-pill-update', data),
+  syncControlHotkey: (payload) => ipcRenderer.invoke('hs:control-hotkey-sync', payload || {}),
+  resetControlPillPos: () => ipcRenderer.invoke('hs:control-pill-reset-pos'),
+  onControlHandoffTriggered: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('hs:control-handoff-triggered', handler);
+    return () => ipcRenderer.removeListener('hs:control-handoff-triggered', handler);
+  },
+  openExternalUrl: (url) => ipcRenderer.invoke('hs:open-external-url', String(url || '')),
   onTrackerOffsetCommitted: (callback) => {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on('hs:tracker-offset-committed', handler);

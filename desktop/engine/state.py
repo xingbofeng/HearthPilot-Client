@@ -55,6 +55,7 @@ DEFAULT_CONFIG = {
     "schedule_start": None,
     "schedule_end": None,
     "human_like": {**cfg_mod.DEFAULT_HUMAN_LIKE, **cfg_mod.DEFAULT_HUMAN_LIKE_EXTRAS},
+    "user_priority": dict(cfg_mod.DEFAULT_USER_PRIORITY),
     "auto_concede": dict(cfg_mod.DEFAULT_AUTO_CONCEDE),
     "auto_surrender": dict(cfg_mod.DEFAULT_AUTO_SURRENDER),
     "rank_stop": dict(cfg_mod.DEFAULT_RANK_STOP),

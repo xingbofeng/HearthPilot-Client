@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { Button, ConfigProvider, theme } from 'antd';
 import {
-  Check, CircleNotch, FileText, Sparkle, Stop, TerminalWindow, Warning,
+  Check, CircleNotch, FileText, LockKey, Sparkle, Stop, TerminalWindow, Warning,
 } from '@phosphor-icons/react';
 import { forceStopAutomation } from '../api';
+import type { ControlHandoffSnapshot } from '../types';
 import type { Operation, OverlayData } from '../matchView';
 import './matchOverlay.css';
 
@@ -135,10 +136,12 @@ function useOverlayLayoutSync(
     if (!element) return;
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     const measure = () => {
-      const rect = element.querySelector('button')?.getBoundingClientRect();
+      const rects = Array.from(element.querySelectorAll('button'))
+        .map((btn) => btn.getBoundingClientRect().toJSON())
+        .filter((r) => r.width > 0 && r.height > 0);
       window.hsDesktop?.overlayLayout?.(
         Math.max(element.offsetHeight, 80),
-        rect?.toJSON() ?? null,
+        rects.length > 0 ? rects : null,
         window.innerWidth,
       );
     };
@@ -154,10 +157,110 @@ function useOverlayLayoutSync(
   }, [dark, ...deps]);
 }
 
+function HudControlBar({ handoff }: { handoff: ControlHandoffSnapshot }) {
+  const [busy, setBusy] = useState(false);
+  const trigger = async (action: 'return_to_ai' | 'lock_turn' | 'ignore_rope') => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await window.hsDesktop?.controlHandoff?.({ action, source: 'match_hud' });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const st = handoff.state;
+  const hotkey = handoff.hotkey || 'Alt+R';
+  const badge =
+    st === 'ai_executing'
+      ? 'AI 执行中 · 动鼠即抢回'
+      : st === 'user_yield'
+        ? handoff.imminent_return
+          ? `即将切回 (${handoff.idle_remaining_seconds.toFixed(1)}s)`
+          : `已礼让 · 人工接管中 (${handoff.idle_remaining_seconds.toFixed(1)}s)`
+        : st === 'turn_locked'
+          ? '本回合手动锁定'
+          : st === 'rope_alert'
+            ? `炉石即将烧绳 (${Math.max(0, Math.ceil(handoff.rope_remaining_seconds ?? 12))}s)`
+            : '对方回合 · 鼠标已归还';
+  const sub =
+    st === 'turn_locked'
+      ? handoff.reason || '思考期间不打断，盘面变更将重规划'
+      : st === 'user_yield'
+        ? handoff.imminent_return
+          ? '移动鼠标或按键即可取消切回'
+          : '检测到用户操作，空闲后平滑交回'
+        : st === 'rope_alert'
+          ? '未强抢鼠标，可随时一键切回执行'
+          : st === 'ai_executing'
+            ? `预计 ${handoff.estimated_return_seconds.toFixed(1)}s 后归还光标与窗口`
+            : '';
+  return (
+    <div className="hud-control-bar" data-state={st} role="status" aria-live="polite">
+      <div className="hud-control-badge">
+        {st === 'turn_locked' ? (
+          <LockKey size={12} weight="fill" aria-hidden />
+        ) : st === 'rope_alert' ? (
+          <Warning size={12} weight="fill" aria-hidden />
+        ) : (
+          <span className="hud-control-dot" aria-hidden />
+        )}
+        <span>{badge}</span>
+      </div>
+      {sub && <div className="hud-control-sub">{sub}</div>}
+      {st !== 'opponent_idle' && (
+        <div className="hud-control-actions">
+          {st === 'ai_executing' ? (
+            <button
+              type="button"
+              className="hud-ctl-btn hud-ctl-btn--ghost"
+              disabled={busy}
+              onClick={() => void trigger('lock_turn')}
+            >
+              接管本回合 ({hotkey})
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={st === 'rope_alert' ? 'hud-ctl-btn hud-ctl-btn--danger' : 'hud-ctl-btn hud-ctl-btn--primary'}
+                disabled={busy}
+                onClick={() => void trigger('return_to_ai')}
+              >
+                立即交回 AI ({hotkey})
+              </button>
+              {st === 'user_yield' && (
+                <button
+                  type="button"
+                  className="hud-ctl-btn hud-ctl-btn--ghost"
+                  disabled={busy}
+                  onClick={() => void trigger('lock_turn')}
+                >
+                  保持本回合手动
+                </button>
+              )}
+              {st === 'rope_alert' && (
+                <button
+                  type="button"
+                  className="hud-ctl-btn hud-ctl-btn--ghost"
+                  disabled={busy}
+                  onClick={() => void trigger('ignore_rope')}
+                >
+                  本回合忽略
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MatchPanel({ data }: { data: Extract<OverlayData, { kind: 'match' }> }) {
   const panel = useRef<HTMLElement>(null);
-  const { dark, automatic, compact, standby, statusHint, phase, turn, deck, plan, operations, events } = data;
+  const { dark, automatic, compact, standby, statusHint, phase, turn, deck, plan, operations, events, controlHandoff } = data;
   const { stopping, error, stop } = useOverlayStop(data.id, automatic, Boolean(data.arena));
+  const showControlBar = Boolean(automatic && controlHandoff?.enabled && controlHandoff.state !== 'disabled');
 
   const [first, ...next] = plan.steps;
   const fallbackAdvice = standby
@@ -169,7 +272,14 @@ function MatchPanel({ data }: { data: Extract<OverlayData, { kind: 'match' }> })
         : '等待策略推理…';
   const rawAdvice = first || plan.mulliganSummary || fallbackAdvice;
 
-  useOverlayLayoutSync(panel, dark, [automatic, compact, stopping, error]);
+  useOverlayLayoutSync(panel, dark, [
+    automatic,
+    compact,
+    stopping,
+    error,
+    showControlBar,
+    controlHandoff?.state,
+  ]);
 
   return (
     <ConfigProvider theme={{ algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm }}>
@@ -182,6 +292,7 @@ function MatchPanel({ data }: { data: Extract<OverlayData, { kind: 'match' }> })
             </Button>
           )}
         </HudHeader>
+        {showControlBar && controlHandoff && <HudControlBar handoff={controlHandoff} />}
         {error && <div role="alert">{error}</div>}
         <HudMeta name={deck} progress={turn ? `T${turn}` : null} phase={phase} />
         <HudAdvice

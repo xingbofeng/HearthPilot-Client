@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   App as AntdApp,
   Button,
@@ -15,15 +15,18 @@ import {
   Typography,
 } from 'antd';
 import {
+  ArrowSquareOut,
   ClockCounterClockwise,
   CursorClick,
   FloppyDisk,
   HandPointing,
+  Keyboard,
+  ShieldCheck,
   Sliders,
   Sparkle,
 } from '@phosphor-icons/react';
 import { api, detectHostPlatform } from '../api';
-import type { DelaysConfig, HumanLikeConfig, StatusSnapshot } from '../types';
+import type { DelaysConfig, HumanLikeConfig, StatusSnapshot, UserPriorityConfig } from '../types';
 
 const { Text, Title } = Typography;
 
@@ -68,11 +71,115 @@ const PRESET_PROFILES: Record<
   },
 };
 
+const DEFAULT_USER_PRIORITY_UI: UserPriorityConfig = {
+  enabled: true,
+  idle_return_seconds: 3.0,
+  restore_window_and_cursor: true,
+  lock_on_manual_play: true,
+  rope_policy: 'warn_only',
+  rope_threshold_seconds: 15.0,
+  hotkey: 'Alt+R',
+  pill_enabled: true,
+};
+
+const PARADESK_GUIDE_URL = 'https://github.com/sinpoce/ParaDesk#%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87';
+
+function formatAcceleratorFromKeyEvent(e: KeyboardEvent): string | null {
+  const key = e.key;
+  if (['Shift', 'Control', 'Alt', 'Meta', 'OS'].includes(key)) return null;
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push('Control');
+  if (e.altKey) mods.push('Alt');
+  if (e.shiftKey) mods.push('Shift');
+  if (e.metaKey) mods.push('Command');
+  if (mods.length === 0) return null;
+  let main = '';
+  if (key === ' ') main = 'Space';
+  else if (/^[a-z0-9]$/i.test(key)) main = key.toUpperCase();
+  else if (/^F\d{1,2}$/i.test(key)) main = key.toUpperCase();
+  else if (e.code?.startsWith('Key') && e.code.length === 4) main = e.code.slice(3).toUpperCase();
+  else if (e.code?.startsWith('Digit') && e.code.length === 6) main = e.code.slice(5);
+  if (!main) return null;
+  return [...mods, main].join('+');
+}
+
 export const HumanizationPanel: React.FC<HumanizationPanelProps> = ({
   status,
   onRefreshStatus,
 }) => {
   const { message } = AntdApp.useApp();
+
+  const [userPriority, setUserPriority] = useState<UserPriorityConfig>({
+    ...DEFAULT_USER_PRIORITY_UI,
+    ...(status.user_priority || {}),
+  });
+  const [savingUserPriority, setSavingUserPriority] = useState(false);
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [hotkeyWarn, setHotkeyWarn] = useState('');
+
+  useEffect(() => {
+    if (status.user_priority) {
+      setUserPriority((prev) => ({ ...prev, ...status.user_priority }));
+    }
+  }, [status.user_priority]);
+
+  const commitUserPriority = async (patch: Partial<UserPriorityConfig>, toastText?: string) => {
+    const next = { ...userPriority, ...patch };
+    setUserPriority(next);
+    setSavingUserPriority(true);
+    try {
+      const res = await api.saveUserPriority(next);
+      if (!res.ok) {
+        message.error(res.error || '保存用户优先礼让配置失败');
+        return;
+      }
+      if (res.user_priority) {
+        setUserPriority(res.user_priority);
+      }
+      const syncRes = await window.hsDesktop?.syncControlHotkey?.({
+        enabled: next.enabled,
+        hotkey: next.hotkey,
+      });
+      if (next.enabled && syncRes && syncRes.registered === false) {
+        setHotkeyWarn(`快捷键 ${next.hotkey} 可能被其他程序占用，建议换一个组合键`);
+      } else {
+        setHotkeyWarn('');
+      }
+      if (toastText) message.success(toastText);
+      await onRefreshStatus();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '保存异常');
+    } finally {
+      setSavingUserPriority(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!recordingHotkey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setRecordingHotkey(false);
+        return;
+      }
+      const combo = formatAcceleratorFromKeyEvent(e);
+      if (!combo) return;
+      setRecordingHotkey(false);
+      void commitUserPriority({ hotkey: combo }, `全局交回快捷键已更新为 ${combo}`);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recordingHotkey, userPriority]);
+
+  const openParaDeskGuide = () => {
+    if (window.hsDesktop?.openExternalUrl) {
+      void window.hsDesktop.openExternalUrl(PARADESK_GUIDE_URL);
+    } else {
+      window.open(PARADESK_GUIDE_URL, '_blank', 'noopener,noreferrer');
+    }
+  };
 
   const [human, setHuman] = useState<HumanLikeConfig>(status.human_like ?? {
     enabled: false,
@@ -168,6 +275,267 @@ export const HumanizationPanel: React.FC<HumanizationPanelProps> = ({
 
   return (
     <Row gutter={[18, 18]}>
+      {/* Top Full-Width Card: User-First Anti-Mouse-Hijacking & Handoff Mode */}
+      <Col xs={24}>
+        <div className="hs-bezel">
+          <div className="hs-bezel-inner">
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div>
+                <div className="hs-eyebrow">
+                  <ShieldCheck size={14} weight="bold" />
+                  <span>防抢鼠 · 协同控制权礼让</span>
+                </div>
+                <Space align="center" size={8} style={{ marginTop: 4 }}>
+                  <Title level={5} style={{ margin: 0 }}>
+                    用户优先与防抢鼠礼让
+                  </Title>
+                  {userPriority.enabled && (
+                    <Tag color="success" style={{ margin: 0 }}>
+                      已启用 · 改完即时生效
+                    </Tag>
+                  )}
+                </Space>
+              </div>
+              <Switch
+                checked={userPriority.enabled}
+                loading={savingUserPriority}
+                checkedChildren="开启"
+                unCheckedChildren="关闭"
+                onChange={(checked) =>
+                  void commitUserPriority(
+                    { enabled: checked },
+                    checked ? '已开启用户优先礼让模式（热生效）' : '已关闭用户优先礼让模式'
+                  )
+                }
+              />
+            </div>
+
+            <Text type="secondary" style={{ display: 'block', marginTop: 8, fontSize: 12.5 }}>
+              开启后，用户正在操作键鼠时绝不抢夺焦点或移动光标；执行中途动一下鼠标即立刻松手让出，操作完毕后还原原窗口与光标，并关闭所有对手回合闲置挪鼠。
+            </Text>
+
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 14,
+                marginTop: 18,
+                opacity: userPriority.enabled ? 1 : 0.62,
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 16,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ minWidth: 210 }}>
+                  <Text strong>空闲后交回控制权等待时间</Text>
+                  <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
+                    停手不动达到设定秒数后平滑切回执行（最后 1.0 秒胶囊预告，动鼠标即取消）
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 240, flex: '0 1 320px' }}>
+                  <Slider
+                    style={{ flex: 1 }}
+                    min={1}
+                    max={10}
+                    step={0.5}
+                    value={userPriority.idle_return_seconds}
+                    onChange={(v) =>
+                      setUserPriority((prev) => ({ ...prev, idle_return_seconds: Number(v) }))
+                    }
+                    onChangeComplete={(v) =>
+                      void commitUserPriority({ idle_return_seconds: Number(v) })
+                    }
+                    marks={{ 1: '1s', 3: '3s', 10: '10s' }}
+                  />
+                  <Text strong style={{ width: 52, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                    {userPriority.idle_return_seconds.toFixed(1)} 秒
+                  </Text>
+                </div>
+              </div>
+
+              <Divider style={{ margin: '2px 0' }} />
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
+                <div>
+                  <Text strong>操作完毕即时还原原窗口与光标</Text>
+                  <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
+                    对方回合全程零触碰，结束回合瞬间切回你刚才使用的应用与光标坐标
+                  </div>
+                </div>
+                <Switch
+                  checked={userPriority.restore_window_and_cursor}
+                  disabled={savingUserPriority}
+                  onChange={(checked) => void commitUserPriority({ restore_window_and_cursor: checked })}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
+                <div>
+                  <Text strong>检测到炉石内手动出牌时锁定本回合</Text>
+                  <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
+                    避免打断你的手动变招与思考；结束回合或手动点「交回 AI」后解除并按新盘面重规划
+                  </div>
+                </div>
+                <Switch
+                  checked={userPriority.lock_on_manual_play}
+                  disabled={savingUserPriority}
+                  onChange={(checked) => void commitUserPriority({ lock_on_manual_play: checked })}
+                />
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 16,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div>
+                  <Text strong>临近烧绳时策略（预计剩余 ≤ {Math.round(userPriority.rope_threshold_seconds)}s）</Text>
+                  <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
+                    默认绝不突然强抢你正在打字的窗口，只在顶部胶囊红灯温和提醒
+                  </div>
+                </div>
+                <Segmented
+                  value={userPriority.rope_policy}
+                  onChange={(val) =>
+                    void commitUserPriority({
+                      rope_policy: val === 'force_takeover' ? 'force_takeover' : 'warn_only',
+                    })
+                  }
+                  options={[
+                    { label: '仅胶囊提醒，不强抢', value: 'warn_only' },
+                    { label: `剩 ${Math.round(userPriority.rope_threshold_seconds)}s 强制兜底`, value: 'force_takeover' },
+                  ]}
+                />
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 16,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div>
+                  <Text strong>全局主动交回 / 锁定快捷键</Text>
+                  <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
+                    礼让或锁定时按下立刻交回 AI 执行；AI 执行中按下立刻接管并锁定本回合
+                  </div>
+                  {hotkeyWarn && (
+                    <div style={{ fontSize: 12, color: 'var(--hs-danger, #dc2626)', marginTop: 2 }}>
+                      {hotkeyWarn}
+                    </div>
+                  )}
+                </div>
+                <Space size={8}>
+                  <Tag
+                    icon={<Keyboard size={13} style={{ marginRight: 4, verticalAlign: '-2px' }} />}
+                    style={{
+                      margin: 0,
+                      padding: '3px 10px',
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      fontFamily: 'var(--hs-font-mono)',
+                      borderRadius: 6,
+                    }}
+                  >
+                    {recordingHotkey ? '请按下组合键… (Esc 取消)' : userPriority.hotkey}
+                  </Tag>
+                  <Button
+                    size="small"
+                    type={recordingHotkey ? 'primary' : 'default'}
+                    onClick={() => setRecordingHotkey((v) => !v)}
+                  >
+                    {recordingHotkey ? '取消' : '修改'}
+                  </Button>
+                </Space>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 16,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div>
+                  <Text strong>顶部全局悬浮控制胶囊</Text>
+                  <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
+                    切去其他软件时也在屏幕顶部常驻显示鼠标归属与倒计时（支持拖动，双击复位）
+                  </div>
+                </div>
+                <Space size={10}>
+                  <Button
+                    size="small"
+                    onClick={async () => {
+                      await window.hsDesktop?.resetControlPillPos?.();
+                      message.success('控制胶囊位置已复位到顶部居中');
+                    }}
+                  >
+                    复位胶囊位置
+                  </Button>
+                  <Switch
+                    checked={userPriority.pill_enabled}
+                    disabled={savingUserPriority}
+                    onChange={(checked) => void commitUserPriority({ pill_enabled: checked })}
+                  />
+                </Space>
+              </div>
+            </div>
+
+            <div
+              style={{
+                marginTop: 16,
+                padding: '9px 12px',
+                borderRadius: 8,
+                background: 'var(--hs-surface-2, rgba(37, 99, 235, 0.06))',
+                border: '1px solid var(--hs-border, rgba(148, 163, 184, 0.22))',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+                flexWrap: 'wrap',
+                fontSize: 12.5,
+              }}
+            >
+              <Text type="secondary">
+                需要 100% 后台物理隔离、主桌面完全不共享光标？（适合 Windows 专业版重度多任务）
+              </Text>
+              <Button
+                type="link"
+                size="small"
+                icon={<ArrowSquareOut size={13} />}
+                onClick={openParaDeskGuide}
+                style={{ padding: 0, height: 'auto', fontWeight: 600 }}
+              >
+                查看 Windows 分身桌面 (ParaDesk) 指南
+              </Button>
+            </div>
+          </div>
+        </div>
+      </Col>
+
       {/* Left (Primary): Fine-Grained Animation & UI Sync Delays */}
       <Col xs={24} lg={11}>
         <div className="hs-bezel" style={{ height: '100%' }}>

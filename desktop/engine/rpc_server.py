@@ -203,6 +203,8 @@ def dispatch_request(
                 return tracker.api_tracker_arena_high_wins(q), 200
             if path == "/api/tracker/standard-meta-decks":
                 return tracker.api_tracker_standard_meta_decks(q), 200
+            if path == "/api/control/status":
+                return automation.api_control_status(), 200
             if path == "/api/release/latest":
                 return system.api_check_release_update()
             return {"ok": False, "error": f"未知接口: GET {path}"}, 404
@@ -257,6 +259,10 @@ def dispatch_request(
                 return settings.api_save_rank_stop(payload), 200
             if path == "/api/human_like":
                 return settings.api_save_human_like(payload), 200
+            if path == "/api/user_priority":
+                return settings.api_save_user_priority(payload), 200
+            if path == "/api/control/handoff":
+                return automation.api_control_handoff(payload), 200
             if path == "/api/resident":
                 return resident.api_resident(payload), 200
             if path == "/api/delays":

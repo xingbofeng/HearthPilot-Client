@@ -174,6 +174,10 @@ class ActionCancelled(RuntimeError):
     """Raised when a cooperative global stop interrupts a click gesture."""
 
 
+class UserYieldInterrupt(ActionCancelled):
+    """Raised when user mouse/window takeover interrupts an AI action cleanly."""
+
+
 ManualAction = Union[
     PlayCardAction,
     TradeCardAction,

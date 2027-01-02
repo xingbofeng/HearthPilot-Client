@@ -205,6 +205,7 @@ export function matchView(status: StatusSnapshot | null, logs: LogEntry[]) {
       operations: [] as Operation[],
       events: recentEvents.slice(-2),
       window: match.window,
+      controlHandoff: status.control_handoff ?? null,
     };
   }
 
@@ -279,6 +280,7 @@ export function matchView(status: StatusSnapshot | null, logs: LogEntry[]) {
     operations: automatic ? operationRows(current, { isBoxMode }) : [],
     events: events.slice(automatic ? -2 : -3),
     window: match.window,
+    controlHandoff: status.control_handoff ?? null,
   };
 }
 

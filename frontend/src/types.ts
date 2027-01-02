@@ -84,6 +84,55 @@ export interface HumanLikeConfig {
   seed?: number;
 }
 
+export type UserPriorityRopePolicy = 'warn_only' | 'force_takeover';
+
+export interface UserPriorityConfig {
+  enabled: boolean;
+  idle_return_seconds: number;
+  restore_window_and_cursor: boolean;
+  lock_on_manual_play: boolean;
+  rope_policy: UserPriorityRopePolicy;
+  rope_threshold_seconds: number;
+  hotkey: string;
+  pill_enabled: boolean;
+}
+
+export type ControlHandoffStateName =
+  | 'disabled'
+  | 'opponent_idle'
+  | 'ai_executing'
+  | 'user_yield'
+  | 'turn_locked'
+  | 'rope_alert';
+
+export interface ControlHandoffSnapshot {
+  enabled: boolean;
+  active: boolean;
+  state: ControlHandoffStateName;
+  our_turn: boolean;
+  reason: string;
+  idle_return_seconds: number;
+  idle_remaining_seconds: number;
+  imminent_return: boolean;
+  rope_remaining_seconds: number | null;
+  estimated_return_seconds: number;
+  turn_locked: boolean;
+  hotkey: string;
+  pill_enabled: boolean;
+  rope_policy: UserPriorityRopePolicy;
+  restore_window_and_cursor: boolean;
+  manual_interventions: number;
+  last_event: string;
+}
+
+export interface ControlPillPayload {
+  visible: boolean;
+  dark: boolean;
+  handoff: ControlHandoffSnapshot;
+  turn?: number | null;
+  deck?: string;
+}
+
 export interface DelaysConfig {
   mulligan_ready_delay_seconds: number;
   mulligan_post_ocr_delay_seconds: number;
@@ -215,6 +264,8 @@ export interface StatusSnapshot {
   };
   rank_stop: RankStopConfig;
   human_like: HumanLikeConfig;
+  user_priority?: UserPriorityConfig;
+  control_handoff?: ControlHandoffSnapshot;
   liveness?: {
     enabled: boolean;
     status: string;

@@ -318,20 +318,120 @@ function InnerShell({
   const isInitializing = status === null;
   const isReconnecting = !isInitializing && !connected;
   const isArenaActive = Boolean(status?.arena?.running || status?.arena?.starting);
+  const automationActive = Boolean(
+    isRunning || (isArenaActive && !status?.arena?.advising_only)
+  );
+  const userPriorityEnabled = Boolean(status?.user_priority?.enabled);
+  const userPriorityPillEnabled = status?.user_priority?.pill_enabled !== false;
+  const userPriorityHotkey = status?.user_priority?.hotkey || 'Alt+R';
+  const [liveControlHandoff, setLiveControlHandoff] = useState<
+    StatusSnapshot['control_handoff'] | null
+  >(null);
+
+  // Sync Electron global shortcut for instant handoff/lock whenever config or connection changes
+  useEffect(() => {
+    if (!connected || !agreementAccepted || showInitPage) {
+      void window.hsDesktop?.syncControlHotkey?.({ enabled: false, hotkey: userPriorityHotkey });
+      return;
+    }
+    void window.hsDesktop?.syncControlHotkey?.({
+      enabled: userPriorityEnabled,
+      hotkey: userPriorityHotkey,
+    });
+  }, [agreementAccepted, connected, showInitPage, userPriorityEnabled, userPriorityHotkey]);
+
+  // Smooth fast-tick polling for countdown ring & instant handoff status while user-priority is active
+  useEffect(() => {
+    if (!connected || !agreementAccepted || showInitPage || !userPriorityEnabled || !automationActive) {
+      setLiveControlHandoff(null);
+      window.hsDesktop?.updateControlPill?.(null);
+      return;
+    }
+    let alive = true;
+    let timer: number | undefined;
+    const pollControl = async () => {
+      try {
+        const res = await api.getControlStatus();
+        if (!alive) return;
+        if (res?.ok && res.control_handoff) {
+          setLiveControlHandoff(res.control_handoff);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+      if (alive) {
+        timer = window.setTimeout(pollControl, 260);
+      }
+    };
+    void pollControl();
+    const unsubTrigger = window.hsDesktop?.onControlHandoffTriggered?.(() => {
+      if (timer) window.clearTimeout(timer);
+      void pollControl();
+    });
+    return () => {
+      alive = false;
+      if (timer) window.clearTimeout(timer);
+      unsubTrigger?.();
+    };
+  }, [agreementAccepted, automationActive, connected, showInitPage, userPriorityEnabled]);
+
+  const effectiveControlHandoff = liveControlHandoff ?? status?.control_handoff ?? null;
+
   const view = useMemo(() => overlayView(status, logs), [status, logs]);
   useEffect(() => {
     const visible = connected && agreementAccepted && !showInitPage && view?.window;
-    window.hsDesktop?.updateOverlay?.(visible && view ? { ...view, dark: resolvedDark } : null);
-  }, [agreementAccepted, connected, showInitPage, view, resolvedDark]);
+    if (!visible || !view) {
+      window.hsDesktop?.updateOverlay?.(null);
+      return;
+    }
+    const payload =
+      view.kind === 'match'
+        ? { ...view, controlHandoff: effectiveControlHandoff, dark: resolvedDark }
+        : { ...view, dark: resolvedDark };
+    window.hsDesktop?.updateOverlay?.(payload);
+  }, [agreementAccepted, connected, effectiveControlHandoff, showInitPage, view, resolvedDark]);
+
+  // Sync top-center global floating control pill across all apps/spaces
+  useEffect(() => {
+    const visible = Boolean(
+      connected &&
+        agreementAccepted &&
+        !showInitPage &&
+        automationActive &&
+        userPriorityEnabled &&
+        userPriorityPillEnabled &&
+        effectiveControlHandoff?.enabled &&
+        effectiveControlHandoff.state !== 'disabled'
+    );
+    if (!visible || !effectiveControlHandoff) {
+      window.hsDesktop?.updateControlPill?.(null);
+      return;
+    }
+    window.hsDesktop?.updateControlPill?.({
+      visible: true,
+      dark: resolvedDark,
+      handoff: effectiveControlHandoff,
+      turn: status?.match?.turn ?? null,
+      deck: view?.deck ?? '',
+    });
+  }, [
+    agreementAccepted,
+    automationActive,
+    connected,
+    effectiveControlHandoff,
+    resolvedDark,
+    showInitPage,
+    status?.match?.turn,
+    userPriorityEnabled,
+    userPriorityPillEnabled,
+    view?.deck,
+  ]);
 
   // Independent Pure-Log Deck Tracker HUD overlay sync
   const trackerEnabled = Boolean(status?.tracker?.enabled);
   const trackerInGame = Boolean(status?.tracker?.in_game);
   const aiOverlayOnLeft = Boolean(view?.window && !view.dockRight);
   const aiOverlayOnRight = Boolean(view?.window && view.dockRight);
-  const automationActive = Boolean(
-    isRunning || (isArenaActive && !status?.arena?.advising_only)
-  );
   useEffect(() => {
     if (!agreementAccepted || showInitPage || !trackerEnabled) {
       window.hsDesktop?.updateTrackerOverlay?.(null);

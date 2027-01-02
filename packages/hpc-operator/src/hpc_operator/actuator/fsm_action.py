@@ -41,7 +41,8 @@ from hpc_operator.core.application.hand_animation import HandAnimationDelay
 from hpc_operator.core.application.recommendation_flow import (
     FlowStepStatus, RecommendationFlow, is_timeline_choice,
 )
-from hpc_operator.core.adapters.legacy.actions import ActionCancelled
+from hpc_operator.core.adapters.legacy.actions import ActionCancelled, UserYieldInterrupt
+from hpc_operator.actuator.user_priority import get_user_priority_controller
 from hpc_operator.core.adapters.legacy.recommendation import RecommendationAdapter
 from hpc_sim_pilot.planner import HearthPilotPlanner
 from hpc_strategies.hsbox.ocr.paddle_adapter import PaddleOcrAdapter, get_shared_ocr_adapter
@@ -549,7 +550,10 @@ def _local_mulligan_chooser(state):
     """解耦推理层留牌：调用当前 DecisionEnginePort.choose_mulligan()（返回 0 基下标）。"""
     try:
         engine = get_decision_engine()
-        return tuple(engine.choose_mulligan(state) or ())
+        try:
+            return tuple(engine.choose_mulligan(state, stopped=shutdown_event.is_set) or ())
+        except TypeError:
+            return tuple(engine.choose_mulligan(state) or ())
     except Exception as exc:
         tail = hs_logging.format_exception_tail(exc)
         suffix = f" [{tail}]" if tail else ""
@@ -914,6 +918,8 @@ def _log_opponent_idle_action(kind: str) -> None:
 def _run_opponent_turn_idle_step(snapshot) -> None:
     global _LAST_IDLE_ERROR_AT
     try:
+        if get_user_priority_controller().is_enabled():
+            return
         rt = _get_humanization_runtime()
         if not rt.config.enabled or not rt.config.idle.opponent_turn_enabled:
             return
@@ -1283,6 +1289,10 @@ def reset_game_session():
             clear_cache()
         except Exception:
             pass
+    try:
+        get_user_priority_controller().on_match_reset()
+    except Exception:
+        pass
     click.center_mouse()
 
 
@@ -1615,6 +1625,12 @@ def request_immediate_stop():
     info_print("收到立即停止指令，正在终止实盘评测……")
     quitting_flag = True
     shutdown_event.set()
+    cancel_startup = getattr(_decision_engine, "cancel_startup", None)
+    if callable(cancel_startup):
+        try:
+            cancel_startup()
+        except Exception:
+            pass
     return True
 
 
@@ -2084,6 +2100,18 @@ def ChoosingCardAction():
                         "确认按钮未检测到（面板尚未就绪或已提交），等待重试……")
                 _sleep_with_delay(retry_delay, "换牌重试")
                 continue
+            if get_user_priority_controller().is_enabled():
+                up_mull = get_user_priority_controller().evaluate_my_turn(
+                    snapshot,
+                    phase_label="mulligan",
+                )
+                if not up_mull.allow_execute:
+                    _report_mulligan_diagnostic(
+                        f"user_priority:{up_mull.state}",
+                        up_mull.reason or "用户优先礼让模式：等待归还控制权……",
+                    )
+                    time.sleep(0.18)
+                    continue
             # 换牌意见来源：盒子AI 读左侧面板；本地卡组用策略 choose()。
             # 用流程对象上的 box_ai（初始化时已处理“本地策略加载失败回退盒子”）。
             box_ai = getattr(recommendation_flow, "box_ai", None)
@@ -2092,47 +2120,55 @@ def ChoosingCardAction():
             use_mulligan_fallback = bool(
                 box_ai and mulligan_fallback is not None
                 and mulligan_fallback.active)
-            if use_mulligan_fallback:
-                if not mulligan_fallback_logged:
-                    mulligan_fallback_logged = True
-                    print(
-                        "[兜底] 换牌盒子推荐连续 "
-                        f"{mulligan_fallback.fail_streak} 次不可用 → 本地"
-                        f"「{_box_fallback['label']}」策略接管。")
-                # 换牌 ready 延时在进入循环前已经等过，兜底执行不再重复等。
-                auto_mulligan_flow.mark_panel_ready()
-                result = auto_mulligan_flow.run_local(
-                    chooser=_box_fallback["chooser"])
-            elif box_ai:
-                result = auto_mulligan_flow.run()
-                if result.status == MulliganStatus.CONFIRMED:
-                    try:
-                        from hpc_operator.telemetry.sample_library import record_box_step
-
-                        mull_snap = StrategyState(log_state)
-                        rep_slots = tuple(getattr(result, "selected_zero_based_slots", ()) or ())
-                        rep_txt = (
-                            "替换 " + "、".join(f"{i + 1}号位" for i in rep_slots)
-                            if rep_slots
-                            else "保留全部卡牌"
-                        )
-                        b_mode = "dom" if _box_dom_mulligan_reader is not None else "ocr"
-                        record_box_step(
-                            state=mull_snap,
-                            phase="MULLIGAN",
-                            action_text_override=rep_txt,
-                            raw_text_override=rep_txt,
-                            box_mode=b_mode,
-                        )
-                    except Exception:
-                        pass
-                if mulligan_fallback is not None:
+            try:
+                if use_mulligan_fallback:
+                    if not mulligan_fallback_logged:
+                        mulligan_fallback_logged = True
+                        print(
+                            "[兜底] 换牌盒子推荐连续 "
+                            f"{mulligan_fallback.fail_streak} 次不可用 → 本地"
+                            f"「{_box_fallback['label']}」策略接管。")
+                    # 换牌 ready 延时在进入循环前已经等过，兜底执行不再重复等。
+                    auto_mulligan_flow.mark_panel_ready()
+                    result = auto_mulligan_flow.run_local(
+                        chooser=_box_fallback["chooser"])
+                elif box_ai:
+                    result = auto_mulligan_flow.run()
                     if result.status == MulliganStatus.CONFIRMED:
-                        mulligan_fallback.note_box_success()
-                    else:
-                        mulligan_fallback.note_box_failure()
-            else:
-                result = auto_mulligan_flow.run_local()
+                        try:
+                            from hpc_operator.telemetry.sample_library import record_box_step
+
+                            mull_snap = StrategyState(log_state)
+                            rep_slots = tuple(getattr(result, "selected_zero_based_slots", ()) or ())
+                            rep_txt = (
+                                "替换 " + "、".join(f"{i + 1}号位" for i in rep_slots)
+                                if rep_slots
+                                else "保留全部卡牌"
+                            )
+                            b_mode = "dom" if _box_dom_mulligan_reader is not None else "ocr"
+                            record_box_step(
+                                state=mull_snap,
+                                phase="MULLIGAN",
+                                action_text_override=rep_txt,
+                                raw_text_override=rep_txt,
+                                box_mode=b_mode,
+                            )
+                        except Exception:
+                            pass
+                    if mulligan_fallback is not None:
+                        if result.status == MulliganStatus.CONFIRMED:
+                            mulligan_fallback.note_box_success()
+                        else:
+                            mulligan_fallback.note_box_failure()
+                else:
+                    result = auto_mulligan_flow.run_local()
+            except UserYieldInterrupt as exc:
+                _report_mulligan_diagnostic(
+                    "user_priority:user_yield",
+                    str(exc) or "用户操作优先，已暂停换牌点击",
+                )
+                time.sleep(0.18)
+                continue
             if auto_mulligan_flow.selection_applied:
                 confirmed_waiting = True
                 verified = False
@@ -2150,12 +2186,13 @@ def ChoosingCardAction():
                 if _abort_if_box_crashed(before_queue=False):
                     sys.exit(0)
             if "hearthstone_not_foreground" in str(result.diagnostics or ""):
-                try:
-                    from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
-                    if focus_hearthstone_if_present():
-                        time.sleep(0.2)
-                except Exception:
-                    pass
+                if not get_user_priority_controller().is_enabled():
+                    try:
+                        from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
+                        if focus_hearthstone_if_present():
+                            time.sleep(0.2)
+                    except Exception:
+                        pass
             # 换牌面板已不在/阶段已变更时给出更明确提示，避免误以为卡死。
             diag = result.diagnostics
             if (diag == "recommendation_is_not_mulligan"
@@ -3299,12 +3336,13 @@ def _handle_automation_flow_result(result, choice_panel_open=False) -> None:
             if "required_process_missing" in str(result.diagnostics or ""):
                 _abort_if_box_crashed(before_queue=False)
             if "hearthstone_not_foreground" in str(result.diagnostics or ""):
-                try:
-                    from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
-                    if focus_hearthstone_if_present():
-                        time.sleep(0.2)
-                except Exception:
-                    pass
+                if not get_user_priority_controller().is_enabled():
+                    try:
+                        from hpc_operator.viewport.get_screen import focus_hearthstone_if_present
+                        if focus_hearthstone_if_present():
+                            time.sleep(0.2)
+                    except Exception:
+                        pass
         _report_automation_diagnostic(
             f"retry:{result.diagnostics}", message)
     elif result.status == FlowStepStatus.OBSERVE:
@@ -3388,18 +3426,23 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
     if not snapshot.is_my_turn:
         was_my_turn = _my_turn_active
         _my_turn_active = False
+        up_ctrl = get_user_priority_controller()
         if was_my_turn:
             try:
                 _get_humanization_runtime().on_turn_end()
             except Exception:
                 pass
+            up_ctrl.on_turn_end(snapshot)
+        else:
+            up_ctrl.on_opponent_turn(snapshot)
         # 对手回合心跳停表：回到我方回合时立刻再扫一次（不等 2s 间隔）。
         _last_scan_tick_at = 0.0
         # 活人感：对手回合里出现新随从就移上去悬停（只移动不点击）；
-        # 这里本来就在空转等对手，不会拖慢自己的操作。
-        hovered = _human_like_opponent_minions(snapshot)
-        if not hovered:
-            _run_opponent_turn_idle_step(snapshot)
+        # 用户优先模式下严禁对手回合触碰系统鼠标。
+        if not up_ctrl.is_enabled():
+            hovered = _human_like_opponent_minions(snapshot)
+            if not hovered:
+                _run_opponent_turn_idle_step(snapshot)
         _report_automation_diagnostic("opponent_turn", "等待对手操作。")
         # 回到我方回合后，必须重新等到右侧「结束回合」出现。
         player_turn_ready_key = None
@@ -3409,6 +3452,22 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
         _modal_choice_next_probe_at = 0.0
         return None
     _my_turn_active = True
+    up_ctrl = get_user_priority_controller()
+    if up_ctrl.is_enabled():
+        up_decision = up_ctrl.evaluate_my_turn(
+            snapshot,
+            pending_action=getattr(recommendation_flow, "pending_action", None),
+        )
+        if up_decision.plan_invalidated and recommendation_flow is not None:
+            invalidate = getattr(recommendation_flow, "invalidate_for_manual_intervention", None)
+            if callable(invalidate):
+                invalidate()
+        if not up_decision.allow_execute:
+            _report_automation_diagnostic(
+                f"user_priority:{up_decision.state}",
+                up_decision.reason or "用户优先模式：已让出鼠标，等待归还控制权。",
+            )
+            return None
     is_box_mode = bool(getattr(recommendation_flow, "box_ai", True))
     # 盒子模式下保持每拍扫描心跳；本地 HearthPilot 模式下无需每轮抓屏跑 OCR，
     # 仅在回合就绪前用 _player_turn_ready 做轻量检测，彻底消除每 0.2s 一次的 OCR 卡顿。
@@ -3453,10 +3512,19 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
                     allowed.add(ActionKind.TIMELINE_KEEP)
                     if is_timeline_choice(snapshot):
                         allowed.add(ActionKind.TIMELINE_UNDO)
-            modal_result = recommendation_flow.run_player_turn_step(
-                allowed_action_kinds=frozenset(allowed))
-            _handle_automation_flow_result(
-                modal_result, choice_panel_open=choice_open)
+            try:
+                modal_result = recommendation_flow.run_player_turn_step(
+                    allowed_action_kinds=frozenset(allowed))
+                _handle_automation_flow_result(
+                    modal_result, choice_panel_open=choice_open)
+            except UserYieldInterrupt as exc:
+                invalidate = getattr(recommendation_flow, "invalidate_for_manual_intervention", None)
+                if callable(invalidate):
+                    invalidate()
+                _report_automation_diagnostic(
+                    "user_priority:user_yield",
+                    str(exc) or "检测到用户操作，已暂停执行并让出控制权。",
+                )
         return None
     # 自动投降：只在我方回合检测（对手回合不计入“连续回合”），
     # 连续低于阈值达到设定回合数则主动认输。
@@ -3491,8 +3559,18 @@ def _run_automatic_battle_step_with_snapshot(snapshot):
         return run_manual_battle_step()
 
     _maybe_send_lethal_emote(snapshot)
-    result = recommendation_flow.run_player_turn_step()
-    _handle_automation_flow_result(result)
+    try:
+        result = recommendation_flow.run_player_turn_step()
+        _handle_automation_flow_result(result)
+    except UserYieldInterrupt as exc:
+        invalidate = getattr(recommendation_flow, "invalidate_for_manual_intervention", None)
+        if callable(invalidate):
+            invalidate()
+        _report_automation_diagnostic(
+            "user_priority:user_yield",
+            str(exc) or "检测到用户操作，已暂停执行并让出控制权。",
+        )
+        return None
     if is_box_mode:
         # 动作做完再补一拍扫描：下一次循环可能先走延时，面板/日志都要保持新鲜。
         _scan_tick()
@@ -3569,6 +3647,10 @@ def Battling():
             _sleep_interruptible(0.2 if getattr(recommendation_flow, "box_ai", True) else 0.06)
     finally:
         click.set_in_battle(False)
+        try:
+            get_user_priority_controller().on_opponent_turn()
+        except Exception:
+            pass
 
 
 def _maybe_guard_memory():

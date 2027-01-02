@@ -286,6 +286,27 @@ DEFAULT_HUMAN_LIKE_EXTRAS = {
     "drag_ratio": 1.0 if sys.platform == "darwin" else 0.5,
 }
 
+# ---------------------------------------------------------------- 用户优先与防抢鼠礼让
+# 解决 Windows / macOS 单桌面下 AI 评测操作与用户日常操作争抢鼠标/焦点的问题：
+#   enabled                  : 总开关（默认开启）
+#   idle_return_seconds      : 用户停手空闲多久后平滑交回 AI（1.0~10.0 秒）
+#   restore_window_and_cursor: 本回合操作完毕或切到对手回合时，自动还原原前台窗口与光标
+#   lock_on_manual_play      : 检测到用户在炉石内手动出牌/攻击时，自动锁定本回合不打断
+#   rope_policy              : 临近烧绳策略：warn_only（仅提醒不强抢）| force_takeover（兜底接管）
+#   rope_threshold_seconds   : 预计回合剩余 <= 该秒数时触发烧绳提醒（默认 15s）
+#   hotkey                   : 全局主动交回 / 锁定本回合快捷键（默认 Alt+R）
+#   pill_enabled             : 是否显示屏幕顶部全局悬浮控制胶囊
+DEFAULT_USER_PRIORITY = {
+    "enabled": True,
+    "idle_return_seconds": 3.0,
+    "restore_window_and_cursor": True,
+    "lock_on_manual_play": True,
+    "rope_policy": "warn_only",
+    "rope_threshold_seconds": 15.0,
+    "hotkey": "Alt+R",
+    "pill_enabled": True,
+}
+
 
 # ---------------------------------------------------------------- 守护（原常驻/存活检测/中断重启）
 # 2026-11-01 合并：原「🩺 存活检测」「🔄 中断重启」「🛰️ 常驻模式」三个功能合并为
@@ -1315,6 +1336,36 @@ def humanization_config():
     if env_seed:
         data["seed"] = env_seed
     return HumanizationConfig.from_dict(data)
+
+
+def normalize_user_priority_settings(raw: object = None) -> dict:
+    """收敛并校验 `user_priority` 配置字典。"""
+    cfg = dict(DEFAULT_USER_PRIORITY)
+    if isinstance(raw, dict):
+        for key in cfg:
+            if raw.get(key) is not None:
+                cfg[key] = raw[key]
+    try:
+        cfg["enabled"] = bool(cfg["enabled"])
+        cfg["restore_window_and_cursor"] = bool(cfg["restore_window_and_cursor"])
+        cfg["lock_on_manual_play"] = bool(cfg["lock_on_manual_play"])
+        cfg["pill_enabled"] = bool(cfg["pill_enabled"])
+        idle_s = float(cfg["idle_return_seconds"])
+        cfg["idle_return_seconds"] = round(max(1.0, min(10.0, idle_s)), 1)
+        rope_s = float(cfg["rope_threshold_seconds"])
+        cfg["rope_threshold_seconds"] = round(max(5.0, min(35.0, rope_s)), 1)
+        policy = str(cfg["rope_policy"] or "warn_only").strip().lower()
+        cfg["rope_policy"] = policy if policy in ("warn_only", "force_takeover") else "warn_only"
+        hotkey = str(cfg["hotkey"] or "Alt+R").strip()
+        cfg["hotkey"] = hotkey[:40] if hotkey else "Alt+R"
+    except (TypeError, ValueError):
+        return dict(DEFAULT_USER_PRIORITY)
+    return cfg
+
+
+def user_priority_settings() -> dict:
+    """读取 ui_config.json 的 user_priority 段（每次调用实时读取，支持热更新）。"""
+    return normalize_user_priority_settings(_load_ui_config().get("user_priority"))
 
 
 # ---------------------------------------------------------------- 浮窗显示偏好

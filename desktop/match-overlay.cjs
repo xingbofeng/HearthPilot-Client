@@ -223,7 +223,7 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
   let latest = null;
   let ready = false;
   let height = 0;
-  let stopRect = null;
+  let interactiveRects = [];
   let pointerTimer = null;
   let interactive = false;
   let expiry = null;
@@ -247,7 +247,7 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
   }
 
   // A transparent Electron window still consumes clicks. Only the physical
-  // rectangle of the Ant Design stop button should ever receive them.
+  // rectangles of interactive buttons (stop + control handoff) should receive them.
   function hitTest() {
     if (!panel || panel.isDestroyed()) return;
     const cursor = screen.getCursorScreenPoint();
@@ -255,20 +255,21 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
     const x = cursor.x - left;
     const y = cursor.y - top;
     const pad = 4;
-    const overStop = Boolean(
-      stopRect &&
-      x >= stopRect.left - pad &&
-      x <= stopRect.right + pad &&
-      y >= stopRect.top - pad &&
-      y <= stopRect.bottom + pad
+    const overButton = interactiveRects.some(
+      (r) =>
+        r &&
+        x >= r.left - pad &&
+        x <= r.right + pad &&
+        y >= r.top - pad &&
+        y <= r.bottom + pad
     );
-    if (interactive !== overStop) {
-      if (overStop) {
+    if (interactive !== overButton) {
+      if (overButton) {
         panel.setIgnoreMouseEvents(false);
       } else {
         panel.setIgnoreMouseEvents(true, { forward: true });
       }
-      interactive = overStop;
+      interactive = overButton;
     }
   }
 
@@ -288,7 +289,7 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
     pointerTimer = null;
     latest = null;
     interactive = false;
-    stopRect = null;
+    interactiveRects = [];
     notifySidebarBounds(null);
     if (panel && !panel.isDestroyed()) {
       panel.setIgnoreMouseEvents(true, { forward: true });
@@ -379,7 +380,7 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
     };
     const current = panel.getBounds();
     if (current.width !== bounds.width) {
-      stopRect = null;
+      interactiveRects = [];
       if (interactive) {
         panel.setIgnoreMouseEvents(true, { forward: true });
         interactive = false;
@@ -412,7 +413,7 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
         dockRight,
       });
     }
-    if (stopRect && latest.automatic) {
+    if (interactiveRects.length > 0 && latest.automatic) {
       hitTest();
       if (!pointerTimer) {
         pointerTimer = setInterval(hitTest, 32);
@@ -449,7 +450,7 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
   function create(targetPathOrUrl) {
     ready = false;
     height = 0;
-    stopRect = null;
+    interactiveRects = [];
     const win = new BrowserWindow({
       title: 'HPC · 对局',
       width: process.platform === 'win32' ? SIDE_WIDTH : 370,
@@ -491,7 +492,7 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
       return;
     }
     if (latest && latest.id !== data.id) {
-      stopRect = null;
+      interactiveRects = [];
       if (pointerTimer) {
         clearInterval(pointerTimer);
         pointerTimer = null;
@@ -516,10 +517,14 @@ function bindMatchOverlay(main, getOverlayIndexPath, options = {}) {
     if (latest) present();
   }
 
-  function onLayout(event, measuredHeight, button, viewportWidth) {
+  function onLayout(event, measuredHeight, buttons, viewportWidth) {
     if (event.sender !== panel?.webContents) return;
     height = measuredHeight;
-    stopRect = viewportWidth === panel.getContentBounds().width ? button : null;
+    if (viewportWidth === panel.getContentBounds().width) {
+      interactiveRects = Array.isArray(buttons) ? buttons.filter(Boolean) : buttons ? [buttons] : [];
+    } else {
+      interactiveRects = [];
+    }
     position();
   }
 

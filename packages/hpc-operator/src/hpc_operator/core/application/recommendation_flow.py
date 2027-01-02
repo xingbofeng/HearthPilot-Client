@@ -2606,6 +2606,31 @@ class RecommendationFlow:
     def _clear_pending(self):
         self.pending_action = None
 
+    def invalidate_for_manual_intervention(self) -> None:
+        """Drop stale pending/cached recommendations after a manual player action."""
+        self.pending_action = None
+        self.waiting_instruction = None
+        self.waiting_panel_hash = None
+        self.waiting_action_kind = None
+        self._locked_box_slot = None
+        self._locked_box_slot_hit_at = None
+        self._unplayable_stall_key = None
+        self._unplayable_stall_since = None
+        self._stale_choice_stall_key = None
+        self._stale_choice_stall_since = None
+        clear_reader = getattr(self.reader, "clear_cache", None)
+        if callable(clear_reader):
+            try:
+                clear_reader()
+            except Exception:
+                pass
+        clear_planner = getattr(self.planner, "clear_cache", None)
+        if callable(clear_planner):
+            try:
+                clear_planner()
+            except Exception:
+                pass
+
     def _release_unreadable_pending(self) -> bool:
         """盒子面板读不到时，解除会把本地兜底挡死的 pending。
 
