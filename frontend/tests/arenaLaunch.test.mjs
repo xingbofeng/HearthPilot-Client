@@ -185,10 +185,13 @@ test('Arena and Ladder panels remove standalone 启动盒子 buttons and use pre
   assert.doesNotMatch(arenaSrc, />\s*启动盒子\s*</);
   assert.doesNotMatch(arenaSrc, />\s*退出盒子\s*</);
   assert.doesNotMatch(arenaSrc, /● 炉石盒子已运行/);
+  assert.match(arenaSrc, /强制重启盒子/);
 
   // Ladder checks
   assert.match(ladderSrc, /evaluateLadderBoxPreflight/);
   assert.match(ladderSrc, /handleLadderModalLaunchBoxAndStart/);
+  assert.match(ladderSrc, /handleForceRestartBox/);
+  assert.match(ladderSrc, /强制重启盒子/);
   assert.match(ladderSrc, /buildEnvironmentStatusChips/);
   assert.match(ladderSrc, /hs-env-status-pill/);
   assert.match(ladderSrc, /启动战网/);

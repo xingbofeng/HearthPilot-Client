@@ -5,6 +5,7 @@ import {
   Button,
   Input,
   Modal,
+  Popconfirm,
   Segmented,
   Space,
   Switch,
@@ -506,6 +507,38 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
     } catch (err) {
       setBoxLaunchFailedOnce(true);
       message.error(err instanceof Error ? err.message : '拉起运行环境异常');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleForceRestartBox = async () => {
+    setBusyAction('force_restart_box');
+    try {
+      if (status.box_dom?.enabled === false) {
+        await api.setBoxDom(true);
+      }
+      const res = await api.launchBox('dom', true, true);
+      await onRefreshStatus();
+      if (!res.ok) {
+        if (res.need_elevation && window.hsDesktop?.relaunchAsAdmin) {
+          Modal.confirm({
+            title: '需要管理员权限强制重启炉石盒子',
+            content:
+              res.error ||
+              '网易炉石盒子当前以管理员权限运行，需要以管理员身份重启 HPC 才能强杀残留并开启 DOM 通道。是否立即以管理员重启？',
+            okText: '以管理员重启',
+            cancelText: '取消',
+            onOk: () => void handleRelaunchAsAdmin(),
+          });
+        } else {
+          message.error(res.error || '强制重启炉石盒子失败');
+        }
+        return;
+      }
+      message.success(res.message || '已清理残留并重新拉起网易炉石盒子（DOM 模式）');
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '强制重启炉石盒子异常');
     } finally {
       setBusyAction(null);
     }
@@ -1251,18 +1284,41 @@ export const ArenaCockpitPanel: React.FC<ArenaCockpitPanelProps> = ({
                           ? 'Firestone 公开库'
                           : 'HSReplay 公开库'}
                   </div>
-                  <Tooltip title="立即重新拉取最新 Firestone + HSReplay 竞技场单卡胜率与传说组合包映射">
-                    <Button
-                      type="text"
-                      size="small"
-                      loading={busyAction === 'refresh_stats'}
-                      icon={<ArrowsClockwise size={12.5} />}
-                      onClick={() => void handleRefreshPublicStats()}
-                      style={{ height: 18, padding: '0 4px', fontSize: 11 }}
+                  {effectiveDraftSource === 'hsbox' && isWin ? (
+                    <Popconfirm
+                      title="强制重启网易炉石盒子？"
+                      description="将强杀盒子全部残留进程，并以 DOM 模式重新拉起。"
+                      okText="强制重启"
+                      cancelText="取消"
+                      onConfirm={() => void handleForceRestartBox()}
                     >
-                      刷新
-                    </Button>
-                  </Tooltip>
+                      <Tooltip title="盒子卡死、断连或 DOM 通道异常时，强杀残留进程并重新拉起">
+                        <Button
+                          type="text"
+                          size="small"
+                          loading={busyAction === 'force_restart_box'}
+                          disabled={!connected || isRunning || ladderBusy || Boolean(busyAction)}
+                          icon={<ArrowsClockwise size={12.5} />}
+                          style={{ height: 18, padding: '0 4px', fontSize: 11 }}
+                        >
+                          强制重启盒子
+                        </Button>
+                      </Tooltip>
+                    </Popconfirm>
+                  ) : (
+                    <Tooltip title="立即重新拉取最新 Firestone + HSReplay 竞技场单卡胜率与传说组合包映射">
+                      <Button
+                        type="text"
+                        size="small"
+                        loading={busyAction === 'refresh_stats'}
+                        icon={<ArrowsClockwise size={12.5} />}
+                        onClick={() => void handleRefreshPublicStats()}
+                        style={{ height: 18, padding: '0 4px', fontSize: 11 }}
+                      >
+                        刷新
+                      </Button>
+                    </Tooltip>
+                  )}
                 </div>
                 <div className="hs-metric-value" style={{ fontSize: 15 }}>
                   {effectiveDraftSource === 'hsbox'

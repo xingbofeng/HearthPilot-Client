@@ -972,6 +972,49 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
     }
   };
 
+  const handleForceRestartBox = async (modeOverride?: 'dom' | 'ocr') => {
+    const targetMode: 'dom' | 'ocr' =
+      modeOverride ||
+      (cockpitMode === 'arena'
+        ? 'dom'
+        : decisionMode === 'box_ocr' || (!boxSelected && status?.box_dom?.enabled === false)
+          ? 'ocr'
+          : 'dom');
+    setBusyAction('force_restart_box');
+    try {
+      const wantDom = targetMode === 'dom';
+      if (Boolean(status?.box_dom?.enabled) !== wantDom) {
+        await api.setBoxDom(wantDom);
+      }
+      const res = await api.launchBox(targetMode, true, true);
+      await onRefreshStatus();
+      if (!res.ok) {
+        if (res.need_elevation && window.hsDesktop?.relaunchAsAdmin) {
+          Modal.confirm({
+            title: '需要管理员权限强制重启炉石盒子',
+            content:
+              res.error ||
+              '网易炉石盒子（HSAng.exe）需要管理员权限清理残留并重启。是否现在以管理员身份重启 HPC？',
+            okText: '以管理员重启',
+            cancelText: '暂不提权',
+            onOk: () => handleRelaunchAsAdmin(),
+          });
+        } else {
+          message.error(res.error || '强制重启炉石盒子失败');
+        }
+        return;
+      }
+      message.success(
+        res.message ||
+          `已清理残留并重新拉起炉石盒子（${wantDom ? 'DOM 直读' : 'OCR 识别'}）`
+      );
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '强制重启炉石盒子异常');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleLaunchBattlenet = async () => {
     setBusyAction('launch_battlenet');
     try {
@@ -1800,24 +1843,44 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                 启动战网
               </Button>
             )}
-            {chip.key === 'hsbox' && isWin && status?.box_status?.running && (
-              <Popconfirm
-                title="完全退出炉石盒子？"
-                description="会结束炉石盒子并清理残留进程，下次启动评测时将检测引导拉起。"
-                okText="退出盒子"
-                cancelText="取消"
-                okButtonProps={{ danger: true }}
-                onConfirm={handleQuitBox}
-              >
-                <Button
-                  size="small"
-                  danger
-                  loading={busyAction === 'quit_box'}
-                  disabled={!connected || isRunning || arenaRunning || advising || Boolean(busyAction)}
+            {chip.key === 'hsbox' && isWin && (
+              <Space size={6}>
+                <Popconfirm
+                  title="强制重启网易炉石盒子？"
+                  description="将强杀炉石盒子全部残留进程，并按当前模式重新拉起。"
+                  okText="强制重启"
+                  cancelText="取消"
+                  onConfirm={() => void handleForceRestartBox()}
                 >
-                  退出盒子
-                </Button>
-              </Popconfirm>
+                  <Button
+                    size="small"
+                    icon={<ArrowsClockwise size={12.5} />}
+                    loading={busyAction === 'force_restart_box'}
+                    disabled={!connected || isRunning || arenaRunning || advising || Boolean(busyAction)}
+                  >
+                    强制重启盒子
+                  </Button>
+                </Popconfirm>
+                {status?.box_status?.running && (
+                  <Popconfirm
+                    title="完全退出炉石盒子？"
+                    description="会结束炉石盒子并清理残留进程，下次启动评测时将检测引导拉起。"
+                    okText="退出盒子"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={handleQuitBox}
+                  >
+                    <Button
+                      size="small"
+                      danger
+                      loading={busyAction === 'quit_box'}
+                      disabled={!connected || isRunning || arenaRunning || advising || Boolean(busyAction)}
+                    >
+                      退出盒子
+                    </Button>
+                  </Popconfirm>
+                )}
+              </Space>
             )}
           </div>
         ))}
@@ -3077,26 +3140,46 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                         </Space>
                       </div>
 
-                      {boxOcrSelected && (
-                        <Space wrap size={6}>
-                          <Button
-                            size="small"
-                            disabled={isRunning || advising || Boolean(busyAction)}
-                            onClick={() => void handleCalibrateBox()}
-                          >
-                            校准区域
-                          </Button>
-                          <Button
-                            size="small"
-                            icon={<Crosshair size={12.5} />}
-                            loading={regionLoading}
-                            disabled={Boolean(busyAction)}
-                            onClick={() => void handleCheckRegions()}
-                          >
-                            校验区域
-                          </Button>
-                        </Space>
-                      )}
+                      <Space wrap size={6}>
+                        {boxOcrSelected && (
+                          <>
+                            <Button
+                              size="small"
+                              disabled={isRunning || advising || Boolean(busyAction)}
+                              onClick={() => void handleCalibrateBox()}
+                            >
+                              校准区域
+                            </Button>
+                            <Button
+                              size="small"
+                              icon={<Crosshair size={12.5} />}
+                              loading={regionLoading}
+                              disabled={Boolean(busyAction)}
+                              onClick={() => void handleCheckRegions()}
+                            >
+                              校验区域
+                            </Button>
+                          </>
+                        )}
+                        <Popconfirm
+                          title="强制重启网易炉石盒子？"
+                          description={`将强杀盒子全部残留进程，并按「${boxOcrSelected ? 'OCR 面板识别' : 'DOM 直读'}」模式重新拉起。`}
+                          okText="强制重启"
+                          cancelText="取消"
+                          onConfirm={() => void handleForceRestartBox(boxOcrSelected ? 'ocr' : 'dom')}
+                        >
+                          <Tooltip title="盒子卡死、断连或无法读取推荐时，可一键强杀残留并重新拉起">
+                            <Button
+                              size="small"
+                              icon={<ArrowsClockwise size={12.5} />}
+                              loading={busyAction === 'force_restart_box'}
+                              disabled={!connected || isRunning || arenaRunning || advising || Boolean(busyAction)}
+                            >
+                              强制重启盒子
+                            </Button>
+                          </Tooltip>
+                        </Popconfirm>
+                      </Space>
 
                       {boxWindowMismatch && (
                         <Alert
