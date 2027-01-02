@@ -420,6 +420,7 @@ def test_fast_card_cache_patch_shares_memory_persists_disk_and_restores_threads(
 
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(1)
+    before_threads = torch.get_num_threads()
     try:
         assert advisor_bridge.install_fast_card_cache_patch() is True
 
@@ -428,7 +429,7 @@ def test_fast_card_cache_patch_shares_memory_persists_disk_and_restores_threads(
         # 1) Cold build computes once and writes shared 1-file disk cache
         m1.build_card_cache(object())
         assert encode_calls[0] >= 1
-        assert torch.get_num_threads() == 1
+        assert torch.get_num_threads() == before_threads
         cache_files = list((tmp_path / ".hpc_card_cache").glob("v62_reader_*.pt"))
         assert len(cache_files) == 1
 
