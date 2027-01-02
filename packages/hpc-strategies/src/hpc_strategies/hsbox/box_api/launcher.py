@@ -23,7 +23,7 @@ from .health import window_state
 
 DEFAULT_PORT = 9222
 STARTUP_TIMEOUT_SECONDS = 30.0
-KILL_TIMEOUT_SECONDS = 6.0
+KILL_TIMEOUT_SECONDS = 12.0
 PORT_GRACE_SECONDS = 25.0
 HANG_GRACE_SECONDS = 15.0
 HANG_CONFIRM_SECONDS = 3.0
@@ -336,12 +336,22 @@ def _stop_box_processes(processes, procs, scan, terminate, clock, sleep) -> bool
             return True
         return processes is not None and processes.stop(proc, orphan=orphan, timeout=remaining)
 
+    attempted_main_pids: set[int] = set()
     for proc in procs:
+        attempted_main_pids.add(proc.pid)
         if not stop(proc, orphan=False):
             return False
 
     while True:
-        if not scan():
+        remaining_mains = list(scan())
+        if remaining_mains:
+            for extra in remaining_mains:
+                if extra.pid in attempted_main_pids:
+                    continue
+                attempted_main_pids.add(extra.pid)
+                if not stop(extra, orphan=False):
+                    return False
+        else:
             if not processes:
                 return True
             orphans = processes.orphans()

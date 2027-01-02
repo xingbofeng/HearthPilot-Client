@@ -16,9 +16,184 @@ and leaving CUDA / CPU code paths completely unchanged.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
+import tempfile
+import time
 from pathlib import Path
+from typing import Any
+
+
+_READER_TABLE_MEM_CACHE: dict[str, Any] = {}
+
+
+def _resolve_card_cache_dir() -> Path:
+    work_root = os.environ.get("HEARTHPILOT_WORK_ROOT", "").strip()
+    if work_root:
+        cand = Path(work_root).expanduser() / ".hpc_card_cache"
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        except OSError:
+            pass
+    fallback = Path(tempfile.gettempdir()) / "hpc_card_cache"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def _compute_reader_cache_key(model: Any, cat: Any, dtype_str: str) -> str:
+    h = hashlib.sha256()
+    h.update(b"v622_reader_v1:")
+    h.update(dtype_str.encode("utf-8"))
+    h.update(f":cat={cat.size}:".encode("utf-8"))
+    # Include catalog card BPE token rows so any tokenizer/card update invalidates automatically.
+    rows = getattr(cat, "rows", None)
+    if isinstance(rows, (list, tuple)):
+        for row in rows:
+            if isinstance(row, (list, tuple)):
+                h.update(b"|")
+                h.update(",".join(str(x) for x in row).encode("ascii"))
+    else:
+        h.update(str(getattr(cat, "size", 0)).encode("ascii"))
+    import torch
+
+    for name, tensor in sorted(model.reader.state_dict().items()):
+        t_cpu = tensor.detach().cpu().contiguous()
+        h.update(name.encode("utf-8"))
+        h.update(str(tuple(t_cpu.shape)).encode("ascii"))
+        h.update(str(t_cpu.dtype).encode("ascii"))
+        h.update(t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
+def install_fast_card_cache_patch() -> bool:
+    """Accelerate upstream `V622Model.build_card_cache` during inference without editing vendor/.
+
+    All 5 V622 checkpoints in the frozen S8 champion ensemble share bit-identical `reader`
+    weights. Sharing the encoded `(cat.size+1, n_card_tokens, d_model)` reader table in memory,
+    persisting it to disk keyed by SHA-256 of reader weights + catalog tokens + dtype
+    (BF16/FP32 safe), and length-sorting cold CPU batches avoids 5x redundant full-catalog
+    encoding on every launch (cutting warm startups to seconds on both CPU and CUDA).
+    """
+    if os.environ.get("HPC_DISABLE_CARD_CACHE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        import torch
+        from v62 import model_v2  # type: ignore[import-not-found]
+    except Exception:
+        return False
+
+    cls = getattr(model_v2, "V622Model", None)
+    if cls is None:
+        return False
+    orig_build = getattr(cls, "build_card_cache", None)
+    if orig_build is None or getattr(orig_build, "_hpc_fast_cache_patched", False):
+        return bool(orig_build is not None)
+
+    @torch.no_grad()
+    def _fast_build_card_cache(self, tokenizer, batch_size=256, allow_train=False):
+        if allow_train:
+            return orig_build(self, tokenizer, batch_size=batch_size, allow_train=allow_train)
+        assert not self.training
+        cat = model_v2.catalog(tokenizer)
+        if self.card_id_delta is not None:
+            assert self.card_id_delta.num_embeddings >= cat.size + 1, (
+                "Card ID vocabulary is smaller than the catalog"
+            )
+        w = self.tok_emb.weight
+        expected_shape = (cat.size + 1, *self.reader.card_queries.shape)
+        cache_key = _compute_reader_cache_key(self, cat, str(w.dtype))
+
+        table = None
+        mem_hit = _READER_TABLE_MEM_CACHE.get(cache_key)
+        if mem_hit is not None and tuple(mem_hit.shape) == expected_shape:
+            table = mem_hit.to(device=w.device, dtype=w.dtype)
+
+        cache_file: Path | None = None
+        if table is None:
+            try:
+                cache_file = _resolve_card_cache_dir() / f"v62_reader_{cache_key[:24]}.pt"
+                if cache_file.is_file():
+                    loaded = torch.load(cache_file, map_location="cpu", weights_only=True)
+                    if isinstance(loaded, torch.Tensor) and tuple(loaded.shape) == expected_shape:
+                        _READER_TABLE_MEM_CACHE[cache_key] = loaded
+                        table = loaded.to(device=w.device, dtype=w.dtype)
+            except Exception:
+                table = None
+
+        if table is None:
+            t0 = time.perf_counter()
+            prev_threads = torch.get_num_threads()
+            changed_threads = False
+            if w.device.type == "cpu":
+                target_threads = max(resolve_cpu_num_threads(), min(max(2, os.cpu_count() or 4), 8))
+                if prev_threads < target_threads:
+                    torch.set_num_threads(target_threads)
+                    changed_threads = True
+            try:
+                table = w.new_zeros(*expected_shape)
+                rows = getattr(cat, "rows", None)
+                if isinstance(rows, (list, tuple)) and len(rows) > cat.size:
+                    order = sorted(range(1, cat.size + 1), key=lambda idx: len(rows[idx]))
+                    eff_bs = min(batch_size, 128) if w.device.type == "cpu" else batch_size
+                    for i in range(0, len(order), eff_bs):
+                        chunk = order[i : i + eff_bs]
+                        ids, mask = cat.bpe(chunk)
+                        out = self.encode_card_bpe(ids.to(w.device), mask.to(w.device))
+                        table[torch.tensor(chunk, dtype=torch.long, device=w.device)] = out.to(table.dtype)
+                else:
+                    for i in range(1, len(table), batch_size):
+                        ids, mask = cat.bpe(range(i, min(i + batch_size, len(table))))
+                        out = self.encode_card_bpe(ids.to(w.device), mask.to(w.device))
+                        table[i : i + batch_size] = out.to(table.dtype)
+            finally:
+                if changed_threads:
+                    torch.set_num_threads(prev_threads)
+
+            cpu_table = table.detach().cpu().contiguous()
+            _READER_TABLE_MEM_CACHE[cache_key] = cpu_table
+            if cache_file is not None:
+                try:
+                    tmp_file = cache_file.with_suffix(f".{os.getpid()}.tmp")
+                    torch.save(cpu_table, tmp_file)
+                    os.replace(tmp_file, cache_file)
+                except Exception:
+                    pass
+            elapsed = time.perf_counter() - t0
+            print(
+                f"[HPC] Built shared V622 card reader cache ({cat.size} cards, {w.device.type}) in {elapsed:.2f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        self.invalidate_card_cache()
+        self._card_cache = table
+        self._summary = table.mean(1)
+        self._card_cache_sig = (id(tokenizer), cat.size, w.device, w.dtype)
+        self._freeze_reader_cache = False
+        scale = self.card_scale.to(self._summary.dtype)
+        eff_summary = self._summary
+        if self.card_id_delta is not None:
+            eff_summary = eff_summary + self.card_id_delta.weight[: len(eff_summary)].to(self._summary.dtype)
+            eff_summary[0].zero_()
+        self._card_scaled = eff_summary * scale
+        self._src_scaled = self.src_card_proj(eff_summary) * scale
+        self._tgt_scaled = self.tgt_card_proj(eff_summary) * scale
+        self._src_scaled[0].zero_()
+        self._tgt_scaled[0].zero_()
+        self._ptr_cache = {}
+        for kind in self.kinds:
+            codes = getattr(self, kind + "_codes")
+            for prefix in ("", "src_", "tgt_"):
+                proj = getattr(self, prefix + kind + "_proj")
+                tbl = proj(codes).to(self._summary.dtype).clone()
+                tbl[0].zero_()
+                self._ptr_cache[kind, prefix] = tbl
+
+    _fast_build_card_cache._hpc_fast_cache_patched = True  # type: ignore[attr-defined]
+    cls.build_card_cache = _fast_build_card_cache
+    return True
 
 
 def resolve_cpu_num_threads() -> int:
@@ -117,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
 
     install_mps_safe_to_patch()
     install_cpu_thread_policy_patch()
+    install_fast_card_cache_patch()
     import inspect
     import autostone_advisor_bridge  # type: ignore[import-not-found]
 

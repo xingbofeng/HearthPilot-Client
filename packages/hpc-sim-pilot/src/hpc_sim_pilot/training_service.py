@@ -1423,14 +1423,8 @@ class HearthPilotTrainingService:
                 source = "decks_log"
                 target_name = last_queued
                 target_code = local_codes[last_queued]
-            elif local_codes:
-                # Fallback to most recently listed deck in Decks.log when no FindingGame entry yet
-                last_name = list(local_codes.keys())[-1]
-                source = "decks_log"
-                target_name = last_name
-                target_code = local_codes[last_name]
-            else:
-                # Fallback to selected builtin strategy if user has chosen one
+            elif not local_codes:
+                # Fallback to selected builtin strategy only when Decks.log is completely absent
                 sk = str(strategy_key or cfg_mod.strategy_setting() or "").strip()
                 if sk.startswith("hearthpilot:") and sk not in ("hearthpilot:auto", "hearthpilot:custom"):
                     bname = sk.split(":", 1)[1].strip()
@@ -1475,10 +1469,15 @@ class HearthPilotTrainingService:
                 "bound_model": None,
                 "decks_log_available": bool(decks_log_entries),
                 "decks_log_count": len(decks_log_entries),
+                "decks_log_has_queued": bool(last_queued and last_queued in local_codes),
                 "message": (
                     "请粘贴 30 张炉石套牌码"
                     if eff_mode == "custom"
-                    else "尚未在 Decks.log 检测到当前套牌（进入对局或选择套牌后自动识别）"
+                    else (
+                        f"已读取 {len(decks_log_entries)} 套收藏；炉石选牌页点击不写日志，进入匹配排队后实时同步你当前选中的套牌。"
+                        if decks_log_entries
+                        else "尚未在 Decks.log 检测到套牌（进入对局匹配后实时同步识别）"
+                    )
                 ),
             }
 
@@ -1510,6 +1509,7 @@ class HearthPilotTrainingService:
                 "bound_model": None,
                 "decks_log_available": bool(decks_log_entries),
                 "decks_log_count": len(decks_log_entries),
+                "decks_log_has_queued": bool(last_queued and last_queued in local_codes),
                 "error": str(exc),
                 "message": str(exc),
             }
@@ -1575,6 +1575,7 @@ class HearthPilotTrainingService:
             "bound_model": bound_brief,
             "decks_log_available": bool(decks_log_entries),
             "decks_log_count": len(decks_log_entries),
+            "decks_log_has_queued": bool(last_queued and last_queued in local_codes),
             "message": msg,
         }
 

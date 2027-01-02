@@ -604,6 +604,9 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
       );
     }
     if (!boxSelected && (deckMatchMode === 'auto' || deckMatchMode === 'custom')) {
+      if (deckMatchMode === 'auto' && livePreflight?.source === 'decks_log' && livePreflight.decks_log_has_queued === false) {
+        return '实时识别（开局同步）';
+      }
       if (livePreflight?.deck_name) {
         return deckMatchMode === 'auto'
           ? `实时识别 · ${livePreflight.deck_name}`
@@ -3354,7 +3357,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                                     ? 'Decks.log 实时识别就绪'
                                     : '未粘贴自定义套牌码'}
                               </Text>
-                              {livePreflight?.deck_code && (
+                              {livePreflight?.deck_code ? (
                                 livePreflight.pool_ok ? (
                                   <Tag bordered={false} color="success" style={{ margin: 0, fontSize: 10.5 }}>
                                     {livePreflight.supported_cards}/{livePreflight.total_cards} 卡池通过 ✓
@@ -3364,7 +3367,11 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                                     缺 {livePreflight.missing_unique_count} 种（{livePreflight.missing_total_count} 张）卡
                                   </Tag>
                                 )
-                              )}
+                              ) : deckMatchMode === 'auto' && livePreflight?.decks_log_available ? (
+                                <Tag bordered={false} color="processing" style={{ margin: 0, fontSize: 10.5 }}>
+                                  开局同步 · {livePreflight.decks_log_count} 套收藏
+                                </Tag>
+                              ) : null}
                             </div>
 
                             {livePreflight?.deck_code ? (
@@ -3429,18 +3436,31 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                                 <Text type="secondary" style={{ fontSize: 11.5 }}>
                                   {livePreflight?.message || '进入对局从 Decks.log 同步读取，也可直接粘贴套牌码'}
                                 </Text>
-                                <Button
-                                  size="small"
-                                  type="link"
-                                  style={{ padding: 0, height: 'auto', fontSize: 11.5, flexShrink: 0 }}
-                                  onClick={() => {
-                                    setPasteDeckInput('');
-                                    setPasteDeckNameInput('');
-                                    setPasteDeckModalOpen(true);
-                                  }}
-                                >
-                                  粘贴套牌码
-                                </Button>
+                                <Space size={6} style={{ flexShrink: 0 }}>
+                                  {deckMatchMode === 'auto' && (
+                                    <Button
+                                      size="small"
+                                      type="link"
+                                      loading={loadingPreflight}
+                                      style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
+                                      onClick={() => void refreshLivePreflight()}
+                                    >
+                                      刷新
+                                    </Button>
+                                  )}
+                                  <Button
+                                    size="small"
+                                    type="link"
+                                    style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
+                                    onClick={() => {
+                                      setPasteDeckInput('');
+                                      setPasteDeckNameInput('');
+                                      setPasteDeckModalOpen(true);
+                                    }}
+                                  >
+                                    粘贴套牌码
+                                  </Button>
+                                </Space>
                               </div>
                             )}
 
@@ -3530,7 +3550,7 @@ export const RunCockpit: React.FC<RunCockpitProps> = ({
                           size="middle"
                           style={{ width: '100%' }}
                           placeholder="搜索或选择游戏内正在使用的训练卡组"
-                          value={selectedDeck || undefined}
+                          value={currentDeckOption ? selectedDeck : undefined}
                           onChange={handleSelectDeck}
                           optionFilterProp="label"
                           filterOption={(input, option) =>

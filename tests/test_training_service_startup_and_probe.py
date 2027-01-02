@@ -108,6 +108,52 @@ def test_torch_subprocess_probe_singleflight_and_invalidation(monkeypatch: pytes
         hardware.invalidate_torch_probe_cache()
 
 
+def test_probe_torch_runtime_subprocess_does_not_poison_cache_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hardware.invalidate_torch_probe_cache()
+    calls = 0
+
+    def flaky_run(cmd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=45)
+        out = json.dumps(
+            {
+                "torch_ok": True,
+                "torch_version": "2.6.0+cu124",
+                "torch_cuda_version": "12.4",
+                "cuda_ok": True,
+                "mps_ok": False,
+                "bf16_ok": True,
+                "gpu_name": "NVIDIA RTX",
+                "gpu_vram_mb": 12288,
+            }
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    monkeypatch.setattr(hardware.subprocess, "run", flaky_run)
+    fake_exe = "/fake/python-timeout-recovery"
+    try:
+        first = hardware.probe_torch_runtime_subprocess(fake_exe)
+        assert first["torch_ok"] is False
+        assert calls == 1
+
+        # A transient startup timeout must NOT permanently cache torch_ok=False
+        second = hardware.probe_torch_runtime_subprocess(fake_exe)
+        assert second["torch_ok"] is True
+        assert second["cuda_ok"] is True
+        assert calls == 2
+
+        # Once verified torch_ok=True, subsequent calls hit cache
+        third = hardware.probe_torch_runtime_subprocess(fake_exe)
+        assert third["torch_ok"] is True
+        assert calls == 2
+    finally:
+        hardware.invalidate_torch_probe_cache()
+
+
 def test_training_service_hardware_singleflight_does_not_block_job_lists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

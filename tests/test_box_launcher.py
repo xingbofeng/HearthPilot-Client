@@ -273,3 +273,25 @@ def test_dom_launch_kills_hung_box_even_when_cdp_port_answers(machine, monkeypat
     assert ("stop", 10) in machine.events
     assert ("stop", 11) in machine.events
     assert ("spawn", 9222) in machine.events
+
+
+def test_force_restart_reaps_secondary_main_process_spawned_before_exit(machine):
+    machine.add(10, EXE)
+    machine.add(11, BROWSER, parent=10, args=CEF_ARGS)
+    orig_stop = machine.api.TerminateProcess.side_effect
+    spawned_secondary = [False]
+
+    def stop_with_secondary(handle, code):
+        orig_stop(handle, code)
+        if handle.pid == 10 and not spawned_secondary[0]:
+            spawned_secondary[0] = True
+            machine.add(12, EXE)
+
+    machine.api.TerminateProcess.side_effect = stop_with_secondary
+    result = machine.launch("dom", force_restart=True)
+    assert result["ok"] is True
+    assert result["action"] == "restarted"
+    assert ("stop", 10) in machine.events
+    assert ("stop", 12) in machine.events
+    assert ("stop", 11) in machine.events
+    assert ("spawn", 9222) in machine.events

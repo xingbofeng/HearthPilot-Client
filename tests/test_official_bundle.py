@@ -325,3 +325,131 @@ def test_advisor_bridge_mps_safe_to_patch():
         _trash = [np.full((3, 8, 64), -1506447333, dtype=np.int32) for _ in range(4)]
         out = tbl[batch["card_gid"]] + tbl[batch["src_gid"]] + tbl[batch["tgt_gid"]]
         assert float(out.sum().item()) == 0.0
+
+
+def test_fast_card_cache_patch_shares_memory_persists_disk_and_restores_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """V622 card reader cache must share memory across identical readers, persist to disk,
+    restore CPU threads cleanly, and handle CUDA BF16 tensors without NumPy dtype errors."""
+    import sys
+    import types
+    import torch
+    import torch.nn as nn
+    from hpc_sim_pilot import advisor_bridge
+
+    class _FakeCatalog:
+        def __init__(self) -> None:
+            self.rows = [[], [1, 2, 3, 4, 5], [1, 2], [1, 2, 3]]
+            self.size = 3
+
+        def bpe(self, indices):
+            idxs = list(indices)
+            max_len = max(len(self.rows[i]) for i in idxs)
+            ids = torch.zeros((len(idxs), max_len), dtype=torch.long)
+            mask = torch.zeros((len(idxs), max_len), dtype=torch.bool)
+            for r, i in enumerate(idxs):
+                row = self.rows[i]
+                ids[r, : len(row)] = torch.tensor(row, dtype=torch.long)
+                mask[r, : len(row)] = True
+            return ids, mask
+
+    encode_calls = [0]
+
+    class _FakeReader(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tok_emb = nn.Embedding(10, 4)
+            nn.init.constant_(self.tok_emb.weight, 0.5)
+            self.card_queries = nn.Parameter(torch.ones(1, 4))
+
+        def forward(self, ids, mask):
+            encode_calls[0] += 1
+            embs = self.tok_emb(ids) * mask.unsqueeze(-1).to(self.tok_emb.weight.dtype)
+            return embs.sum(dim=1, keepdim=True)
+
+    class _FakeV622Model(nn.Module):
+        kinds = ("ent",)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.reader = _FakeReader()
+            self.card_scale = nn.Parameter(torch.tensor(0.25))
+            self.card_id_delta = None
+            self.src_card_proj = nn.Linear(4, 4, bias=False)
+            self.tgt_card_proj = nn.Linear(4, 4, bias=False)
+            self.ent_codes = nn.Parameter(torch.ones(3, 4))
+            self.ent_proj = nn.Linear(4, 4, bias=False)
+            self.src_ent_proj = nn.Linear(4, 4, bias=False)
+            self.tgt_ent_proj = nn.Linear(4, 4, bias=False)
+            self._card_cache = None
+            self._summary = None
+            self._card_cache_sig = None
+            self._freeze_reader_cache = False
+            self._card_scaled = None
+            self._src_scaled = None
+            self._tgt_scaled = None
+            self._ptr_cache = None
+
+        @property
+        def tok_emb(self):
+            return self.reader.tok_emb
+
+        def encode_card_bpe(self, ids, mask):
+            return self.reader(ids, mask)
+
+        def invalidate_card_cache(self):
+            self._card_cache = None
+
+        def build_card_cache(self, tokenizer, batch_size=256, allow_train=False):
+            raise AssertionError("Original unpatched build_card_cache should not run in inference mode")
+
+    fake_cat = _FakeCatalog()
+    fake_model_v2 = types.ModuleType("v62.model_v2")
+    fake_model_v2.V622Model = _FakeV622Model
+    fake_model_v2.catalog = lambda _tok: fake_cat
+    fake_v62 = types.ModuleType("v62")
+    fake_v62.model_v2 = fake_model_v2
+
+    monkeypatch.setitem(sys.modules, "v62", fake_v62)
+    monkeypatch.setitem(sys.modules, "v62.model_v2", fake_model_v2)
+    monkeypatch.setenv("HEARTHPILOT_WORK_ROOT", str(tmp_path))
+    monkeypatch.delenv("HPC_DISABLE_CARD_CACHE", raising=False)
+    advisor_bridge._READER_TABLE_MEM_CACHE.clear()
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        assert advisor_bridge.install_fast_card_cache_patch() is True
+
+        m1 = _FakeV622Model().eval()
+        m2 = _FakeV622Model().eval()
+        # 1) Cold build computes once and writes shared 1-file disk cache
+        m1.build_card_cache(object())
+        assert encode_calls[0] >= 1
+        assert torch.get_num_threads() == 1
+        cache_files = list((tmp_path / ".hpc_card_cache").glob("v62_reader_*.pt"))
+        assert len(cache_files) == 1
+
+        # 2) Second model with identical reader hits L1 memory cache with 0 encode calls
+        calls_after_m1 = encode_calls[0]
+        m2.build_card_cache(object())
+        assert encode_calls[0] == calls_after_m1
+        assert torch.equal(m1._card_cache, m2._card_cache)
+
+        # 3) Clearing L1 memory cache simulates a fresh process -> hits L2 disk cache
+        advisor_bridge._READER_TABLE_MEM_CACHE.clear()
+        m3 = _FakeV622Model().eval()
+        m3.build_card_cache(object())
+        assert encode_calls[0] == calls_after_m1
+        assert torch.equal(m1._card_cache, m3._card_cache)
+
+        # 4) CUDA BF16 models (torch.bfloat16) must hash and populate cleanly
+        m_bf16 = _FakeV622Model().to(torch.bfloat16).eval()
+        m_bf16.build_card_cache(object())
+        assert m_bf16._card_cache.dtype == torch.bfloat16
+        assert len(list((tmp_path / ".hpc_card_cache").glob("v62_reader_*.pt"))) == 2
+    finally:
+        torch.set_num_threads(prev_threads)
+        advisor_bridge._READER_TABLE_MEM_CACHE.clear()

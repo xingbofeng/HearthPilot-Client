@@ -684,6 +684,7 @@ export interface LiveDeckPreflightResult {
   bound_model: LiveDeckBoundModelBrief | null;
   decks_log_available: boolean;
   decks_log_count: number;
+  decks_log_has_queued?: boolean;
   message: string;
   error?: string;
 }

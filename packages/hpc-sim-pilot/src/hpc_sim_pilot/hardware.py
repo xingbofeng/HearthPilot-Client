@@ -8,6 +8,7 @@ import platform
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -24,8 +25,11 @@ class _InflightTorchProbe:
 
 _TORCH_PROBE_LOCK = threading.Lock()
 _TORCH_PROBE_CACHE: dict[str, dict[str, Any]] = {}
+_TORCH_PROBE_EXPIRES: dict[str, float] = {}
 _TORCH_PROBE_INFLIGHT: dict[str, _InflightTorchProbe] = {}
 _TORCH_PROBE_EPOCH: int = 0
+_TORCH_PROBE_NEGATIVE_TTL_SEC: float = 15.0
+_TORCH_PROBE_TIMEOUT_SEC: float = 45.0
 
 
 def invalidate_torch_probe_cache() -> None:
@@ -34,6 +38,7 @@ def invalidate_torch_probe_cache() -> None:
     with _TORCH_PROBE_LOCK:
         _TORCH_PROBE_EPOCH += 1
         _TORCH_PROBE_CACHE.clear()
+        _TORCH_PROBE_EXPIRES.clear()
 
 
 def probe_torch_runtime_subprocess(
@@ -53,7 +58,11 @@ def probe_torch_runtime_subprocess(
         if not force:
             cached = _TORCH_PROBE_CACHE.get(exe)
             if cached is not None:
-                return dict(cached)
+                expires_at = _TORCH_PROBE_EXPIRES.get(exe)
+                if expires_at is None or time.monotonic() < expires_at:
+                    return dict(cached)
+                _TORCH_PROBE_CACHE.pop(exe, None)
+                _TORCH_PROBE_EXPIRES.pop(exe, None)
             waiter = _TORCH_PROBE_INFLIGHT.get(exe)
         if waiter is None:
             inflight = _InflightTorchProbe(_TORCH_PROBE_EPOCH)
@@ -111,6 +120,7 @@ def probe_torch_runtime_subprocess(
         "  pass\n"
         "print(json.dumps(out))\n"
     )
+    probe_completed_cleanly = False
     try:
         try:
             kwargs: dict[str, Any] = {}
@@ -122,7 +132,7 @@ def probe_torch_runtime_subprocess(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=15,
+                timeout=_TORCH_PROBE_TIMEOUT_SEC,
                 **kwargs,
             )
             if proc.returncode == 0:
@@ -132,6 +142,7 @@ def probe_torch_runtime_subprocess(
                         parsed = json.loads(line)
                         if isinstance(parsed, dict):
                             result.update(parsed)
+                            probe_completed_cleanly = True
                             break
         except Exception:
             pass
@@ -139,7 +150,17 @@ def probe_torch_runtime_subprocess(
         with _TORCH_PROBE_LOCK:
             inflight.result = dict(result)
             if _TORCH_PROBE_EPOCH == inflight.epoch:
-                _TORCH_PROBE_CACHE[exe] = dict(result)
+                if result.get("torch_ok"):
+                    _TORCH_PROBE_CACHE[exe] = dict(result)
+                    _TORCH_PROBE_EXPIRES.pop(exe, None)
+                elif probe_completed_cleanly:
+                    _TORCH_PROBE_CACHE[exe] = dict(result)
+                    _TORCH_PROBE_EXPIRES[exe] = time.monotonic() + _TORCH_PROBE_NEGATIVE_TTL_SEC
+                else:
+                    # Transient timeout / crash during cold boot (e.g., AV scanning CUDA DLLs):
+                    # never poison the permanent cache with `torch_ok=False`.
+                    _TORCH_PROBE_CACHE.pop(exe, None)
+                    _TORCH_PROBE_EXPIRES.pop(exe, None)
             if _TORCH_PROBE_INFLIGHT.get(exe) is inflight:
                 _TORCH_PROBE_INFLIGHT.pop(exe, None)
             inflight.done.set()

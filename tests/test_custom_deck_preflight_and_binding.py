@@ -326,3 +326,57 @@ def test_live_start_preflight_blocks_missing_wild_cards_and_rpc_routes_work(
     ok, err, _sk = training_api.apply_live_deck_preflight_before_start("hearthpilot:custom")
     assert ok is False
     assert "模拟卡池" in err
+
+
+def test_preflight_auto_does_not_misreport_startup_dump_last_deck_before_queue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before any `Finding Game With Deck` entry, startup collection dump must NOT be treated as active deck."""
+    from engine import training as training_api
+
+    svc = HearthPilotTrainingService(project_root=tmp_path)
+    monkeypatch.setattr(training_api, "get_training_svc", lambda: svc)
+
+    builtin_item = list_builtin_decks()[0]
+    wild_code = _make_wild_missing_deck_code()
+    decks_log = tmp_path / "Decks.log"
+    decks_log.write_text(
+        "I 21:46:31.382 Deck Contents Received:\n"
+        f"I 21:46:31.382 ### {builtin_item['name']}\n"
+        f"I 21:46:31.382 {builtin_item['code']}\n"
+        "I 21:46:31.382 ### 末尾狂野套牌\n"
+        f"I 21:46:31.382 {wild_code}\n",
+        encoding="utf-8",
+    )
+
+    hp_state = {
+        "pilot_root": "",
+        "checkpoint": "",
+        "device": "auto",
+        "dotnet_bin": "",
+        "ev_rerank_top": 4,
+        "ev_prior_lambda": 0.002,
+        "deck_file": "",
+        "deck_match_mode": "auto",
+        "custom_deck_code": "",
+        "custom_deck_name": "",
+    }
+    monkeypatch.setattr("hpc_operator.perception.config.hearthpilot_settings", lambda: dict(hp_state))
+    monkeypatch.setattr("hpc_sim_pilot.training_service._find_latest_decks_log", lambda: decks_log)
+
+    pf = svc.preflight_live_deck(mode="auto", decks_log_path=decks_log)
+    assert pf["ok"] is True
+    assert pf["status"] == "no_deck"
+    assert pf["source"] == "none"
+    assert pf["deck_name"] == ""
+    assert pf["deck_code"] == ""
+    assert pf["decks_log_available"] is True
+    assert pf["decks_log_count"] == 2
+    assert pf["decks_log_has_queued"] is False
+
+    # Even though the last deck in the startup dump is a Wild deck, auto start MUST NOT be blocked
+    ok, err, resolved = training_api.apply_live_deck_preflight_before_start("hearthpilot:auto")
+    assert ok is True
+    assert err == ""
+    assert resolved == "hearthpilot:auto"
