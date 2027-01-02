@@ -169,18 +169,23 @@ def _refocus_hearthstone_async(ctrl) -> None:
 
 
 def api_control_handoff(body: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Handle explicit user handoff actions: return_to_ai | yield | toggle | ignore_rope."""
+    """Handle explicit user handoff actions: return_to_ai | yield | lock | unlock | toggle_lock | toggle | ignore_rope."""
     body = body or {}
     action = str(body.get("action") or "return_to_ai").strip().lower()
     source = str(body.get("source") or "ui").strip() or "ui"
     from hpc_operator.actuator.user_priority import get_user_priority_controller
 
     ctrl = get_user_priority_controller()
-    if action == "return_to_ai":
+    if action in ("return_to_ai", "unlock"):
         res = ctrl.request_return_to_ai(source=source)
-    elif action in ("yield", "lock_turn"):
+    elif action == "yield":
         reason = str(body.get("reason") or "").strip()
         res = ctrl.request_manual_yield(reason=reason)
+    elif action in ("lock", "lock_turn"):
+        reason = str(body.get("reason") or "").strip()
+        res = ctrl.request_lock(reason=reason, source=source)
+    elif action == "toggle_lock":
+        res = ctrl.request_toggle_lock(source=source)
     elif action == "ignore_rope":
         res = ctrl.request_ignore_rope()
     elif action == "toggle":
@@ -189,11 +194,11 @@ def api_control_handoff(body: Optional[dict[str, Any]] = None) -> dict[str, Any]
         return {"ok": False, "error": f"不支持的控制权指令：{action}"}
 
     resolved = str(res.get("resolved_action") or action)
-    if res.get("ok") and (
-        resolved == "return_to_ai"
-        or (sys.platform == "darwin" and source in ("pill", "match_hud"))
-    ):
-        _refocus_hearthstone_async(ctrl)
+    if res.get("ok"):
+        if resolved == "return_to_ai" and ctrl.is_our_turn():
+            _refocus_hearthstone_async(ctrl)
+        elif sys.platform == "darwin" and source in ("pill", "match_hud") and ctrl.is_self_app_frontmost():
+            _refocus_hearthstone_async(ctrl)
     return res
 
 

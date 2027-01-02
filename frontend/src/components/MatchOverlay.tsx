@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { Button, ConfigProvider, theme } from 'antd';
 import {
-  Check, CircleNotch, FileText, Sparkle, Stop, TerminalWindow, Warning,
+  Check, CircleNotch, FileText, Lock, LockOpen, Sparkle, Stop, TerminalWindow, Warning,
 } from '@phosphor-icons/react';
 import { forceStopAutomation } from '../api';
 import type { ControlHandoffSnapshot } from '../types';
@@ -159,7 +159,7 @@ function useOverlayLayoutSync(
 
 function HudControlBar({ handoff }: { handoff: ControlHandoffSnapshot }) {
   const [busy, setBusy] = useState(false);
-  const trigger = async (action: 'return_to_ai' | 'yield' | 'ignore_rope') => {
+  const trigger = async (action: 'return_to_ai' | 'yield' | 'lock' | 'unlock' | 'ignore_rope') => {
     if (busy) return;
     setBusy(true);
     try {
@@ -169,6 +169,7 @@ function HudControlBar({ handoff }: { handoff: ControlHandoffSnapshot }) {
     }
   };
   const st = handoff.state;
+  const isLocked = st === 'manual_locked' || Boolean(handoff.manual_locked);
   const isMac = window.hsDesktop?.platform === 'darwin';
   const rawHotkey = handoff.hotkey || 'Alt+R';
   const hotkey = isMac
@@ -184,37 +185,66 @@ function HudControlBar({ handoff }: { handoff: ControlHandoffSnapshot }) {
   const badge =
     st === 'ai_executing'
       ? 'AI 评测中 · 动鼠即接管'
+      : st === 'manual_locked'
+        ? '已锁定手动 · AI 暂不接管'
+        : st === 'user_yield'
+          ? handoff.imminent_return
+            ? `即将继续评测 (${handoff.idle_remaining_seconds.toFixed(1)}s)`
+            : `手动接管中 (${handoff.idle_remaining_seconds.toFixed(1)}s)`
+          : st === 'rope_alert'
+            ? `炉石即将烧绳 (${Math.max(0, Math.ceil(handoff.rope_remaining_seconds ?? 12))}s)`
+            : '对方回合 · 光标已归还';
+  const sub =
+    st === 'manual_locked'
+      ? '跨回合持续保持手动，点击解锁或按快捷键恢复评测'
       : st === 'user_yield'
         ? handoff.imminent_return
-          ? `即将继续评测 (${handoff.idle_remaining_seconds.toFixed(1)}s)`
-          : `手动接管中 (${handoff.idle_remaining_seconds.toFixed(1)}s)`
+          ? '移动鼠标或按键即可取消'
+          : '空闲后将恢复 AI 评测，也可一键锁定手动'
         : st === 'rope_alert'
-          ? `炉石即将烧绳 (${Math.max(0, Math.ceil(handoff.rope_remaining_seconds ?? 12))}s)`
-          : '对方回合 · 光标已归还';
-  const sub =
-    st === 'user_yield'
-      ? handoff.imminent_return
-        ? '移动鼠标或按键即可取消'
-        : '空闲后将自动继续 AI 评测'
-      : st === 'rope_alert'
-        ? '保持手动接管，未强抢光标'
-        : st === 'ai_executing'
-          ? `预计 ${handoff.estimated_return_seconds.toFixed(1)}s 后归还光标与窗口`
-          : '';
+          ? isLocked
+            ? '已锁定手动，未强抢光标'
+            : '保持手动接管，未强抢光标'
+          : st === 'ai_executing'
+            ? `预计 ${handoff.estimated_return_seconds.toFixed(1)}s 后归还光标与窗口`
+            : '';
   return (
     <div className="hud-control-bar" data-state={st} role="status" aria-live="polite">
       <div className="hud-control-badge">
         {st === 'rope_alert' ? (
           <Warning size={12} weight="fill" aria-hidden />
+        ) : st === 'manual_locked' ? (
+          <Lock size={12} weight="fill" aria-hidden />
         ) : (
           <span className="hud-control-dot" aria-hidden />
         )}
         <span>{badge}</span>
       </div>
       {sub && <div className="hud-control-sub">{sub}</div>}
-      {st !== 'opponent_idle' && (
-        <div className="hud-control-actions">
-          {st === 'ai_executing' ? (
+      <div className="hud-control-actions">
+        {st === 'manual_locked' ? (
+          <button
+            type="button"
+            className="hud-ctl-btn hud-ctl-btn--unlock"
+            aria-pressed={true}
+            disabled={busy}
+            onClick={() => void trigger('unlock')}
+          >
+            <LockOpen size={11.5} weight="bold" aria-hidden />
+            <span>解锁继续 ({hotkey})</span>
+          </button>
+        ) : st === 'ai_executing' ? (
+          <>
+            <button
+              type="button"
+              className="hud-ctl-btn hud-ctl-btn--lock"
+              aria-pressed={false}
+              disabled={busy}
+              onClick={() => void trigger('lock')}
+            >
+              <LockOpen size={11.5} weight="bold" aria-hidden />
+              <span>锁定</span>
+            </button>
             <button
               type="button"
               className="hud-ctl-btn hud-ctl-btn--ghost"
@@ -223,30 +253,53 @@ function HudControlBar({ handoff }: { handoff: ControlHandoffSnapshot }) {
             >
               手动接管 ({hotkey})
             </button>
-          ) : (
-            <>
+          </>
+        ) : st === 'opponent_idle' ? (
+          <button
+            type="button"
+            className="hud-ctl-btn hud-ctl-btn--lock"
+            aria-pressed={false}
+            disabled={busy}
+            onClick={() => void trigger('lock')}
+          >
+            <LockOpen size={11.5} weight="bold" aria-hidden />
+            <span>锁定手动</span>
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className={st === 'rope_alert' ? 'hud-ctl-btn hud-ctl-btn--danger' : 'hud-ctl-btn hud-ctl-btn--primary'}
+              disabled={busy}
+              onClick={() => void trigger(isLocked ? 'unlock' : 'return_to_ai')}
+            >
+              {isLocked ? `解锁继续 (${hotkey})` : `继续评测 (${hotkey})`}
+            </button>
+            {st === 'user_yield' && (
               <button
                 type="button"
-                className={st === 'rope_alert' ? 'hud-ctl-btn hud-ctl-btn--danger' : 'hud-ctl-btn hud-ctl-btn--primary'}
+                className="hud-ctl-btn hud-ctl-btn--lock"
+                aria-pressed={false}
                 disabled={busy}
-                onClick={() => void trigger('return_to_ai')}
+                onClick={() => void trigger('lock')}
               >
-                继续评测 ({hotkey})
+                <LockOpen size={11.5} weight="bold" aria-hidden />
+                <span>锁定</span>
               </button>
-              {st === 'rope_alert' && (
-                <button
-                  type="button"
-                  className="hud-ctl-btn hud-ctl-btn--ghost"
-                  disabled={busy}
-                  onClick={() => void trigger('ignore_rope')}
-                >
-                  本回合忽略
-                </button>
-              )}
-            </>
-          )}
-        </div>
-      )}
+            )}
+            {st === 'rope_alert' && (
+              <button
+                type="button"
+                className="hud-ctl-btn hud-ctl-btn--ghost"
+                disabled={busy}
+                onClick={() => void trigger('ignore_rope')}
+              >
+                本回合忽略
+              </button>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

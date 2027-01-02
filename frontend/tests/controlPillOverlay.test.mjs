@@ -58,25 +58,37 @@ test('ControlPillOverlay and MatchOverlay wire handoff controls and accessibilit
     'utf8',
   );
 
-  // Pill renders simplified states (AI 评测中 / 手动接管中 / 烧绳提醒 / 对方回合) without turn-lock complexity
+  // Pill renders clear states (AI 评测中 / 手动接管中 / 已锁定手动 / 烧绳提醒 / 对方回合) with one-click lock/unlock
   assert.match(pillSrc, /st === 'ai_executing'/);
   assert.match(pillSrc, /st === 'user_yield'/);
+  assert.match(pillSrc, /st === 'manual_locked'/);
   assert.match(pillSrc, /st === 'rope_alert'/);
   assert.match(pillSrc, /AI 评测中/);
   assert.match(pillSrc, /手动接管中/);
+  assert.match(pillSrc, /已锁定手动/);
+  assert.match(pillSrc, /解锁继续/);
   assert.match(pillSrc, /继续评测/);
+  assert.match(pillSrc, /sendHandoff\('lock'\)/);
+  assert.match(pillSrc, /sendHandoff\('unlock'\)/);
+  assert.match(pillSrc, /aria-pressed/);
   assert.doesNotMatch(pillSrc, /turn_locked/);
+  assert.doesNotMatch(pillSrc, /锁本回合/);
   assert.match(pillSrc, /cp-drag-handle/);
   assert.match(pillSrc, /setPointerCapture/);
   assert.match(pillCss, /prefers-reduced-motion: no-preference/);
   assert.match(pillCss, /-webkit-user-select: none/);
 
-  // MatchOverlay exposes control bar and measures all interactive buttons for click-through hit-testing
+  // MatchOverlay exposes control bar with synced one-click lock/unlock and measures all buttons for click-through hit-testing
   assert.match(matchSrc, /HudControlBar/);
   assert.match(matchSrc, /AI 评测中/);
   assert.match(matchSrc, /手动接管中/);
+  assert.match(matchSrc, /已锁定手动/);
+  assert.match(matchSrc, /解锁继续/);
   assert.match(matchSrc, /继续评测/);
+  assert.match(matchSrc, /trigger\('lock'\)/);
+  assert.match(matchSrc, /trigger\('unlock'\)/);
   assert.doesNotMatch(matchSrc, /turn_locked/);
+  assert.doesNotMatch(matchSrc, /锁本回合/);
   assert.match(matchSrc, /querySelectorAll\('button'\)/);
   assert.match(matchSrc, /controlHandoff/);
 

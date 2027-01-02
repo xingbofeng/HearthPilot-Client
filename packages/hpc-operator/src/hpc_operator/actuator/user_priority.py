@@ -1,11 +1,12 @@
-"""User-priority input controller: yield on human activity, countdown resume, and restore context.
+"""User-priority input controller: yield on human activity, countdown resume, manual lock, and restore context.
 
 Implements the single-desktop anti-mouse-hijacking state machine (Win32 & macOS):
   * `disabled`      : feature off (zero behavioral change)
   * `opponent_idle` : opponent turn / standby phase (restores user's external window + cursor)
   * `ai_executing`  : AI briefly holds cursor during our turn (any user mouse yank yields immediately)
   * `user_yield`    : manual takeover active with live idle countdown (resumes AI automatically once idle)
-  * `rope_alert`    : turn nearing rope while user is continuously busy (warns politely unless force_takeover)
+  * `manual_locked` : explicit one-click manual lock (stays manual across turns until user unlocks)
+  * `rope_alert`    : turn nearing rope while user is continuously busy or locked (warns politely unless force_takeover)
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ STATE_DISABLED = "disabled"
 STATE_OPPONENT_IDLE = "opponent_idle"
 STATE_AI_EXECUTING = "ai_executing"
 STATE_USER_YIELD = "user_yield"
+STATE_MANUAL_LOCKED = "manual_locked"
 STATE_ROPE_ALERT = "rope_alert"
 
 # Displacement thresholds (screen pixels / points)
@@ -320,6 +322,7 @@ class UserPriorityController:
         self._estimated_return_seconds: float = 0.8
 
         self._force_return_requested: bool = False
+        self._manual_locked: bool = False
         self._rope_ignored_turn_key: Optional[tuple[int, int]] = None
         self._rope_remaining_seconds: Optional[float] = None
         self._idle_remaining_seconds: float = 0.0
@@ -380,8 +383,21 @@ class UserPriorityController:
         with self._lock:
             return bool(self._active_automation and self.is_enabled())
 
-    def _reset_runtime_unlocked(self, *, keep_active: bool = False) -> None:
+    def is_our_turn(self) -> bool:
+        with self._lock:
+            return bool(self._our_turn)
+
+    def is_self_app_frontmost(self) -> bool:
+        try:
+            ctx = self._hooks.capture_foreground_context()
+            return bool(ctx is not None and ctx.is_self_app)
+        except Exception:
+            return False
+
+    def _reset_runtime_unlocked(self, *, keep_active: bool = False, keep_lock: bool = False) -> None:
         self._active_automation = keep_active
+        if not keep_lock:
+            self._manual_locked = False
         self._turn_key = None
         self._turn_started_at = 0.0
         self._our_turn = False
@@ -493,12 +509,15 @@ class UserPriorityController:
     def on_match_reset(self) -> None:
         with self._lock:
             was_active = self._active_automation
-            self._reset_runtime_unlocked(keep_active=was_active)
-            if self.is_enabled():
+            self._reset_runtime_unlocked(keep_active=was_active, keep_lock=True)
+            if not self.is_enabled():
+                self._state = STATE_DISABLED
+            elif self._manual_locked:
+                self._state = STATE_MANUAL_LOCKED
+                self._reason = "已锁定手动 · AI 暂不接管"
+            else:
                 self._state = STATE_OPPONENT_IDLE
                 self._reason = "新一局准备中"
-            else:
-                self._state = STATE_DISABLED
 
     def on_opponent_turn(self, snapshot: Any = None) -> None:
         with self._lock:
@@ -517,7 +536,10 @@ class UserPriorityController:
             self._yield_board_fingerprint = None
             if was_our_turn:
                 self._maybe_restore_user_context_unlocked("已进入对方回合，归还原窗口与光标")
-            self._set_state_unlocked(STATE_OPPONENT_IDLE, "对方回合 · 光标已归还")
+            if self._manual_locked:
+                self._set_state_unlocked(STATE_MANUAL_LOCKED, "已锁定手动 · AI 暂不接管")
+            else:
+                self._set_state_unlocked(STATE_OPPONENT_IDLE, "对方回合 · 光标已归还")
 
     def on_turn_end(self, snapshot: Any = None) -> None:
         self.on_opponent_turn(snapshot)
@@ -528,7 +550,9 @@ class UserPriorityController:
             if not self.is_enabled():
                 return {"ok": True, "state": STATE_DISABLED, "message": "用户优先礼让模式未开启"}
             now = self._clock()
+            was_locked = self._manual_locked
             target_idle = float(self.get_config().get("idle_return_seconds", 3.0))
+            self._manual_locked = False
             self._force_return_requested = True
             self._idle_remaining_seconds = 0.0
             self._imminent_return = False
@@ -540,24 +564,64 @@ class UserPriorityController:
             pos = self._hooks.get_cursor_pos()
             if pos is not None:
                 self._last_polled_cursor = pos
-            self._last_event_text = "已恢复 AI 评测并继续操作"
+            self._last_event_text = "已解锁并恢复 AI 评测" if was_locked else "已恢复 AI 评测并继续操作"
             self._emit_log(f"[SYS] 协同控制：{self._last_event_text}（来源：{source}）")
             if self._our_turn:
                 self._set_state_unlocked(STATE_AI_EXECUTING, "AI 评测中 · 动鼠标即接管")
+            else:
+                self._set_state_unlocked(STATE_OPPONENT_IDLE, "对方回合 · 光标已归还")
             return {
                 "ok": True,
-                "message": "已恢复 AI 评测",
+                "message": "已解锁并恢复 AI 评测" if was_locked else "已恢复 AI 评测",
                 "resolved_action": "return_to_ai",
                 "control_handoff": self.snapshot(),
             }
 
+    def request_lock(self, reason: str = "", source: str = "ui") -> dict[str, Any]:
+        """Persistently lock manual control across turns until explicitly unlocked."""
+        with self._lock:
+            if not self.is_enabled():
+                return {"ok": True, "state": STATE_DISABLED, "message": "用户优先礼让模式未开启"}
+            self._manual_locked = True
+            self._force_return_requested = False
+            self._action_session_active = False
+            self._expected_cursor = None
+            self._prev_expected_cursor = None
+            self._saved_context = None
+            self._idle_remaining_seconds = 0.0
+            self._imminent_return = False
+            msg = reason or "已锁定手动 · AI 暂不接管"
+            self._last_event_text = msg
+            self._set_state_unlocked(STATE_MANUAL_LOCKED, msg)
+            self._emit_log(f"[SYS] 协同控制：已锁定手动，AI 暂不接管（来源：{source}）")
+            return {
+                "ok": True,
+                "message": "已锁定手动",
+                "resolved_action": "lock",
+                "control_handoff": self.snapshot(),
+            }
+
+    def request_unlock(self, source: str = "ui") -> dict[str, Any]:
+        """Release persistent manual lock and resume AI evaluation."""
+        return self.request_return_to_ai(source=source)
+
+    def request_toggle_lock(self, source: str = "ui") -> dict[str, Any]:
+        """One-click toggle between persistent manual lock and unlocked AI evaluation."""
+        with self._lock:
+            if not self.is_enabled():
+                return {"ok": True, "state": STATE_DISABLED, "message": "用户优先礼让模式未开启"}
+            if self._manual_locked:
+                return self.request_unlock(source=source)
+            return self.request_lock(source=source)
+
     def request_manual_yield(self, reason: str = "") -> dict[str, Any]:
-        """Yield control to the user and start the normal idle countdown (no turn lock)."""
+        """Yield control to the user and start the normal idle countdown (no persistent lock)."""
         with self._lock:
             if not self.is_enabled():
                 return {"ok": True, "state": STATE_DISABLED, "message": "用户优先礼让模式未开启"}
             now = self._clock()
             target_idle = float(self.get_config().get("idle_return_seconds", 3.0))
+            self._manual_locked = False
             self._force_return_requested = False
             self._last_human_input_at = now
             pos = self._hooks.get_cursor_pos()
@@ -581,17 +645,23 @@ class UserPriorityController:
             if not self.is_enabled():
                 return {"ok": True, "state": STATE_DISABLED, "message": "用户优先礼让模式未开启"}
             now = self._clock()
-            target_idle = float(self.get_config().get("idle_return_seconds", 3.0))
             self._rope_ignored_turn_key = self._turn_key
             self._force_return_requested = False
-            self._last_human_input_at = now
-            self._idle_remaining_seconds = round(target_idle, 1)
-            self._imminent_return = False
-            self._last_event_text = "本回合不再提醒烧绳，保持手动接管计时"
-            self._set_state_unlocked(
-                STATE_USER_YIELD,
-                f"手动接管中 · 空闲 {target_idle:.1f}s 后继续评测",
-            )
+            if self._manual_locked:
+                self._idle_remaining_seconds = 0.0
+                self._imminent_return = False
+                self._last_event_text = "本回合不再提醒烧绳，保持手动锁定"
+                self._set_state_unlocked(STATE_MANUAL_LOCKED, "已锁定手动 · AI 暂不接管")
+            else:
+                target_idle = float(self.get_config().get("idle_return_seconds", 3.0))
+                self._last_human_input_at = now
+                self._idle_remaining_seconds = round(target_idle, 1)
+                self._imminent_return = False
+                self._last_event_text = "本回合不再提醒烧绳，保持手动接管计时"
+                self._set_state_unlocked(
+                    STATE_USER_YIELD,
+                    f"手动接管中 · 空闲 {target_idle:.1f}s 后继续评测",
+                )
             self._emit_log(f"[SYS] 协同控制：{self._last_event_text}")
             return {
                 "ok": True,
@@ -601,10 +671,12 @@ class UserPriorityController:
             }
 
     def request_toggle(self, source: str = "hotkey") -> dict[str, Any]:
-        """Smart toggle for Alt+R: if AI is running -> yield with countdown; otherwise -> resume AI."""
+        """Smart toggle for Alt+R: unlock if locked; yield if AI running; otherwise resume AI."""
         with self._lock:
             if not self.is_enabled():
                 return {"ok": True, "state": STATE_DISABLED, "message": "用户优先礼让模式未开启"}
+            if self._manual_locked:
+                return self.request_unlock(source=source)
             if self._state == STATE_AI_EXECUTING or self._action_session_active:
                 return self.request_manual_yield()
             return self.request_return_to_ai(source=source)
@@ -643,12 +715,12 @@ class UserPriorityController:
                 plan_invalidated = True
                 self._pending_plan_invalidation = False
 
-            # Detect manual in-game play while yielded: reset idle timer and invalidate stale AI plan.
+            # Detect manual in-game play while yielded or locked: invalidate stale AI plan.
             cur_fp = snapshot_board_fingerprint(snapshot)
             if (
                 pending_action is None
                 and not self._action_session_active
-                and self._state in (STATE_USER_YIELD, STATE_ROPE_ALERT)
+                and self._state in (STATE_USER_YIELD, STATE_MANUAL_LOCKED, STATE_ROPE_ALERT)
                 and self._yield_board_fingerprint is not None
                 and cur_fp != self._yield_board_fingerprint
                 and cur_fp
@@ -657,7 +729,10 @@ class UserPriorityController:
                 plan_invalidated = True
                 self._manual_interventions_count += 1
                 self._last_human_input_at = now
-                self._last_event_text = "检测到盘面变化，空闲后将按最新局面重新规划"
+                if self._manual_locked:
+                    self._last_event_text = "手动锁定中盘面已变化，解锁后将按最新局面重新规划"
+                else:
+                    self._last_event_text = "检测到盘面变化，空闲后将按最新局面重新规划"
                 self._emit_log(f"[人工干预] {self._last_event_text}")
 
             # Estimate turn remaining time for rope guard
@@ -667,9 +742,10 @@ class UserPriorityController:
             rope_threshold = float(cfg.get("rope_threshold_seconds", 15.0))
             in_rope = rope_rem <= rope_threshold and self._rope_ignored_turn_key != self._turn_key
 
-            # 1. Explicit manual return by user overrides idle wait immediately
+            # 1. Explicit manual return / unlock by user overrides idle wait immediately
             if self._force_return_requested:
                 self._force_return_requested = False
+                self._manual_locked = False
                 self._idle_remaining_seconds = 0.0
                 self._imminent_return = False
                 self._yield_board_fingerprint = cur_fp
@@ -680,6 +756,47 @@ class UserPriorityController:
                     state=STATE_AI_EXECUTING,
                     reason=self._reason,
                     plan_invalidated=plan_invalidated,
+                    rope_remaining_seconds=self._rope_remaining_seconds,
+                )
+
+            # 1b. Persistent one-click manual lock: stay manual indefinitely until unlocked
+            if self._manual_locked:
+                self._idle_remaining_seconds = 0.0
+                self._imminent_return = False
+                if self._yield_board_fingerprint is None:
+                    self._yield_board_fingerprint = cur_fp
+                if in_rope:
+                    if cfg.get("rope_policy") == "force_takeover":
+                        self._manual_locked = False
+                        self._maybe_capture_user_context_unlocked()
+                        self._set_state_unlocked(STATE_AI_EXECUTING, "临近烧绳，已按策略解锁并兜底评测")
+                        self._emit_log("[SYS] 协同控制：临近烧绳，按设置解锁并兜底继续 AI 评测")
+                        return UserPriorityDecision(
+                            allow_execute=True,
+                            state=STATE_AI_EXECUTING,
+                            reason=self._reason,
+                            plan_invalidated=plan_invalidated,
+                            rope_remaining_seconds=self._rope_remaining_seconds,
+                        )
+                    self._set_state_unlocked(
+                        STATE_ROPE_ALERT,
+                        f"炉石即将烧绳 ({int(math.ceil(rope_rem))}s) · 已锁定手动",
+                    )
+                    return UserPriorityDecision(
+                        allow_execute=False,
+                        state=STATE_ROPE_ALERT,
+                        reason=self._reason,
+                        plan_invalidated=plan_invalidated,
+                        idle_remaining_seconds=0.0,
+                        rope_remaining_seconds=self._rope_remaining_seconds,
+                    )
+                self._set_state_unlocked(STATE_MANUAL_LOCKED, "已锁定手动 · AI 暂不接管")
+                return UserPriorityDecision(
+                    allow_execute=False,
+                    state=STATE_MANUAL_LOCKED,
+                    reason=self._reason,
+                    plan_invalidated=plan_invalidated,
+                    idle_remaining_seconds=0.0,
                     rope_remaining_seconds=self._rope_remaining_seconds,
                 )
 
@@ -773,8 +890,11 @@ class UserPriorityController:
                 return
             if self._force_return_requested:
                 self._force_return_requested = False
+                self._manual_locked = False
                 self._idle_remaining_seconds = 0.0
                 self._imminent_return = False
+            elif self._manual_locked or self._state == STATE_MANUAL_LOCKED:
+                raise UserYieldInterrupt(self._reason or "已锁定手动 · AI 暂不接管")
             elif self._state == STATE_ROPE_ALERT:
                 raise UserYieldInterrupt(self._reason or "手动接管中")
             elif self._state == STATE_USER_YIELD:
@@ -896,7 +1016,7 @@ class UserPriorityController:
             self._prev_expected_cursor = None
             if not interrupted:
                 self._last_synthetic_at = self._clock()
-                if not self._our_turn and self._state == STATE_AI_EXECUTING:
+                if not self._our_turn and self._state == STATE_AI_EXECUTING and not self._manual_locked:
                     self._set_state_unlocked(STATE_OPPONENT_IDLE, "备战待命 · 光标已归还")
 
     # ---------------------------------------------------------------- Status Snapshot for UI / Overlay
@@ -916,6 +1036,7 @@ class UserPriorityController:
                     "imminent_return": False,
                     "rope_remaining_seconds": None,
                     "estimated_return_seconds": self._estimated_return_seconds,
+                    "manual_locked": False,
                     "turn_locked": False,
                     "hotkey": str(cfg.get("hotkey", "Alt+R")),
                     "pill_enabled": bool(cfg.get("pill_enabled", True)),
@@ -946,7 +1067,8 @@ class UserPriorityController:
                 "imminent_return": imminent,
                 "rope_remaining_seconds": self._rope_remaining_seconds,
                 "estimated_return_seconds": self._estimated_return_seconds,
-                "turn_locked": False,
+                "manual_locked": bool(self._manual_locked),
+                "turn_locked": bool(self._manual_locked),
                 "hotkey": str(cfg.get("hotkey", "Alt+R")),
                 "pill_enabled": bool(cfg.get("pill_enabled", True)),
                 "rope_policy": str(cfg.get("rope_policy", "warn_only")),

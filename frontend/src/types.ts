@@ -101,6 +101,7 @@ export type ControlHandoffStateName =
   | 'opponent_idle'
   | 'ai_executing'
   | 'user_yield'
+  | 'manual_locked'
   | 'rope_alert';
 
 export interface ControlHandoffSnapshot {
@@ -114,6 +115,7 @@ export interface ControlHandoffSnapshot {
   imminent_return: boolean;
   rope_remaining_seconds: number | null;
   estimated_return_seconds: number;
+  manual_locked?: boolean;
   turn_locked: boolean;
   hotkey: string;
   pill_enabled: boolean;

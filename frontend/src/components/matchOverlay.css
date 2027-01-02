@@ -74,6 +74,10 @@ html[data-overlay], html[data-overlay] body, html[data-overlay] #root {
   border-color: rgba(245, 158, 11, 0.55);
   background: rgba(245, 158, 11, 0.13);
 }
+.hud-control-bar[data-state="manual_locked"] {
+  border-color: rgba(168, 85, 247, 0.65);
+  background: rgba(168, 85, 247, 0.15);
+}
 .hud-control-bar[data-state="rope_alert"] {
   border-color: rgba(239, 68, 68, 0.65);
   background: rgba(239, 68, 68, 0.14);
@@ -91,6 +95,7 @@ html[data-overlay], html[data-overlay] body, html[data-overlay] #root {
   color: var(--hs-text-primary);
 }
 .hud-control-bar[data-state="user_yield"] .hud-control-badge { color: var(--warn); }
+.hud-control-bar[data-state="manual_locked"] .hud-control-badge { color: #c084fc; }
 .hud-control-bar[data-state="ai_executing"] .hud-control-badge { color: var(--blue); }
 .hud-control-bar[data-state="rope_alert"] .hud-control-badge { color: #f87171; }
 .hud-control-bar[data-state="opponent_idle"] .hud-control-badge { color: var(--success); }
@@ -116,7 +121,9 @@ html[data-overlay], html[data-overlay] body, html[data-overlay] #root {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 22px;
+  gap: 3px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0 7px;
   border-radius: 6px;
   font: 600 10.5px var(--hs-font-sans);
@@ -134,6 +141,20 @@ html[data-overlay], html[data-overlay] body, html[data-overlay] #root {
   color: #ffffff;
 }
 .hud-ctl-btn--primary:hover:not(:disabled) { background: #3b82f6; }
+.hud-ctl-btn--lock {
+  background: rgba(168, 85, 247, 0.18);
+  border-color: rgba(192, 132, 252, 0.42);
+  color: var(--hs-text-primary);
+}
+.hud-ctl-btn--lock:hover:not(:disabled) {
+  background: rgba(168, 85, 247, 0.3);
+  border-color: rgba(216, 180, 254, 0.65);
+}
+.hud-ctl-btn--unlock {
+  background: #7c3aed;
+  color: #ffffff;
+}
+.hud-ctl-btn--unlock:hover:not(:disabled) { background: #8b5cf6; }
 .hud-ctl-btn--danger {
   background: #dc2626;
   color: #ffffff;

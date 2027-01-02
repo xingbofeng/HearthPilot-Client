@@ -423,7 +423,7 @@ export const HumanizationPanel: React.FC<HumanizationPanelProps> = ({
                 <div>
                   <Text strong>全局继续评测 / 手动接管快捷键</Text>
                   <div style={{ fontSize: 12, color: 'var(--hs-text-muted)' }}>
-                    手动接管中按下立刻切回炉石继续 AI 评测；AI 评测中按下立刻切换为手动接管并开始空闲计时
+                    手动接管或锁定中按下立刻解锁并继续 AI 评测；AI 评测中按下立刻切换为手动接管；顶部悬浮胶囊随时可一键「锁定 / 解锁」
                   </div>
                   {hotkeyWarn && (
                     <div style={{ fontSize: 12, color: 'var(--hs-danger, #dc2626)', marginTop: 2 }}>

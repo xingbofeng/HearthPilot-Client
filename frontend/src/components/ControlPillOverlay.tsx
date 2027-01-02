@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { DotsSixVertical, Warning } from '@phosphor-icons/react';
+import { DotsSixVertical, Lock, LockOpen, Warning } from '@phosphor-icons/react';
 import type { ControlPillPayload } from '../types';
 import './controlPillOverlay.css';
 
@@ -70,7 +70,7 @@ export function ControlPillOverlay() {
   }, [payload]);
 
   const sendHandoff = useCallback(
-    async (action: 'return_to_ai' | 'yield' | 'ignore_rope') => {
+    async (action: 'return_to_ai' | 'yield' | 'lock' | 'unlock' | 'toggle_lock' | 'ignore_rope') => {
       if (busyAction) return;
       setBusyAction(action);
       try {
@@ -177,7 +177,19 @@ export function ControlPillOverlay() {
               <span className="cp-sep">·</span>
               <span>预计 {h.estimated_return_seconds.toFixed(1)}s 归还</span>
             </span>
-            <span className="cp-hint">动鼠标即接管</span>
+            <span className="cp-hint">动鼠即接管</span>
+            <button
+              type="button"
+              className="cp-btn cp-btn--lock"
+              aria-pressed={false}
+              aria-label="锁定：持续保持手动控制，直到手动解锁"
+              title="一键锁定手动，AI 将暂不接管直到你点击解锁"
+              disabled={Boolean(busyAction)}
+              onClick={() => void sendHandoff('lock')}
+            >
+              <LockOpen size={12.5} weight="bold" aria-hidden="true" />
+              <span>锁定</span>
+            </button>
             <button
               type="button"
               className="cp-btn cp-btn--ghost"
@@ -208,11 +220,46 @@ export function ControlPillOverlay() {
             />
             <button
               type="button"
+              className="cp-btn cp-btn--lock"
+              aria-pressed={false}
+              aria-label="锁定：停止倒计时并持续保持手动控制"
+              title="一键锁定手动，不再倒计时恢复"
+              disabled={Boolean(busyAction)}
+              onClick={() => void sendHandoff('lock')}
+            >
+              <LockOpen size={12.5} weight="bold" aria-hidden="true" />
+              <span>锁定</span>
+            </button>
+            <button
+              type="button"
               className="cp-btn cp-btn--primary"
               disabled={Boolean(busyAction)}
               onClick={() => void sendHandoff('return_to_ai')}
             >
               继续评测 {hk}
+            </button>
+          </>
+        )}
+
+        {st === 'manual_locked' && (
+          <>
+            <span className="cp-icon cp-icon--violet" aria-hidden="true">
+              <Lock size={13.5} weight="fill" />
+            </span>
+            <span className="cp-text">
+              <strong>已锁定手动</strong>
+              <span className="cp-sep">·</span>
+              <span>AI 暂不接管</span>
+            </span>
+            <button
+              type="button"
+              className="cp-btn cp-btn--unlock"
+              aria-pressed={true}
+              disabled={Boolean(busyAction)}
+              onClick={() => void sendHandoff('unlock')}
+            >
+              <LockOpen size={12.5} weight="bold" aria-hidden="true" />
+              <span>解锁继续 {hk}</span>
             </button>
           </>
         )}
@@ -225,15 +272,15 @@ export function ControlPillOverlay() {
             <span className="cp-text">
               <strong>炉石即将烧绳 ({ropeSec}s)</strong>
               <span className="cp-sep">·</span>
-              <span>手动接管中</span>
+              <span>{h.manual_locked ? '已锁定手动' : '手动接管中'}</span>
             </span>
             <button
               type="button"
               className="cp-btn cp-btn--danger"
               disabled={Boolean(busyAction)}
-              onClick={() => void sendHandoff('return_to_ai')}
+              onClick={() => void sendHandoff(h.manual_locked ? 'unlock' : 'return_to_ai')}
             >
-              继续评测
+              {h.manual_locked ? '解锁继续' : '继续评测'}
             </button>
             <button
               type="button"
@@ -254,6 +301,18 @@ export function ControlPillOverlay() {
               <span className="cp-sep">·</span>
               <span>光标已归还</span>
             </span>
+            <button
+              type="button"
+              className="cp-btn cp-btn--lock cp-btn--compact"
+              aria-pressed={false}
+              aria-label="锁定：持续保持手动控制，切回我方回合也不接管"
+              title="提前一键锁定手动，轮到我方回合时 AI 不会接管"
+              disabled={Boolean(busyAction)}
+              onClick={() => void sendHandoff('lock')}
+            >
+              <LockOpen size={12} weight="bold" aria-hidden="true" />
+              <span>锁定</span>
+            </button>
           </>
         )}
       </div>

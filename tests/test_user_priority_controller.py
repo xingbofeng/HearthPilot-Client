@@ -10,6 +10,7 @@ from hpc_operator.actuator.user_priority import (
     ForegroundContext,
     STATE_AI_EXECUTING,
     STATE_DISABLED,
+    STATE_MANUAL_LOCKED,
     STATE_OPPONENT_IDLE,
     STATE_ROPE_ALERT,
     STATE_USER_YIELD,
@@ -410,4 +411,95 @@ def test_inactive_controller_stays_inactive_across_turn_hooks():
     decision = ctrl.evaluate_my_turn(snap)
     assert decision.allow_execute is True
     assert ctrl.is_active_and_enabled() is False
+
+
+def test_one_click_manual_lock_persists_across_turns_and_matches_until_unlocked():
+    ctrl, clock, hooks, _logs = _make_controller(
+        idle_return_seconds=3.0,
+        rope_policy="warn_only",
+        rope_threshold_seconds=15.0,
+    )
+    snap_t1 = _FakeSnapshot(game_num_turns_in_play=3, my_used_mana=0, my_hand_cards=[_FakeCard("10")])
+    hooks.os_idle = 5.0
+    assert ctrl.evaluate_my_turn(snap_t1).state == STATE_AI_EXECUTING
+
+    # One-click lock immediately transitions to manual_locked with zero countdown
+    res_lock = ctrl.request_lock(source="pill")
+    assert res_lock["ok"] is True
+    assert res_lock["resolved_action"] == "lock"
+    assert res_lock["control_handoff"]["state"] == STATE_MANUAL_LOCKED
+    assert res_lock["control_handoff"]["manual_locked"] is True
+
+    # Even after long idle, AI never resumes while locked
+    clock.advance(20.0)
+    hooks.os_idle = 20.0
+    d_locked = ctrl.evaluate_my_turn(snap_t1)
+    assert d_locked.allow_execute is False
+    assert d_locked.state == STATE_MANUAL_LOCKED
+    assert d_locked.idle_remaining_seconds == 0.0
+
+    # Actuator action sessions are strictly blocked while locked
+    with pytest.raises(UserYieldInterrupt):
+        ctrl.begin_action_session()
+
+    # Manual card play while locked invalidates stale plan and keeps lock intact
+    snap_t1_after = _FakeSnapshot(game_num_turns_in_play=3, my_used_mana=2, my_hand_cards=[])
+    d_play = ctrl.evaluate_my_turn(snap_t1_after)
+    assert d_play.allow_execute is False
+    assert d_play.state == STATE_MANUAL_LOCKED
+    assert d_play.plan_invalidated is True
+
+    # Nearing rope in warn_only emits rope_alert without taking over; ignoring rope returns to manual_locked
+    clock.advance(45.0)  # 65s elapsed out of 75s budget -> 10s left <= 15s
+    d_rope = ctrl.evaluate_my_turn(snap_t1_after)
+    assert d_rope.allow_execute is False
+    assert d_rope.state == STATE_ROPE_ALERT
+    assert ctrl.snapshot()["manual_locked"] is True
+
+    ctrl.request_ignore_rope()
+    assert ctrl.snapshot()["state"] == STATE_MANUAL_LOCKED
+    assert ctrl.evaluate_my_turn(snap_t1_after).state == STATE_MANUAL_LOCKED
+
+    # Crossing into opponent turn AND next turn AND match reset keeps manual_locked active
+    ctrl.on_opponent_turn(snap_t1_after)
+    assert ctrl.snapshot()["state"] == STATE_MANUAL_LOCKED
+    assert ctrl.snapshot()["manual_locked"] is True
+
+    snap_t2 = _FakeSnapshot(game_num_turns_in_play=5, my_used_mana=0, my_hand_cards=[_FakeCard("20")])
+    clock.advance(10.0)
+    hooks.os_idle = 10.0
+    d_next_turn = ctrl.evaluate_my_turn(snap_t2)
+    assert d_next_turn.allow_execute is False
+    assert d_next_turn.state == STATE_MANUAL_LOCKED
+
+    ctrl.on_match_reset()
+    assert ctrl.snapshot()["state"] == STATE_MANUAL_LOCKED
+    assert ctrl.snapshot()["manual_locked"] is True
+
+    # Explicit unlock (or Alt+R smart toggle) immediately releases lock and resumes AI on our turn
+    snap_new = _FakeSnapshot(game_generation=2, game_num_turns_in_play=1)
+    assert ctrl.evaluate_my_turn(snap_new).state == STATE_MANUAL_LOCKED
+    res_unlock = ctrl.request_toggle(source="hotkey")
+    assert res_unlock["ok"] is True
+    assert res_unlock["resolved_action"] == "return_to_ai"
+    assert res_unlock["control_handoff"]["manual_locked"] is False
+    d_resumed = ctrl.evaluate_my_turn(snap_new)
+    assert d_resumed.allow_execute is True
+    assert d_resumed.state == STATE_AI_EXECUTING
+
+    # Locking and unlocking during opponent turn transitions cleanly back to opponent_idle
+    ctrl.on_opponent_turn(snap_new)
+    assert ctrl.snapshot()["state"] == STATE_OPPONENT_IDLE
+    ctrl.request_toggle_lock(source="pill")
+    assert ctrl.snapshot()["state"] == STATE_MANUAL_LOCKED
+    ctrl.request_toggle_lock(source="pill")
+    assert ctrl.snapshot()["state"] == STATE_OPPONENT_IDLE
+    assert ctrl.snapshot()["manual_locked"] is False
+
+    # Stopping automation always clears manual lock
+    ctrl.request_lock(source="pill")
+    assert ctrl.snapshot()["manual_locked"] is True
+    ctrl.on_automation_stopped()
+    assert ctrl.snapshot()["manual_locked"] is False
+
 
